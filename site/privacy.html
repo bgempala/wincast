@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy – Wincast</title>
+<meta name="description" content="Wincast's privacy policy: nothing is collected by default, no telemetry, and exactly what leaves your PC when you use a feature that needs the internet.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">Wincast</a>
+    <nav class="site-nav" aria-label="Main">
+      <ul>
+        <li><a href="index.html">Home</a></li>
+        <li><a href="help.html">Help</a></li>
+        <li><a href="changelog.html">Changelog</a></li>
+        <li><a href="support.html">Support</a></li>
+        <li><a href="privacy.html" aria-current="page">Privacy</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap doc">
+    <h1>Privacy policy</h1>
+    <p class="muted">Effective date: 26 November 2026. Applies to Wincast 0.9 and later.</p>
+
+    <p class="note"><strong>In short:</strong> Wincast collects nothing by default. It has no telemetry and no analytics, and it has no account. Your data stays on your PC. Something only leaves your PC when you use a feature that needs the internet, and this page lists every one of them.</p>
+
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#collect">What the developer collects</a></li>
+        <li><a href="#local">What stays on your PC</a></li>
+        <li><a href="#leaves">What leaves your PC, and only when you use it</a></li>
+        <li><a href="#feedback">Feedback and crash reports</a></li>
+        <li><a href="#logs">Local logs</a></li>
+        <li><a href="#controller">Game controllers</a></li>
+        <li><a href="#store">Microsoft Store</a></li>
+        <li><a href="#delete">Deleting your data</a></li>
+        <li><a href="#children">Children</a></li>
+        <li><a href="#changes">Changes to this policy</a></li>
+        <li><a href="#contact">Contact</a></li>
+      </ul>
+    </nav>
+
+    <h2 id="collect">What the developer collects</h2>
+    <p>Nothing, unless you send it. Wincast does not contain telemetry, analytics, advertising or tracking code, and it does not check in with any server run by the developer. The only way information reaches the developer is a feedback message or crash report that you choose to send (see <a href="#feedback">Feedback and crash reports</a>).</p>
+
+    <h2 id="local">What stays on your PC</h2>
+    <p>Wincast keeps its data in its own folders under your Windows user profile (AppData). It is not uploaded anywhere. This includes:</p>
+    <ul>
+      <li><strong>Settings</strong>, your shortcuts, Skills, snippets and controller bindings.</li>
+      <li><strong>Learned rankings</strong>: which results you pick, so they come first next time.</li>
+      <li><strong>Saved AI chats</strong>, so you can reopen them. You can turn saving off in Settings › AI. Screenshots are never saved with a chat.</li>
+      <li><strong>Clipboard history</strong>, only if you turn it on. It is encrypted with Windows Data Protection (DPAPI) so that only your Windows account can read it. Copies from password managers are skipped and pictures are not kept.</li>
+      <li><strong>API keys</strong> for cloud AI providers, encrypted with DPAPI. They are never written into the settings file and are never included in feedback.</li>
+      <li><strong>Timers and reminders</strong> you set, and an <strong>undo record</strong> of file changes the AI made, so they can be put back.</li>
+      <li><strong>Cached currency rates</strong> and app icons.</li>
+      <li><strong>Sandbox work folders</strong> used by the AI's command tool; unsaved ones are removed after 7 days.</li>
+      <li><strong>Logs</strong> (see <a href="#logs">Local logs</a>), and crash reports or feedback waiting to be sent.</li>
+    </ul>
+
+    <h2 id="leaves">What leaves your PC, and only when you use it</h2>
+
+    <h3>The AI provider you choose</h3>
+    <p>Wincast's AI features send your request to the provider you pick in Settings › AI › AI provider. Wincast talks to that provider directly; nothing passes through a server run by the developer.</p>
+    <ul>
+      <li><strong>Ollama (the default)</strong> runs the model on your own PC. Requests stay on your PC, unless you point Wincast at an Ollama server on another computer yourself.</li>
+      <li><strong>Cloud providers</strong>: OpenAI, Anthropic, Google Gemini, OpenRouter, a custom OpenAI-compatible server you enter, or your own Claude Code app (which talks to Anthropic). When you use one, that provider receives your messages and whatever the AI reads to answer them. That can include text you selected, your clipboard, text on your screen, screenshots, file names and file contents that you ask about or that the AI reads to carry out your request. The provider handles this under its own privacy policy and terms, which you accept with them when you create your key or account.</li>
+    </ul>
+    <p>Writing tools and the Read text on screen feature's Translate and Explain actions use the same provider.</p>
+
+    <h3>Currency rates</h3>
+    <p>When you type a currency conversion, Wincast downloads exchange rates from <code>open.er-api.com</code> (currencies) or <code>api.coingecko.com</code> (cryptocurrencies) and caches them. The request contains no personal information; like any web request, the service can see your IP address. Rates are not downloaded if you never type a currency.</p>
+
+    <h3>Web searches and links</h3>
+    <p>Web searches (for example <code>g pizza</code>) and links open in your default web browser. The search engine or website receives your search under its own privacy policy. Wincast itself does not send the search anywhere.</p>
+
+    <h3>Connectors</h3>
+    <p>Connectors (MCP servers) are other programs you add in Settings › AI › Connectors so the AI can use their tools. They run on your PC, but what they send over the internet is up to each connector and its maker. None are added unless you add them.</p>
+
+    <h3>The AI's command tool</h3>
+    <p>The AI's sandboxed command tool is off by default. If you turn it on, the commands it runs can use the network (for example to download a file you asked for), even though Windows stops them from changing your files outside the sandbox folder.</p>
+
+    <h2 id="feedback">Feedback and crash reports</h2>
+    <p>Wincast never sends feedback or crash reports on its own. They are sent only when you press <strong>Send</strong>, after you have been able to see exactly what is included.</p>
+    <ul>
+      <li><strong>Feedback</strong> contains what you type, the kind of message (bug, idea, question, AI answer problem), and optionally your email address, diagnostics (Wincast version, Windows version, your settings without API keys, and recent log lines) and a picture of Wincast's own window. Each optional part is shown to you before sending and can be left out. Reporting an AI answer (<kbd>Ctrl</kbd>+<kbd>R</kbd> in a chat) includes that question and answer, shown to you before sending, and no diagnostics.</li>
+      <li><strong>Crash reports</strong>: if Wincast closes unexpectedly, it saves a small report on your PC: the Wincast and Windows versions, the error, recent log lines and a small memory dump containing the program's call stacks and the list of loaded modules, not the full contents of memory. On the next start Wincast asks whether to send it, and you can see what's included first.</li>
+      <li><strong>Where it goes:</strong> over HTTPS to a small service the developer runs on Cloudflare Workers, which files it in the developer's private issue tracker on GitHub. Attachments such as crash dumps are kept in private Cloudflare storage linked from that report. Only the developer can see them.</li>
+      <li><strong>IP addresses are not stored.</strong> Cloudflare necessarily sees your IP address to deliver the request, and the service uses it briefly to limit how many reports one address can send, but it is not saved with your report.</li>
+      <li><strong>Your email address</strong>, if you give one, is used only to reply to you about that report.</li>
+      <li>If you are offline, a report you sent waits on your PC and is delivered when you are back online.</li>
+      <li>Reports are kept as long as they are useful for fixing the problem. To have a report deleted, contact the developer with the report number Wincast showed you.</li>
+    </ul>
+
+    <h2 id="logs">Local logs</h2>
+    <p>Wincast writes a small log on your PC to help diagnose problems. The log does not contain what you type, your searches, your clipboard, AI messages or answers, or file names; it records only events such as startup, error codes, counts and timings. Old entries are overwritten automatically. The log stays on your PC unless you choose to attach recent lines to a feedback message or crash report.</p>
+
+    <h2 id="controller">Game controllers</h2>
+    <p>Controller input is processed on your PC to carry out the actions you've assigned. It is not recorded or sent anywhere.</p>
+
+    <h2 id="store">Microsoft Store</h2>
+    <p>Wincast is distributed and updated through the Microsoft Store, which Microsoft operates under its own privacy statement. Depending on your Windows diagnostic data settings, Microsoft may give developers aggregated reports about installs and crashes of their apps. Wincast adds nothing to that.</p>
+
+    <h2 id="delete">Deleting your data</h2>
+    <ul>
+      <li><strong>Uninstalling</strong> Wincast (Windows Settings › Apps › Installed apps) removes the app and the data it stored on your PC.</li>
+      <li><strong>Saved chats:</strong> Settings › AI › Chats › <em>Delete all saved chats</em>, or delete one chat with <kbd>Shift</kbd>+<kbd>Del</kbd> in the chat list. You can also turn saving off.</li>
+      <li><strong>Clipboard history:</strong> remove an item with <kbd>Shift</kbd>+<kbd>Del</kbd>, or turn clipboard history off in Settings.</li>
+      <li><strong>API keys:</strong> remove them in Settings › AI.</li>
+      <li><strong>Data held by a cloud AI provider</strong> is managed in your account with that provider.</li>
+      <li><strong>Feedback or crash reports you sent:</strong> <a href="#contact">contact the developer</a> with the report number.</li>
+    </ul>
+
+    <h2 id="children">Children</h2>
+    <p>Wincast does not collect personal information from anyone, including children. Cloud AI providers set their own age requirements.</p>
+
+    <h2 id="changes">Changes to this policy</h2>
+    <p>If this policy changes, the new version will be posted on this page with a new effective date, and significant changes will be mentioned in the <a href="changelog.html">changelog</a>. Wincast will not start collecting data without asking you first.</p>
+
+    <h2 id="contact">Contact</h2>
+    <!-- TODO: replace support@example.com with the dedicated support address -->
+    <p>Questions about privacy, or a request to delete a report: <a href="mailto:support@example.com">support@example.com</a> <span class="todo">TODO: real address</span>. You can also use <em>Send feedback</em> inside Wincast. More ways to reach the developer are on the <a href="support.html">support page</a>.</p>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>Wincast is free software under the GNU GPL v3.</p>
+    <ul>
+      <li><a href="help.html">Help</a></li>
+      <li><a href="changelog.html">Changelog</a></li>
+      <li><a href="support.html">Support</a></li>
+      <li><a href="privacy.html">Privacy</a></li>
+      <li><a href="licenses.html">Licenses</a></li>
+      <li><a href="https://github.com/bgempala/wincast">GitHub</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

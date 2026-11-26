@@ -1,0 +1,12 @@
+Wincast
+Copyright (C) 2026 Bharath Gempala
+
+Wincast is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See the LICENSE file.
+
+The name "Wincast" and the Wincast logo are not covered by this license. You may not use them for a modified version or a fork in a way that suggests it is the official Wincast, including in app store listings.
+
+Third-party components
+----------------------
+Wincast bundles no third-party source code or libraries. It uses only components that are part of Windows (Direct2D, DirectWrite, WinHTTP, UI Automation, XInput, Windows.Media.Ocr and others) and the fonts that ship with Windows.
+
+Optional software Wincast can talk to, which you install separately and which has its own license: Ollama, Everything (voidtools), Model Context Protocol servers you add as connectors, and the Claude Code app.

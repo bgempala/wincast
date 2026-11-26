@@ -1,0 +1,19 @@
+build/
+*.obj
+*.exe
+config.local.json
+currency_rates.json
+usage.json
+.vs/
+
+# written by install.ps1 with this PC's install path
+uninstall.bat
+
+# Python bytecode from the benchmark scripts
+__pycache__/
+
+# feedback endpoint (Cloudflare Worker)
+feedback/node_modules/
+feedback/.wrangler/
+/config.json
+/packaging/out/

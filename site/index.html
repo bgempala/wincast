@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wincast – a keyboard launcher for Windows 11</title>
+<meta name="description" content="Wincast is a free, open-source keyboard launcher for Windows 11: find apps and files, do maths, arrange windows, rewrite text and ask a local or cloud AI. Works with a game controller too.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">Wincast</a>
+    <nav class="site-nav" aria-label="Main">
+      <ul>
+        <li><a href="index.html" aria-current="page">Home</a></li>
+        <li><a href="help.html">Help</a></li>
+        <li><a href="changelog.html">Changelog</a></li>
+        <li><a href="support.html">Support</a></li>
+        <li><a href="privacy.html">Privacy</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap">
+    <section class="hero">
+      <h1>Type it. Press Enter. Done.</h1>
+      <p class="lead">Wincast is a keyboard launcher for Windows 11. Open it with one key, type a few letters, and it finds your apps and files, does the maths, arranges your windows, rewrites text and asks an AI, either on your own PC or with a cloud provider you choose. You can also drive it, and the rest of Windows, from a game controller.</p>
+      <div class="actions">
+        <!-- TODO: replace #store with the Microsoft Store listing URL -->
+        <a class="btn btn-primary" href="#store">Get it from Microsoft Store</a>
+            <a class="btn btn-secondary" href="https://github.com/bgempala/wincast">Source on GitHub</a>
+      </div>
+      <p class="muted small">Free and open source (GPL-3.0). Windows 11. No account, no telemetry.</p>
+
+      <div class="demo" aria-hidden="true">
+        <div class="demo-input">15% of 2340<span class="caret"></span></div>
+        <ul>
+          <li class="sel"><span>= 351</span><span>Calculator</span></li>
+          <li><span>Search the web for “15% of 2340”</span><span>Web</span></li>
+          <li><span>Ask AI about “15% of 2340”</span><span>Tab</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <h2>What it does</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Find apps and files</h3>
+        <p>Apps, files, Settings pages and system actions like lock or empty recycle bin. Results you pick often move to the top.</p>
+      </div>
+      <div class="card">
+        <h3>Calculator and currency</h3>
+        <p>Type <code>12*(3+4)</code>, <code>15% of 2340</code> or <code>100 usd to inr</code> and read the answer straight away.</p>
+      </div>
+      <div class="card">
+        <h3>Window layouts</h3>
+        <p>Halves, thirds, two-thirds, quarters, almost maximize, next display and always on top, by name or with <span class="chord"><kbd>Alt</kbd>+<kbd>Win</kbd></span> + arrow keys.</p>
+      </div>
+      <div class="card">
+        <h3>Clipboard history</h3>
+        <p>Search, pin and paste what you copied earlier. Off until you turn it on; stored encrypted on your PC.</p>
+      </div>
+      <div class="card">
+        <h3>Writing tools</h3>
+        <p>Select text in any app and press <span class="chord"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd></span> to rewrite, shorten, fix, translate or change its tone. <kbd>Enter</kbd> puts the result back.</p>
+      </div>
+      <div class="card">
+        <h3>Read text on screen</h3>
+        <p>Press <span class="chord"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></span>, drag a box around any text, even in a picture or video, then copy, translate or explain it.</p>
+      </div>
+      <div class="card">
+        <h3>An AI assistant that can act</h3>
+        <p>Chat with a local model through Ollama or a cloud provider. Let it open and arrange apps, sort files, control music or set timers, within hard safety limits.</p>
+      </div>
+      <div class="card">
+        <h3>Game controller control</h3>
+        <p>Run your PC from the couch. The layout is built around what you want to do (point, go somewhere, edit, control, ask) rather than button codes to memorise.</p>
+      </div>
+    </div>
+
+    <h2>An AI with limits that live in the code</h2>
+    <p>The assistant can use your PC, so Wincast decides what it may do, not the model. These rules hold for every model and provider:</p>
+    <ul>
+      <li>There is no delete tool. Files are moved, renamed, copied or created, never deleted or overwritten, and the last change can be undone.</li>
+      <li>File changes only happen in your personal folders, never in Windows, program folders or code repositories. Bigger changes ask first.</li>
+      <li>Clicking things labelled Send, Delete or Pay, and similar serious steps, wait for your OK. You can make it ask before every step instead.</li>
+      <li>Its command line (off by default) runs in a Windows sandbox that can't change files outside its own folder.</li>
+      <li>Shutting down, signing out and typing into terminals or admin tools are never allowed.</li>
+    </ul>
+    <p>Wincast works without any AI too. Everything else on this page keeps working.</p>
+
+    <h2>Private by default</h2>
+    <p>Wincast collects nothing. There are no analytics and no telemetry. Your settings, chats and clipboard history stay on your PC. Things only leave it when you use a feature that needs the internet, such as a cloud AI provider or a currency rate, or when you choose to send feedback. The <a href="privacy.html">privacy policy</a> lists every case.</p>
+
+    <h2>Light on your PC</h2>
+    <p>Wincast is a native Windows app that uses about 10 MB of memory while it waits in the background. Heavier jobs, like reading text on screen, run in short-lived helper processes that exit when they're done.</p>
+
+    <h2>Get started</h2>
+    <p>Install it from the Microsoft Store and a short welcome walks you through choosing how to open Wincast, setting up AI (or skipping it) and whether it starts with Windows. The <a href="help.html">help page</a> has the details and answers to common questions.</p>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>Wincast is free software under the GNU GPL v3.</p>
+    <ul>
+      <li><a href="help.html">Help</a></li>
+      <li><a href="changelog.html">Changelog</a></li>
+      <li><a href="support.html">Support</a></li>
+      <li><a href="privacy.html">Privacy</a></li>
+      <li><a href="licenses.html">Licenses</a></li>
+      <li><a href="https://github.com/bgempala/wincast">GitHub</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

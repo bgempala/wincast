@@ -1,0 +1,6 @@
+#define WINCAST_FILE_DESCRIPTION  "Wincast keyboard launcher"
+#define WINCAST_ORIGINAL_FILENAME "Wincast.exe"
+#include "version.rc.in"
+
+// App icon (packaging/draw-logo.py). Resource id 1: Windows uses the first icon for the exe, and the tray loads id 1.
+1 ICON "wincast.ico"

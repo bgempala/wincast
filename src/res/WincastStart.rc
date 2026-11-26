@@ -1,0 +1,3 @@
+#define WINCAST_FILE_DESCRIPTION  "Wincast sign-in starter (Store package)"
+#define WINCAST_ORIGINAL_FILENAME "WincastStart.exe"
+#include "version.rc.in"

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help – Wincast</title>
+<meta name="description" content="Getting started with Wincast, setting up local or cloud AI, using a game controller, and answers to common questions.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">Wincast</a>
+    <nav class="site-nav" aria-label="Main">
+      <ul>
+        <li><a href="index.html">Home</a></li>
+        <li><a href="help.html" aria-current="page">Help</a></li>
+        <li><a href="changelog.html">Changelog</a></li>
+        <li><a href="support.html">Support</a></li>
+        <li><a href="privacy.html">Privacy</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap doc">
+    <h1>Help</h1>
+    <p class="lead">How to get going, how to set up AI, and answers to the questions people ask most.</p>
+
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <ul>
+        <li><a href="#start">Getting started</a></li>
+        <li><a href="#keys">Keyboard shortcuts</a></li>
+        <li><a href="#ai">Setting up AI</a></li>
+        <li><a href="#controller">Using a game controller</a></li>
+        <li><a href="#faq">Common questions</a></li>
+      </ul>
+    </nav>
+
+    <h2 id="start">Getting started</h2>
+    <ol>
+      <li><strong>Install</strong> Wincast from the <a href="#store">Microsoft Store</a> and open it from the Start menu.</li>
+      <li><strong>The welcome</strong> appears inside the Wincast window the first time. It takes a minute and covers:
+        <ul>
+          <li><strong>How to open Wincast.</strong> You can choose to open it by tapping the <kbd>Windows</kbd> key on its own, or use <span class="chord"><kbd>Alt</kbd>+<kbd>Space</kbd></span> or <span class="chord"><kbd>Ctrl</kbd>+<kbd>Space</kbd></span> instead. The Windows key is only used if you pick it.</li>
+          <li><strong>AI:</strong> use a local model through Ollama, add a cloud provider's key, or choose “No AI for now”.</li>
+          <li><strong>Privacy:</strong> one screen showing what stays on your PC and what leaves it when you use a feature.</li>
+          <li><strong>Clipboard history</strong> and <strong>Start with Windows</strong>: both stay off unless you turn them on.</li>
+        </ul>
+      </li>
+      <li><strong>Use it:</strong> press your activation key, type, and press <kbd>Enter</kbd>. Type <code>wincast</code> to open Settings, where you can change any of the choices above later.</li>
+    </ol>
+    <p>Things to try: <code>notepad</code>, <code>report.pdf</code>, <code>15% of 2340</code>, <code>100 usd to eur</code>, <code>left third</code>, <code>bluetooth</code>, <code>g weather</code>, <code>clip</code>, or <code>/ai</code> followed by a question.</p>
+
+    <h2 id="keys">Keyboard shortcuts</h2>
+    <div class="table-wrap">
+      <table class="keys">
+        <thead><tr><th scope="col">Keys</th><th scope="col">What it does</th></tr></thead>
+        <tbody>
+          <tr><td>Your activation key</td><td>Open or close Wincast</td></tr>
+          <tr><td><span class="chord"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd></span></td><td>Writing tools on the text selected in any app</td></tr>
+          <tr><td><span class="chord"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></span></td><td>Read text on screen: drag a box, then copy, translate or explain it</td></tr>
+          <tr><td><span class="chord"><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd></span></td><td>Clipboard history (when it's on)</td></tr>
+          <tr><td><span class="chord"><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>J</kbd></span></td><td>In an Open or Save dialog, jump to a folder that's open in File Explorer</td></tr>
+          <tr><td><span class="chord"><kbd>Alt</kbd>+<kbd>Win</kbd></span> + arrow keys, <span class="chord"><kbd>Alt</kbd>+<kbd>Win</kbd>+<kbd>C</kbd></span></td><td>Snap the active window left or right, maximize, minimize or center it</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Inside Wincast: <kbd>↑</kbd>/<kbd>↓</kbd> move, <kbd>Enter</kbd> opens, <span class="chord"><kbd>Ctrl</kbd>+<kbd>K</kbd></span> shows all actions for a result, <kbd>Esc</kbd> closes. If another program already uses one of these shortcuts, Wincast picks a free one and Settings › Shortcuts shows which; you can change or turn off any of them there.</p>
+
+    <h2 id="ai">Setting up AI</h2>
+    <p>AI is optional. Search, maths, currency, window layouts, clipboard history and reading text on screen all work without it. You need AI for chat, Writing tools, and the Translate and Explain actions.</p>
+
+    <h3>Local AI with Ollama (stays on your PC)</h3>
+    <ol>
+      <li>Install Ollama from <a href="https://ollama.com">ollama.com</a>.</li>
+      <li>Download a model, for example in a terminal: <code>ollama pull gemma3:4b</code> (a few GB). The welcome can also suggest a model and show its download size.</li>
+      <li>Wincast starts Ollama in the background when it needs it and uses an installed model if you haven't picked one. Choose a model in Settings › AI.</li>
+    </ol>
+    <p>Bigger models give better answers but need more memory; a graphics card with 8 GB of video memory or more helps a lot. Models that support tool calling can also act on your PC.</p>
+
+    <h3>Cloud AI</h3>
+    <ol>
+      <li>Create an API key with OpenAI, Anthropic, Google Gemini or OpenRouter, or note the address of an OpenAI-compatible server (such as LM Studio).</li>
+      <li>In Settings › AI › AI provider, choose the provider and paste the key. <em>List models</em> shows what your key can use.</li>
+    </ol>
+    <p>Keys are stored encrypted for your Windows account. With a cloud provider, your messages and whatever the AI reads on your PC to answer them go to that provider. See the <a href="privacy.html#leaves">privacy policy</a>.</p>
+
+    <h3>Letting the AI do things</h3>
+    <p>With “Let the AI do things” on, the AI can open and arrange apps, read the screen or your selection, organize files in your personal folders, control music, set timers and click or type inside apps. In <strong>Auto</strong> mode it stops for your <kbd>Enter</kbd> before serious steps; <strong>Always ask first</strong> waits for you on every step that changes something (Settings › AI › When the AI does things). It can never delete files, shut down the PC or type into terminals and admin tools, and <code>undo ai</code> puts its last file change back.</p>
+
+    <h2 id="controller">Using a game controller</h2>
+    <p>Wincast works with Xbox-compatible (XInput) controllers. When you connect one, a card asks whether you want to control the PC with it: <strong>Yes</strong>, <strong>Always</strong> or <strong>Not now</strong>. Ignoring it counts as Not now. Hold <span class="chord"><kbd>View</kbd>+<kbd>Menu</kbd></span> for a second to take control later or hand it back.</p>
+    <p>The layout is organized by what you want to do, so you don't need to memorize combinations:</p>
+    <ul>
+      <li><strong>Point</strong> (nothing held): the left stick moves the pointer, the right stick scrolls, the right trigger clicks, the left trigger right-clicks, <kbd>A</kbd> is Enter and <kbd>B</kbd> is Esc.</li>
+      <li><strong>Go</strong> (hold LB): switch windows and desktops, show the desktop, throw a window to a side.</li>
+      <li><strong>Edit</strong> (hold RB): copy, paste, cut, undo, select, Writing tools and clipboard history.</li>
+      <li><strong>Control</strong> (hold LB+RB): play/pause, tracks, volume, mute, lock the PC.</li>
+      <li><strong>Ask</strong>: <kbd>Menu</kbd> opens Wincast; hold <kbd>Y</kbd> to ask the AI.</li>
+    </ul>
+    <p>Hold a layer button for a moment and a small panel shows what each button does. Everything can be changed in Settings › Controller, including per-app profiles. No default binding deletes anything or shuts down the PC. Wincast steps aside automatically while a game is running.</p>
+
+    <h2 id="faq">Common questions</h2>
+
+    <details id="defender">
+      <summary>Windows Defender or another antivirus flagged Wincast</summary>
+      <p>Wincast watches the keyboard to notice your activation key and shortcuts, which some security tools treat as suspicious, especially for a new app few people have run yet. This is a false positive: Wincast does not record or send what you type, and its full source code is public.</p>
+      <p>The Store version is signed through the Microsoft Store. If Defender still blocks or removes it, open Windows Security › Virus &amp; threat protection › Protection history, restore the item, and please report the false positive to Microsoft at <a href="https://www.microsoft.com/wdsi/filesubmission">microsoft.com/wdsi/filesubmission</a>. Letting the developer know through <a href="support.html">support</a> helps too.</p>
+    </details>
+
+    <details id="win-key">
+      <summary>How does the Windows key work with Wincast? Where did my Start menu go?</summary>
+      <p>If you chose the Windows key in the welcome, a <em>tap</em> of the Windows key on its own opens Wincast instead of Start. Shortcuts that combine Windows with another key, like <span class="chord"><kbd>Win</kbd>+<kbd>E</kbd></span> or <span class="chord"><kbd>Win</kbd>+<kbd>D</kbd></span>, work as usual.</p>
+      <p>You can still open Start by clicking the Start button or pressing <span class="chord"><kbd>Ctrl</kbd>+<kbd>Esc</kbd></span>. While a full-screen game or presentation is running, Wincast leaves the Windows key alone. To go back to the normal Windows key, pick another activation key in Settings › Shortcuts. If Wincast isn't running, the Windows key opens Start as normal.</p>
+    </details>
+
+    <details id="game-bar">
+      <summary>The controller's Home (Xbox) button opens Game Bar</summary>
+      <p>Windows gives the Home button to Game Bar by default. To use it with Wincast, open Windows Settings › Gaming › Game Bar and turn off the option that opens Game Bar with that controller button. Wincast's Settings › Controller has a link to that page. Everything else works without changing it.</p>
+    </details>
+
+    <details id="steam">
+      <summary>Every controller input happens twice while Steam is running</summary>
+      <p>Steam has its own “Desktop Layout” that turns controller input into mouse and keyboard input outside games. If it's on as well as Wincast, each press is handled twice. In Steam, open Settings › Controller and either set the desktop layout to do nothing, or turn off Steam Input for your controller type outside games. Wincast shows a one-time note about this when Steam is running.</p>
+    </details>
+
+    <details id="admin">
+      <summary>Some windows ignore Wincast (shortcuts, controller or AI clicks)</summary>
+      <p>Windows that run as administrator, such as Task Manager, some installers and apps you started with “Run as administrator”, don't accept input from normal apps. That's a Windows security rule, and Wincast runs as a normal app. Use the keyboard or mouse in those windows. Wincast shows a short notice when this happens.</p>
+    </details>
+
+    <details id="quit">
+      <summary>How do I pause or quit Wincast?</summary>
+      <p>Use the Wincast icon in the notification area of the taskbar: <em>Pause shortcuts</em> stops Wincast from reacting to its keys until you resume, and <em>Quit</em> closes it. You can also type <code>quit wincast</code> in Wincast. If you've hidden the tray icon, open Wincast and type <code>wincast</code> for Settings.</p>
+      <p>To stop it starting with Windows, turn off <em>Start with Windows</em> in Settings, or in Windows Settings › Apps › Startup.</p>
+    </details>
+
+    <details id="logs">
+      <summary>Where are the logs, and how do I send feedback or a bug report?</summary>
+      <p>Settings › About › <em>Open logs folder</em> opens the folder with Wincast's log. The log doesn't contain what you type, your clipboard, AI text or file names.</p>
+      <p>To send feedback, type <code>feedback</code> in Wincast or use Settings › About › <em>Send feedback</em>. You can attach diagnostics and see exactly what will be sent before pressing Send. If Wincast crashed, it offers to send a crash report the next time it starts. See the <a href="support.html">support page</a> for other ways to get in touch.</p>
+    </details>
+
+    <details id="files">
+      <summary>Wincast doesn't find a file I know is there</summary>
+      <p>Wincast searches the Windows Search index and your personal folders (Desktop, Documents, Downloads, Pictures, Music, Videos). For instant search across whole drives, install <a href="https://www.voidtools.com">Everything</a> and keep it running; Wincast uses it automatically. You can add folders to search in Settings.</p>
+    </details>
+
+    <details id="shortcut-taken">
+      <summary>A Wincast shortcut doesn't work, or clashes with another app</summary>
+      <p>If another program already owns a shortcut, Wincast picks a free alternative. Settings › Shortcuts shows the shortcut actually in use and lets you change or turn off each one.</p>
+    </details>
+
+    <details id="ai-wrong">
+      <summary>The AI gave a wrong answer</summary>
+      <p>AI answers can be wrong; they come from the model you picked, not from Wincast. Bigger or newer models usually do better. To tell the developer about a bad answer, open the actions with <span class="chord"><kbd>Ctrl</kbd>+<kbd>K</kbd></span> in the chat and choose <em>Report this answer</em>. The conversation is only included if you tick it.</p>
+    </details>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>Wincast is free software under the GNU GPL v3.</p>
+    <ul>
+      <li><a href="help.html">Help</a></li>
+      <li><a href="changelog.html">Changelog</a></li>
+      <li><a href="support.html">Support</a></li>
+      <li><a href="privacy.html">Privacy</a></li>
+      <li><a href="licenses.html">Licenses</a></li>
+      <li><a href="https://github.com/bgempala/wincast">GitHub</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

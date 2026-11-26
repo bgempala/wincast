@@ -1,0 +1,37 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (Release, x64)
+        shell: cmd
+        run: build.bat
+
+      - name: Unit tests
+        shell: cmd
+        env:
+          # skips the one test that takes the foreground window and uses the clipboard
+          WINCAST_NO_DESKTOP: "1"
+        run: build\Release\wincast_tests.exe
+
+      - name: Keep binaries and debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: wincast-x64-${{ github.sha }}
+          path: |
+            build/Release/Wincast.exe
+            build/Release/WincastOcr.exe
+            build/Release/*.pdb
+          retention-days: 30

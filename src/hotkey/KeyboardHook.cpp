@@ -1,0 +1,249 @@
+#include "hotkey/KeyboardHook.h"
+#include "Config.h"
+#include "Types.h"
+#include "utils/Log.h"
+#include <cstring>
+#include <string>
+#include <shellapi.h>
+#include <vector>
+
+namespace Wincast::Hotkey {
+
+namespace {
+
+// Game Mode: while a full-screen game (or presentation) is running, the Win key is left entirely to
+// Windows and the game, exactly as if Wincast weren't installed.
+bool FullScreenAppActive() {
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (FAILED(SHQueryUserNotificationState(&state))) return false;
+    return state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
+}
+
+} // namespace
+
+HWND KeyboardHook::s_targetWnd = nullptr;
+bool KeyboardHook::s_acceptInjected = false;
+// 0xE8 is an unassigned virtual key (the one AutoHotkey uses). Injecting VK_F24 instead made the whole
+// screen dim on every tap (measured; some overlay software reacts to F24).
+WORD KeyboardHook::s_maskVk = 0xE8;
+Engine::Snippets::Matcher KeyboardHook::s_matcher;
+std::vector<Engine::Snippets::Snippet> KeyboardHook::s_snippets;
+HWND KeyboardHook::s_typedWindow = nullptr;
+bool KeyboardHook::s_winDown = false;
+bool KeyboardHook::s_otherKeyPressed = false;
+ULONGLONG KeyboardHook::s_winDownTimestamp = 0;
+
+KeyboardHook& KeyboardHook::Instance() {
+    static KeyboardHook s_instance;
+    return s_instance;
+}
+
+KeyboardHook::KeyboardHook() {}
+
+KeyboardHook::~KeyboardHook() {
+    Uninstall();
+}
+
+void KeyboardHook::ReloadSnippets() {
+    s_snippets = ConfigManager::Instance().GetConfig().snippetsEnabled ? Engine::Snippets::All() : std::vector<Engine::Snippets::Snippet>();
+    s_matcher.Reset();
+}
+
+// Snippets: remember the last few typed characters (nothing else, nothing stored) and tell the window when they
+// end in a trigger. Shortcuts, Enter, Tab, arrows and a change of window all start over.
+void KeyboardHook::TrackTyping(const KBDLLHOOKSTRUCT* kbd) {
+    const DWORD vk = kbd->vkCode;
+
+    HWND foreground = GetForegroundWindow();
+    if (foreground != s_typedWindow) {
+        s_matcher.Reset();
+        s_typedWindow = foreground;
+    }
+
+    switch (vk) {
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
+            return; // modifiers and lock keys don't end a word
+        case VK_BACK:
+            s_matcher.Backspace();
+            return;
+        default:
+            break;
+    }
+
+    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const bool win = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+    if ((ctrl != alt) || win) { // Ctrl+X, Alt+X, Win+X are shortcuts, not typing (Ctrl+Alt together is AltGr)
+        s_matcher.Reset();
+        return;
+    }
+
+    BYTE state[256] = {};
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) state[VK_SHIFT] = 0x80;
+    if (GetKeyState(VK_CAPITAL) & 1) state[VK_CAPITAL] = 1;
+    if (ctrl && alt) { state[VK_CONTROL] = 0x80; state[VK_MENU] = 0x80; }
+    const DWORD thread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    wchar_t chars[8] = {};
+    // Flag 0x4: translating must not disturb the dead-key state of the window being typed into
+    const int n = ToUnicodeEx(vk, kbd->scanCode, state, chars, 8, 0x4, GetKeyboardLayout(thread));
+    if (n != 1 || chars[0] < 32) { // Enter, Tab, Esc, arrows, function keys, dead keys...
+        s_matcher.Reset();
+        return;
+    }
+
+    s_matcher.Feed(chars[0]);
+    if (auto hit = s_matcher.Take(s_snippets)) {
+        auto* payload = new Engine::Snippets::Snippet(std::move(*hit));
+        if (!s_targetWnd || !PostMessageW(s_targetWnd, WM_WINCAST_EXPAND, reinterpret_cast<WPARAM>(payload), reinterpret_cast<LPARAM>(foreground))) {
+            delete payload;
+        }
+    }
+}
+
+bool KeyboardHook::Install(HWND targetWnd) {
+    if (m_hHook) return true;
+    s_targetWnd = targetWnd;
+    ReloadSnippets();
+    wchar_t flag[8] = {};
+    wchar_t mask[8] = {};
+    if (GetEnvironmentVariableW(L"WINCAST_TEST_MASK_VK", mask, 8) > 0) s_maskVk = static_cast<WORD>(wcstoul(mask, nullptr, 16));
+    s_acceptInjected = GetEnvironmentVariableW(L"WINCAST_TEST_ACCEPT_INJECTED", flag, 8) > 0 && flag[0] == L'1';
+    m_hHook = SetWindowsHookExW(
+        WH_KEYBOARD_LL,
+        LowLevelKeyboardProc,
+        GetModuleHandleW(nullptr),
+        0
+    );
+    if (m_hHook) Log::Info("hook", L"keyboard hook installed");
+    else Log::Error("hook", L"keyboard hook could not be installed, error " + std::to_wstring(GetLastError()));
+    return (m_hHook != nullptr);
+}
+
+bool KeyboardHook::Reinstall(const char* reason) {
+    if (!m_hHook || s_winDown) return false;   // never in the middle of a Win-key press
+    // Windows silently drops a low-level hook that once answered too slowly, and Wincast can't ask whether it still
+    // has one. Hooking again is cheap and harmless, so it's done after the moments that tend to cause it (unlock,
+    // resume, display changes) and every so often.
+    HHOOK fresh = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+    if (!fresh) {
+        Log::Warn("hook", L"re-hooking after " + std::wstring(reason, reason + strlen(reason)) + L" failed, error " +
+                          std::to_wstring(GetLastError()) + L"; keeping the old hook");
+        return false;
+    }
+    UnhookWindowsHookEx(m_hHook);
+    m_hHook = fresh;
+    if (strcmp(reason, "timer") != 0) Log::Info("hook", L"keyboard hook renewed after " + std::wstring(reason, reason + strlen(reason)));
+    return true;
+}
+
+void KeyboardHook::Uninstall() {
+    if (m_hHook) {
+        UnhookWindowsHookEx(m_hHook);
+        m_hHook = nullptr;
+    }
+}
+
+LRESULT CALLBACK KeyboardHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION) {
+        KBDLLHOOKSTRUCT* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+
+        // Ignore injected / synthetic keystrokes. Our own mask key is always ignored; other injected
+        // input is only honoured when automated tests ask for it (WINCAST_TEST_ACCEPT_INJECTED=1).
+        if ((kbd->flags & LLKHF_INJECTED) && (kbd->dwExtraInfo == kOwnInputTag || !s_acceptInjected)) {
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+
+        DWORD vk = kbd->vkCode;
+        bool isWin = (vk == VK_LWIN || vk == VK_RWIN);
+        const auto& config = ConfigManager::Instance().GetConfig();
+
+        if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+            if (config.snippetsEnabled && !isWin) TrackTyping(kbd);
+            if (isWin) {
+                s_winDown = true;
+                // If any modifier key was already held, this is not a clean solo Win tap
+                bool modDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                               (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                               (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                s_otherKeyPressed = modDown;
+                s_winDownTimestamp = GetTickCount64();
+            } else if (s_winDown) {
+                s_otherKeyPressed = true;
+
+                // Check for Window Snapping Hotkeys: Alt + Win + [Key]
+                if (config.enableWindowHotkeys && (GetAsyncKeyState(VK_MENU) & 0x8000) && !(config.gameMode && FullScreenAppActive())) {
+                    WindowSnapType snapType = WindowSnapType::Center;
+                    bool isSnapKey = false;
+
+                    switch (vk) {
+                        case VK_LEFT:
+                            snapType = WindowSnapType::LeftHalf;
+                            isSnapKey = true;
+                            break;
+                        case VK_RIGHT:
+                            snapType = WindowSnapType::RightHalf;
+                            isSnapKey = true;
+                            break;
+                        case VK_UP:
+                            snapType = WindowSnapType::Maximize;
+                            isSnapKey = true;
+                            break;
+                        case VK_DOWN:
+                            snapType = WindowSnapType::Minimize;
+                            isSnapKey = true;
+                            break;
+                        case 'C':
+                        case 'c':
+                            snapType = WindowSnapType::Center;
+                            isSnapKey = true;
+                            break;
+                        default:
+                            break;
+                    }
+
+                    if (isSnapKey && s_targetWnd) {
+                        PostMessageW(s_targetWnd, WM_WINCAST_SNAP, static_cast<WPARAM>(snapType), 0);
+                        return 1; // Suppress hotkey from reaching active window
+                    }
+                }
+            }
+        } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+            if (isWin) {
+                if (s_winDown && !s_otherKeyPressed) {
+                    ULONGLONG duration = GetTickCount64() - s_winDownTimestamp;
+                    if (duration < 600 && !(config.gameMode && FullScreenAppActive())) {
+                        // Clean single tap of Win key
+                        if (config.activationKey == L"Win") {
+                            // Inject dummy key (down and up) to suppress Windows Start Menu
+                            // Windows Shell registers that a key combo occurred, avoiding Start Menu
+                            INPUT input[2] = { 0 };
+                            input[0].type = INPUT_KEYBOARD;
+                            input[0].ki.wVk = s_maskVk;
+                            input[0].ki.dwExtraInfo = kOwnInputTag;
+                            input[1].type = INPUT_KEYBOARD;
+                            input[1].ki.wVk = s_maskVk;
+                            input[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                            input[1].ki.dwExtraInfo = kOwnInputTag;
+                            SendInput(2, input, sizeof(INPUT));
+
+                            if (s_targetWnd) {
+                                PostMessageW(s_targetWnd, WM_WINCAST_TOGGLE, 0, 0);
+                            }
+
+                            s_winDown = false;
+                            s_otherKeyPressed = false;
+                            // Let the Win keyup pass through so OS clears VK_LWIN modifier state!
+                            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+                        }
+                    }
+                }
+                s_winDown = false;
+                s_otherKeyPressed = false;
+            }
+        }
+    }
+
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+} // namespace Wincast::Hotkey

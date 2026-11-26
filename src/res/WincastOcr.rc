@@ -1,0 +1,5 @@
+#define WINCAST_FILE_DESCRIPTION  "Wincast screen text reader (helper)"
+#define WINCAST_ORIGINAL_FILENAME "WincastOcr.exe"
+#include "version.rc.in"
+
+1 ICON "wincast.ico"

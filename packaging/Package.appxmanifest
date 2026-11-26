@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Wincast's MSIX manifest. make-msix.ps1 fills in the @...@ values: the Identity Name and Publisher come from the
+  Partner Center reservation (until then, dev placeholders), the Version from include/Version.h.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 desktop rescap">
+
+  <Identity Name="@IDENTITY_NAME@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Wincast</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>A fast keyboard launcher for Windows 11: apps, files, settings, maths, currency, window snapping, writing tools and screen text, an optional AI assistant (local through Ollama, installed separately, or a cloud provider you choose) and control of the PC with a game controller.</Description>
+  </Properties>
+
+  <!-- Windows 11 only (Windows 10 support ended in October 2025, and Wincast uses Windows 11 APIs) -->
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <!-- The launcher people open from Start -->
+    <Application Id="Wincast" Executable="Wincast.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Wincast" Description="Keyboard launcher with an AI assistant and game controller control"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- wincast.exe on the PATH, for MCP clients such as Claude Code and Codex: stable across updates -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="Wincast.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="wincast.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+        <!-- Start with Windows, off until the user turns it on in the welcome or Settings. A StartupTask can't pass
+             arguments and an app may only switch its own entry's tasks, so it runs WincastStart.exe, which starts
+             Wincast.exe in the background. -->
+        <desktop:Extension Category="windows.startupTask" Executable="WincastStart.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="WincastStartup" Enabled="false" DisplayName="Wincast" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <!-- A launcher with global shortcuts, a keyboard hook (the Windows-key tap) and window management -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

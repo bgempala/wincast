@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Merged by the linker with its own manifest (which already adds the asInvoker trustInfo).
+     DPI awareness is still set in code (main.cpp), so it is not declared here. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Wincast.Launcher" version="@WINCAST_VERSION@" processorArchitecture="amd64"/>
+  <description>Wincast keyboard launcher</description>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>

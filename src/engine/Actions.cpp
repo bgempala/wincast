@@ -1,0 +1,455 @@
+#include "engine/Actions.h"
+#include "utils/InputTag.h"
+#include "utils/PathUtil.h"
+#include "utils/StringUtil.h"
+#include <algorithm>
+#include <mutex>
+#include <set>
+#include <comdef.h>
+#include <wbemidl.h>
+
+#pragma comment(lib, "wbemuuid.lib")
+
+namespace Wincast::Engine::Actions {
+
+namespace {
+
+const std::vector<Action> kCatalog = {
+    // Wincast's own features (run by the main window)
+    { L"wincast_open",      L"Open Wincast",                 L"Wincast", Kind::Instant, L"" },
+    { L"wincast_ai",        L"Ask Wincast's AI",             L"Wincast", Kind::Instant, L"" },
+    { L"wincast_dwim",      L"Say it, Wincast does it",      L"Wincast", Kind::Held,    L"" },
+    { L"wincast_writing",   L"Writing tools",                L"Wincast", Kind::Instant, L"" },
+    { L"wincast_clipboard", L"Clipboard history",            L"Wincast", Kind::Instant, L"" },
+    { L"wincast_ocr",       L"Copy text from the screen",    L"Wincast", Kind::Instant, L"" },
+    { L"wincast_settings",  L"Wincast settings",             L"Wincast", Kind::Instant, L"" },
+    // Windows
+    { L"start",          L"Start menu",               L"Windows", Kind::Instant, L"lwin" },
+    { L"task_view",      L"All windows",              L"Windows", Kind::Instant, L"win+tab" },
+    { L"desktop",        L"Show the desktop",         L"Windows", Kind::Instant, L"win+d" },
+    { L"alt_tab_next",   L"Next window",              L"Windows", Kind::Repeat,  L"" },
+    { L"alt_tab_prev",   L"Previous window",          L"Windows", Kind::Repeat,  L"" },
+    { L"desktop_next",   L"Next desktop",             L"Windows", Kind::Instant, L"ctrl+win+right" },
+    { L"desktop_prev",   L"Previous desktop",         L"Windows", Kind::Instant, L"ctrl+win+left" },
+    { L"snap_left",      L"Window to the left",       L"Windows", Kind::Instant, L"win+left" },
+    { L"snap_right",     L"Window to the right",      L"Windows", Kind::Instant, L"win+right" },
+    { L"maximize",       L"Maximize the window",      L"Windows", Kind::Instant, L"win+up" },
+    { L"minimize",       L"Minimize the window",      L"Windows", Kind::Instant, L"win+down" },
+    { L"quick_settings", L"Quick settings",           L"Windows", Kind::Instant, L"win+a" },
+    { L"notifications",  L"Notifications",            L"Windows", Kind::Instant, L"win+n" },
+    { L"voice_typing",   L"Voice typing",             L"Windows", Kind::Instant, L"win+h" },
+    { L"snip",           L"Screenshot (snip)",        L"Windows", Kind::Instant, L"win+shift+s" },
+    { L"osk",            L"On-screen keyboard",       L"Windows", Kind::Instant, L"win+ctrl+o" },
+    { L"explorer",       L"File Explorer",            L"Windows", Kind::Instant, L"win+e" },
+    { L"lock",           L"Lock the PC",              L"Windows", Kind::Instant, L"" },
+    { L"back",           L"Back",                     L"Windows", Kind::Instant, L"alt+left" },
+    { L"forward",        L"Forward",                  L"Windows", Kind::Instant, L"alt+right" },
+    { L"tab_prev",       L"Previous tab",             L"Windows", Kind::Instant, L"ctrl+shift+tab" },
+    { L"tab_next",       L"Next tab",                 L"Windows", Kind::Instant, L"ctrl+tab" },
+    { L"new_tab",        L"New tab",                  L"Windows", Kind::Instant, L"ctrl+t" },
+    { L"address_bar",    L"Address bar",              L"Windows", Kind::Instant, L"ctrl+l" },
+    { L"context_menu",   L"More options (menu)",      L"Windows", Kind::Instant, L"shift+f10" },
+    { L"zoom_in",        L"Zoom in",                  L"Windows", Kind::Repeat,  L"ctrl+plus" },
+    { L"zoom_out",       L"Zoom out",                 L"Windows", Kind::Repeat,  L"ctrl+minus" },
+    { L"refresh",        L"Refresh",                  L"Windows", Kind::Instant, L"f5" },
+    // Keys
+    { L"enter",       L"Enter",       L"Keys", Kind::Instant, L"enter" },
+    { L"escape",      L"Esc",         L"Keys", Kind::Instant, L"esc" },
+    { L"up",          L"Up",          L"Keys", Kind::Repeat,  L"up" },
+    { L"down",        L"Down",        L"Keys", Kind::Repeat,  L"down" },
+    { L"left",        L"Left",        L"Keys", Kind::Repeat,  L"left" },
+    { L"right",       L"Right",       L"Keys", Kind::Repeat,  L"right" },
+    { L"space",       L"Space",       L"Keys", Kind::Repeat,  L"space" },
+    { L"backspace",   L"Backspace",   L"Keys", Kind::Repeat,  L"backspace" },
+    { L"tab",         L"Tab",         L"Keys", Kind::Repeat,  L"tab" },
+    { L"shift_tab",   L"Shift+Tab",   L"Keys", Kind::Repeat,  L"shift+tab" },
+    { L"page_up",     L"Page up",     L"Keys", Kind::Repeat,  L"pageup" },
+    { L"page_down",   L"Page down",   L"Keys", Kind::Repeat,  L"pagedown" },
+    { L"home",        L"Home",        L"Keys", Kind::Instant, L"home" },
+    { L"end",         L"End",         L"Keys", Kind::Instant, L"end" },
+    // Editing
+    { L"copy",         L"Copy",              L"Edit", Kind::Instant, L"ctrl+c" },
+    { L"paste",        L"Paste",             L"Edit", Kind::Instant, L"ctrl+v" },
+    { L"cut",          L"Cut",               L"Edit", Kind::Instant, L"ctrl+x" },
+    { L"undo",         L"Undo",              L"Edit", Kind::Repeat,  L"ctrl+z" },
+    { L"redo",         L"Redo",              L"Edit", Kind::Repeat,  L"ctrl+y" },
+    { L"select_all",   L"Select all",        L"Edit", Kind::Instant, L"ctrl+a" },
+    { L"select_left",  L"Select left",       L"Edit", Kind::Repeat,  L"shift+left" },
+    { L"select_right", L"Select right",      L"Edit", Kind::Repeat,  L"shift+right" },
+    { L"select_up",    L"Select up",         L"Edit", Kind::Repeat,  L"shift+up" },
+    { L"select_down",  L"Select down",       L"Edit", Kind::Repeat,  L"shift+down" },
+    { L"save",         L"Save",              L"Edit", Kind::Instant, L"ctrl+s" },
+    { L"find",         L"Find",              L"Edit", Kind::Instant, L"ctrl+f" },
+    // Mouse
+    { L"mouse_left",   L"Click (hold to drag)", L"Mouse", Kind::Held,    L"" },
+    { L"mouse_right",  L"Right button (hold)",  L"Mouse", Kind::Held,    L"" },
+    { L"right_click",  L"Right-click",          L"Mouse", Kind::Instant, L"" },
+    { L"mouse_middle", L"Middle-click",         L"Mouse", Kind::Held,    L"" },
+    { L"double_click", L"Double-click",         L"Mouse", Kind::Instant, L"" },
+    { L"pad_keyboard", L"Controller keyboard",  L"Keys",  Kind::Instant, L"" },
+    // Media and system
+    { L"play_pause",      L"Play / pause",     L"Media", Kind::Instant, L"" },
+    { L"next_track",      L"Next track",       L"Media", Kind::Instant, L"" },
+    { L"prev_track",      L"Previous track",   L"Media", Kind::Instant, L"" },
+    { L"volume_up",       L"Volume up",        L"Media", Kind::Repeat,  L"" },
+    { L"volume_down",     L"Volume down",      L"Media", Kind::Repeat,  L"" },
+    { L"mute",            L"Mute",             L"Media", Kind::Instant, L"" },
+    { L"brightness_up",   L"Brightness up",    L"Media", Kind::Repeat,  L"" },
+    { L"brightness_down", L"Brightness down",  L"Media", Kind::Repeat,  L"" },
+};
+
+std::mutex g_lock;
+std::set<WORD> g_keysDown;
+bool g_mouseDown[3] = {};
+
+bool IsExtended(WORD vk) {
+    switch (vk) {
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+        case VK_INSERT: case VK_DELETE: case VK_LWIN: case VK_RWIN: case VK_APPS: case VK_DIVIDE: case VK_RCONTROL: case VK_RMENU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+INPUT KeyInput(WORD vk, bool up) {
+    INPUT in = {};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (IsExtended(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+    in.ki.dwExtraInfo = kOwnInputTag;
+    return in;
+}
+
+WORD KeyFromName(const std::wstring& n) {
+    if (n.size() == 1) {
+        wchar_t c = n[0];
+        if (c >= L'a' && c <= L'z') return static_cast<WORD>(L'A' + (c - L'a'));
+        if (c >= L'0' && c <= L'9') return static_cast<WORD>(c);
+        if (c == L'=' || c == L'+') return VK_OEM_PLUS;
+        if (c == L'-') return VK_OEM_MINUS;
+        if (c == L',') return VK_OEM_COMMA;
+        if (c == L'.') return VK_OEM_PERIOD;
+        if (c == L'/') return VK_OEM_2;
+        if (c == L'\\') return VK_OEM_5;
+        if (c == L'[') return VK_OEM_4;
+        if (c == L']') return VK_OEM_6;
+        if (c == L';') return VK_OEM_1;
+        if (c == L'\'') return VK_OEM_7;
+        if (c == L'`') return VK_OEM_3;
+    }
+    if (n.size() >= 2 && n.size() <= 3 && n[0] == L'f') {
+        int f = _wtoi(n.c_str() + 1);
+        if (f >= 1 && f <= 24) return static_cast<WORD>(VK_F1 + f - 1);
+    }
+    struct Named { const wchar_t* name; WORD vk; };
+    static const Named kNames[] = {
+        { L"ctrl", VK_CONTROL }, { L"control", VK_CONTROL }, { L"shift", VK_SHIFT }, { L"alt", VK_MENU },
+        { L"win", VK_LWIN }, { L"lwin", VK_LWIN }, { L"enter", VK_RETURN }, { L"return", VK_RETURN },
+        { L"esc", VK_ESCAPE }, { L"escape", VK_ESCAPE }, { L"tab", VK_TAB }, { L"space", VK_SPACE },
+        { L"backspace", VK_BACK }, { L"delete", VK_DELETE }, { L"del", VK_DELETE }, { L"insert", VK_INSERT },
+        { L"home", VK_HOME }, { L"end", VK_END }, { L"pageup", VK_PRIOR }, { L"pgup", VK_PRIOR },
+        { L"pagedown", VK_NEXT }, { L"pgdn", VK_NEXT }, { L"left", VK_LEFT }, { L"right", VK_RIGHT },
+        { L"up", VK_UP }, { L"down", VK_DOWN }, { L"plus", VK_OEM_PLUS }, { L"equals", VK_OEM_PLUS },
+        { L"minus", VK_OEM_MINUS }, { L"comma", VK_OEM_COMMA }, { L"period", VK_OEM_PERIOD },
+        { L"slash", VK_OEM_2 }, { L"backslash", VK_OEM_5 }, { L"apps", VK_APPS }, { L"menu", VK_APPS },
+    };
+    for (const auto& k : kNames) if (n == k.name) return k.vk;
+    return 0;
+}
+
+// The brightness helper runs as its own short process (WMI stays out of the launcher); one at a time
+HANDLE g_brightnessProc = nullptr;
+
+void SpawnBrightness(int delta) {
+    if (g_brightnessProc) {
+        if (WaitForSingleObject(g_brightnessProc, 0) == WAIT_TIMEOUT) return;
+        CloseHandle(g_brightnessProc);
+        g_brightnessProc = nullptr;
+    }
+    std::wstring cmd = L"\"" + Util::GetExePath() + L"\" --brightness " + std::to_wstring(delta);
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        g_brightnessProc = pi.hProcess;
+    }
+}
+
+} // namespace
+
+const std::vector<Action>& All() { return kCatalog; }
+
+const Action* Find(const std::wstring& id) {
+    for (const auto& a : kCatalog) if (id == a.id) return &a;
+    return nullptr;
+}
+
+namespace {
+std::mutex g_macroLock;
+std::vector<std::pair<std::wstring, std::wstring>> g_macroNames;
+} // namespace
+
+void SetMacroNames(const std::vector<std::pair<std::wstring, std::wstring>>& macros) {
+    std::lock_guard g(g_macroLock);
+    g_macroNames = macros;
+}
+
+std::wstring Title(const std::wstring& id) {
+    if (id.empty()) return L"Nothing";
+    if (id.rfind(L"macro:", 0) == 0) {
+        std::lock_guard g(g_macroLock);
+        for (const auto& [mid, name] : g_macroNames) if (L"macro:" + mid == id) return L"Macro: " + name;
+        return L"Macro (deleted)";
+    }
+    if (id.rfind(L"keys:", 0) == 0) return L"Keys " + id.substr(5);
+    if (const Action* a = Find(id)) return a->title;
+    return id;
+}
+
+std::vector<std::wstring> PickList() {
+    std::vector<std::wstring> out{ L"" };
+    {
+        std::lock_guard g(g_macroLock);
+        for (const auto& [mid, name] : g_macroNames) out.push_back(L"macro:" + mid);   // your macros first
+    }
+    for (const auto& a : kCatalog) out.push_back(a.id);
+    return out;
+}
+
+bool IsDestructive(const std::wstring& id) {
+    std::wstring chord = id;
+    if (chord.rfind(L"keys:", 0) == 0) chord = chord.substr(5);
+    else if (const Action* a = Find(id)) chord = a->keys;
+    chord = Util::ToLowerW(chord);
+    auto vks = ParseChord(chord);
+    const bool ctrl = std::find(vks.begin(), vks.end(), VK_CONTROL) != vks.end();
+    const bool alt = std::find(vks.begin(), vks.end(), VK_MENU) != vks.end();
+    for (WORD vk : vks) {
+        if (vk == VK_DELETE) return true;
+        if (alt && vk == VK_F4) return true;
+        if (ctrl && (vk == 'W' || vk == 'Q')) return true;
+    }
+    return id == L"shutdown" || id == L"restart" || id == L"sign_out";
+}
+
+std::vector<WORD> ParseChord(const std::wstring& chordIn) {
+    std::wstring chord = Util::ToLowerW(Util::TrimW(chordIn));
+    std::vector<WORD> mods, keys;
+    size_t start = 0;
+    while (start <= chord.size()) {
+        size_t plus = chord.find(L'+', start);
+        // "ctrl++" means ctrl and the plus key
+        if (plus == start && plus != std::wstring::npos && plus + 1 == chord.size()) { keys.push_back(VK_OEM_PLUS); break; }
+        std::wstring part = Util::TrimW(chord.substr(start, plus == std::wstring::npos ? std::wstring::npos : plus - start));
+        if (!part.empty()) {
+            WORD vk = KeyFromName(part);
+            if (!vk) return {};
+            if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN) mods.push_back(vk);
+            else keys.push_back(vk);
+        }
+        if (plus == std::wstring::npos) break;
+        start = plus + 1;
+    }
+    if (keys.empty() && mods.size() == 1 && mods[0] == VK_LWIN) return mods;   // the Windows key on its own
+    if (keys.empty()) return {};
+    mods.insert(mods.end(), keys.begin(), keys.end());
+    return mods;
+}
+
+bool IsWincastAction(const std::wstring& id) { return id.rfind(L"wincast_", 0) == 0; }
+
+void KeyChord(const std::vector<WORD>& vks) {
+    if (vks.empty()) return;
+    std::vector<INPUT> in;
+    for (WORD vk : vks) in.push_back(KeyInput(vk, false));
+    for (auto it = vks.rbegin(); it != vks.rend(); ++it) in.push_back(KeyInput(*it, true));
+    SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
+}
+
+void KeyDown(WORD vk) {
+    { std::lock_guard g(g_lock); g_keysDown.insert(vk); }
+    INPUT in = KeyInput(vk, false);
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void KeyUp(WORD vk) {
+    { std::lock_guard g(g_lock); g_keysDown.erase(vk); }
+    INPUT in = KeyInput(vk, true);
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void MouseMove(int dx, int dy) {
+    if (!dx && !dy) return;
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = dx;
+    in.mi.dy = dy;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    in.mi.dwExtraInfo = kOwnInputTag;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void MouseButton(int button, bool down) {
+    static const DWORD kDown[3] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN };
+    static const DWORD kUp[3] = { MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP };
+    button = std::clamp(button, 0, 2);
+    { std::lock_guard g(g_lock); g_mouseDown[button] = down; }
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = down ? kDown[button] : kUp[button];
+    in.mi.dwExtraInfo = kOwnInputTag;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void Wheel(int amount, bool horizontal) {
+    if (!amount) return;
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.mouseData = static_cast<DWORD>(amount);
+    in.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+    in.mi.dwExtraInfo = kOwnInputTag;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+bool Perform(const std::wstring& id, bool down) {
+    if (id.empty() || IsWincastAction(id)) return false;
+    if (id.rfind(L"keys:", 0) == 0) {
+        if (!down || IsDestructive(id)) return false;
+        auto vks = ParseChord(id.substr(5));
+        if (vks.empty()) return false;
+        KeyChord(vks);
+        return true;
+    }
+    const Action* a = Find(id);
+    if (!a) return false;
+    if (a->kind == Kind::Held) {
+        if (id == L"mouse_left") MouseButton(0, down);
+        else if (id == L"mouse_right") MouseButton(1, down);
+        else if (id == L"mouse_middle") MouseButton(2, down);
+        return true;
+    }
+    if (!down) return true;
+    if (id == L"right_click") { MouseButton(1, true); MouseButton(1, false); return true; }
+    if (id == L"double_click") { MouseButton(0, true); MouseButton(0, false); MouseButton(0, true); MouseButton(0, false); return true; }
+    if (id == L"lock") return LockWorkStation() != FALSE;
+    if (id == L"play_pause") { KeyChord({ VK_MEDIA_PLAY_PAUSE }); return true; }
+    if (id == L"next_track") { KeyChord({ VK_MEDIA_NEXT_TRACK }); return true; }
+    if (id == L"prev_track") { KeyChord({ VK_MEDIA_PREV_TRACK }); return true; }
+    if (id == L"volume_up") { KeyChord({ VK_VOLUME_UP }); return true; }
+    if (id == L"volume_down") { KeyChord({ VK_VOLUME_DOWN }); return true; }
+    if (id == L"mute") { KeyChord({ VK_VOLUME_MUTE }); return true; }
+    if (id == L"brightness_up") { SpawnBrightness(10); return true; }
+    if (id == L"brightness_down") { SpawnBrightness(-10); return true; }
+    if (a->keys && *a->keys) {
+        auto vks = ParseChord(a->keys);
+        if (vks.empty()) return false;
+        KeyChord(vks);
+        return true;
+    }
+    return false;
+}
+
+void AltTabSession::Step(bool forward) {
+    if (!m_active) {
+        KeyDown(VK_MENU);
+        m_active = true;
+    }
+    if (forward) KeyChord({ VK_TAB });
+    else KeyChord({ VK_SHIFT, VK_TAB });
+}
+
+void AltTabSession::End() {
+    if (!m_active) return;
+    m_active = false;
+    KeyUp(VK_MENU);
+}
+
+void ReleaseAll() {
+    std::set<WORD> keys;
+    bool mouse[3];
+    {
+        std::lock_guard g(g_lock);
+        keys = g_keysDown;
+        g_keysDown.clear();
+        std::copy(std::begin(g_mouseDown), std::end(g_mouseDown), mouse);
+        std::fill(std::begin(g_mouseDown), std::end(g_mouseDown), false);
+    }
+    for (WORD vk : keys) { INPUT in = KeyInput(vk, true); SendInput(1, &in, sizeof(INPUT)); }
+    for (int b = 0; b < 3; ++b) {
+        if (!mouse[b]) continue;
+        static const DWORD kUp[3] = { MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP };
+        INPUT in = {};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = kUp[b];
+        in.mi.dwExtraInfo = kOwnInputTag;
+        SendInput(1, &in, sizeof(INPUT));
+    }
+}
+
+// `Wincast.exe --brightness <delta>`: changes the laptop panel's brightness through WMI, then exits
+int BrightnessHelperMain(int delta) {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr);
+    int rc = 1;
+    IWbemLocator* locator = nullptr;
+    IWbemServices* services = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_IWbemLocator, reinterpret_cast<void**>(&locator))) &&
+        SUCCEEDED(locator->ConnectServer(_bstr_t(L"ROOT\\WMI"), nullptr, nullptr, nullptr, 0, nullptr, nullptr, &services))) {
+        CoSetProxyBlanket(services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+        int current = -1;
+        IEnumWbemClassObject* en = nullptr;
+        if (SUCCEEDED(services->ExecQuery(_bstr_t(L"WQL"), _bstr_t(L"SELECT CurrentBrightness FROM WmiMonitorBrightness"),
+                                          WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en))) {
+            IWbemClassObject* obj = nullptr;
+            ULONG got = 0;
+            if (en->Next(3000, 1, &obj, &got) == S_OK && got) {
+                VARIANT v;
+                VariantInit(&v);
+                if (SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &v, nullptr, nullptr))) current = v.vt == VT_UI1 ? v.bVal : static_cast<int>(v.lVal);
+                VariantClear(&v);
+                obj->Release();
+            }
+            en->Release();
+        }
+        if (current >= 0) {
+            const int target = std::clamp(current + delta, 0, 100);
+            IEnumWbemClassObject* methods = nullptr;
+            if (SUCCEEDED(services->ExecQuery(_bstr_t(L"WQL"), _bstr_t(L"SELECT * FROM WmiMonitorBrightnessMethods"),
+                                              WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &methods))) {
+                IWbemClassObject* inst = nullptr;
+                ULONG got = 0;
+                if (methods->Next(3000, 1, &inst, &got) == S_OK && got) {
+                    VARIANT path;
+                    VariantInit(&path);
+                    IWbemClassObject* cls = nullptr;
+                    IWbemClassObject* inDef = nullptr;
+                    IWbemClassObject* args = nullptr;
+                    if (SUCCEEDED(inst->Get(L"__PATH", 0, &path, nullptr, nullptr)) &&
+                        SUCCEEDED(services->GetObject(_bstr_t(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr)) &&
+                        SUCCEEDED(cls->GetMethod(L"WmiSetBrightness", 0, &inDef, nullptr)) &&
+                        SUCCEEDED(inDef->SpawnInstance(0, &args))) {
+                        VARIANT t; VariantInit(&t); t.vt = VT_I4; t.lVal = 0;
+                        VARIANT b; VariantInit(&b); b.vt = VT_UI1; b.bVal = static_cast<BYTE>(target);
+                        args->Put(L"Timeout", 0, &t, 0);
+                        args->Put(L"Brightness", 0, &b, 0);
+                        if (SUCCEEDED(services->ExecMethod(path.bstrVal, _bstr_t(L"WmiSetBrightness"), 0, nullptr, args, nullptr, nullptr))) rc = 0;
+                    }
+                    if (args) args->Release();
+                    if (inDef) inDef->Release();
+                    if (cls) cls->Release();
+                    VariantClear(&path);
+                    inst->Release();
+                }
+                methods->Release();
+            }
+        }
+    }
+    if (services) services->Release();
+    if (locator) locator->Release();
+    CoUninitialize();
+    return rc;
+}
+
+} // namespace Wincast::Engine::Actions

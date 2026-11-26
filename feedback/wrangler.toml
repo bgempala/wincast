@@ -1,0 +1,51 @@
+# Wincast feedback / crash-report endpoint.
+# Everything below is a placeholder until the owner follows DEPLOY.md.
+name = "wincast-feedback"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+# A desktop client is the only caller; there is no website to serve.
+workers_dev = true
+
+# Keep console output (which never contains IPs or report contents) but do NOT
+# record per-request invocation logs, which would include client metadata.
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+
+[vars]
+GH_OWNER = "bgempala"
+GH_REPO = "wincast-feedback"
+# Reports allowed per client per clock hour, and across all clients per hour.
+PER_IP_HOURLY_LIMIT = "10"
+GLOBAL_HOURLY_LIMIT = "300"
+# Optional e-mail notice per report (also needs the [[send_email]] block below).
+# NOTIFY_EMAIL = "you@example.com"
+# NOTIFY_FROM = "feedback@your-domain.example"
+
+# Secrets (set with `wrangler secret put`, never written here):
+#   GH_TOKEN        fine-grained token, Issues: read/write on the feedback repo only
+#   RATE_LIMIT_KEY  random 32-byte hex string; keys the rate-limit counters
+
+# Private bucket for attachments (screenshots, minidumps, logs).
+[[r2_buckets]]
+binding = "REPORTS"
+bucket_name = "wincast-feedback-reports"
+
+# Hourly rate-limit counters. The Workers rate-limiting binding only supports
+# 10 s / 60 s periods, so an hourly window needs a Durable Object.
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RateLimiter"]
+
+# Optional: uncomment after enabling Email Routing on a domain you own and
+# verifying the destination address (see DEPLOY.md, step 9).
+# [[send_email]]
+# name = "NOTIFIER"
+# destination_address = "you@example.com"

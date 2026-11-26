@@ -1,0 +1,73 @@
+{
+  "activation_key": "Win",
+  "theme": "system",
+  "window_width": 750,
+  "window_height": 540,
+  "gpu_rendering": false,
+  "max_results": 12,
+  "default_search_engine": "https://www.google.com/search?q={query}",
+  "ollama_endpoint": "http://127.0.0.1:11434",
+  "ollama_model": "",
+  "ollama_autostart": true,
+  "ollama_gpu_only": true,
+  "ollama_think": false,
+  "ai_actions": true,
+  "enable_everything_ipc": true,
+  "enable_window_hotkeys": true,
+  "index_depth": 3,
+  "index_folders": [],
+  "web_engines": [
+    {
+      "prefix": "g",
+      "name": "Google",
+      "url": "https://www.google.com/search?q={query}"
+    },
+    {
+      "prefix": "yt",
+      "name": "YouTube",
+      "url": "https://www.youtube.com/results?search_query={query}"
+    },
+    {
+      "prefix": "gh",
+      "name": "GitHub",
+      "url": "https://github.com/search?q={query}"
+    },
+    {
+      "prefix": "wiki",
+      "name": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Special:Search?search={query}"
+    },
+    {
+      "prefix": "w",
+      "name": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Special:Search?search={query}"
+    },
+    {
+      "prefix": "ddg",
+      "name": "DuckDuckGo",
+      "url": "https://duckduckgo.com/?q={query}"
+    },
+    {
+      "prefix": "b",
+      "name": "Bing",
+      "url": "https://www.bing.com/search?q={query}"
+    },
+    {
+      "prefix": "maps",
+      "name": "Google Maps",
+      "url": "https://www.google.com/maps/search/{query}"
+    },
+    {
+      "prefix": "so",
+      "name": "Stack Overflow",
+      "url": "https://stackoverflow.com/search?q={query}"
+    },
+    {
+      "prefix": "r",
+      "name": "Reddit",
+      "url": "https://www.reddit.com/search/?q={query}"
+    }
+  ],
+  "ai_confirm_automation": true,
+  "hotkeys": []
+}
