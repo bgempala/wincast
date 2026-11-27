@@ -12,10 +12,10 @@ namespace Wincast { struct AppConfig; }
 // and keeps it in an outbox when the PC is offline. Nothing is ever sent without the user pressing Send.
 namespace Wincast::Engine::Feedback {
 
-// Where reports go. Empty until the endpoint is deployed; Send() then explains instead of sending.
-// Set at build time (-DWINCAST_FEEDBACK_URL=...) or here.
+// Where reports go: the Cloudflare Worker in feedback/ (deployed on 27 Nov 2026). A fork can point it elsewhere
+// with -DWINCAST_FEEDBACK_URL=..., or set it to L"" to turn sending off (Send() then explains instead of sending).
 #ifndef WINCAST_FEEDBACK_URL
-#define WINCAST_FEEDBACK_URL L""
+#define WINCAST_FEEDBACK_URL L"https://feedback.wincast.workers.dev/v1/report"
 #endif
 
 // False while WINCAST_FEEDBACK_URL is empty: feedback then opens the website's support page instead, and crash
@@ -93,5 +93,7 @@ size_t OutboxCount();
 // Folder of queued reports (%LOCALAPPDATA%\Wincast\outbox); tests may point it elsewhere.
 std::wstring OutboxDir();
 void SetOutboxDirForTest(const std::wstring& dir);
+// Tests send to this address instead of the real service, so a test run never files a real report.
+void SetEndpointForTest(const std::wstring& url);
 
 } // namespace Wincast::Engine::Feedback

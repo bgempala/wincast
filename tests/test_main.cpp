@@ -3010,18 +3010,20 @@ void TestFeedback() {
     payload = F::BuildPayload(crash, ctx, error);
     TEST_ASSERT(!payload.empty() && payload.find("e30=") != std::string::npos, "Crash reports may have no text and carry their files");
 
-    // Not connected yet in this build: the report waits in the outbox instead of being lost
+    // Offline: the report waits in the outbox instead of being lost. The test points Send at a local port nothing
+    // listens on, so a test run never reaches the real feedback service.
+    TEST_ASSERT(F::Available(), "This build sends feedback to the real service");
     std::wstring outbox = (std::filesystem::temp_directory_path() / L"wincast_outbox_test").wstring();
     std::error_code ec;
     std::filesystem::remove_all(outbox, ec);
     F::SetOutboxDirForTest(outbox);
+    F::SetEndpointForTest(L"http://127.0.0.1:9/v1/report");
     std::wstring id;
     bool queued = false;
     bool sent = F::Send(F::BuildPayload(r, ctx, error), id, queued, error);
-    if (std::wstring(WINCAST_FEEDBACK_URL).empty()) {
-        TEST_ASSERT(!sent && queued && F::OutboxCount() == 1, "Without an endpoint the report is kept for later");
-        TEST_ASSERT(F::FlushOutbox() == 0 && F::OutboxCount() == 1, "...and stays queued until it can be delivered");
-    }
+    TEST_ASSERT(!sent && queued && F::OutboxCount() == 1, "Without a connection the report is kept for later");
+    TEST_ASSERT(F::FlushOutbox() == 0 && F::OutboxCount() == 1, "...and stays queued until it can be delivered");
+    F::SetEndpointForTest(L"");
     F::SetOutboxDirForTest(L"");
     std::filesystem::remove_all(outbox, ec);
 }

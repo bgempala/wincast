@@ -36,10 +36,10 @@ npx wrangler r2 bucket create wincast-feedback-reports
 
 Buckets are private by default. Do **not** enable "Public access" or an
 `r2.dev` URL for it. Optional but recommended for privacy, delete attachments
-automatically after 90 days:
+automatically after 30 days (with the daily cap below this keeps the bucket inside R2's 10 GB free tier):
 
 ```powershell
-npx wrangler r2 bucket lifecycle add wincast-feedback-reports expire-reports reports/ --expire-days 90
+npx wrangler r2 bucket lifecycle add wincast-feedback-reports expire-reports reports/ --expire-days 30
 ```
 
 ## 4. Create the private GitHub repository
@@ -79,7 +79,8 @@ GH_OWNER = "YOUR_GITHUB_USER"
 ```
 
 `GH_REPO` is already `wincast-feedback`. The limits (`PER_IP_HOURLY_LIMIT = 10`,
-`GLOBAL_HOURLY_LIMIT = 300`) can stay as they are.
+`GLOBAL_HOURLY_LIMIT = 60`, `GLOBAL_DAILY_LIMIT = 150`) can stay as they are: the
+daily cap is what bounds R2 storage, whatever a spammer sends.
 
 ## 7. Deploy
 
@@ -88,7 +89,9 @@ npx wrangler deploy
 ```
 
 On the first deploy Wrangler may ask you to pick a `workers.dev` subdomain. It
-prints the URL, for example `https://wincast-feedback.YOURNAME.workers.dev`.
+prints the URL, for example `https://feedback.YOURNAME.workers.dev`. The subdomain
+is account-wide and public (it ends up in the app), so pick a neutral one, not
+your e-mail name.
 Until step 8 is done the endpoint answers `503 service not configured`, which
 is expected.
 
@@ -118,7 +121,7 @@ Secrets take effect immediately, no redeploy needed.
 Set the URL once (use the one from step 7):
 
 ```powershell
-$u = "https://wincast-feedback.YOURNAME.workers.dev"
+$u = "https://feedback.YOURNAME.workers.dev"
 ```
 
 Health check, expect `{"ok":true}`:
@@ -164,7 +167,7 @@ kept in R2 as `reports/<id>/issue-pending.json`. Fix the setting and send again.
   npx wrangler r2 object get wincast-feedback-reports/reports/WC-ABC234/crash.dmp --remote --file crash.dmp
   ```
 
-- **Logs**: the dashboard (Workers → wincast-feedback → Logs) shows one line per
+- **Logs**: the dashboard (Workers → feedback → Logs) shows one line per
   request with the report id and outcome. Per-request invocation logs are off
   on purpose. `npx wrangler tail` streams live requests *including client IPs*
   in their headers; it stores nothing, but don't save its output.

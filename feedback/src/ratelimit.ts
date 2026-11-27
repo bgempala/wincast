@@ -40,9 +40,16 @@ export interface LimitResult {
   retryAfterSeconds: number;
 }
 
+const DAY_MS = 24 * HOUR_MS;
+
 /**
- * Apply the per-client and global hourly limits. `clientIp` is used only to
- * derive the HMAC name above; it is not returned, stored or logged.
+ * Apply the per-client and global hourly limits and the global daily limit.
+ * `clientIp` is used only to derive the HMAC name above; it is not returned,
+ * stored or logged.
+ *
+ * The daily cap is the cost ceiling: with at most `globalDaily` reports of
+ * about 2 MB a day and R2 objects expiring after 30 days, the bucket cannot
+ * grow past roughly the R2 free tier, however many clients send.
  */
 export async function checkLimits(
   ns: DurableObjectNamespace<RateLimiter>,
@@ -50,6 +57,7 @@ export async function checkLimits(
   clientIp: string,
   perClient: number,
   global: number,
+  globalDaily: number,
   now = Date.now(),
 ): Promise<LimitResult> {
   const hour = Math.floor(now / HOUR_MS);
@@ -61,6 +69,13 @@ export async function checkLimits(
 
   const all = ns.get(ns.idFromName(await counterName(key, "global", hour)));
   if (!(await all.hit(global, windowEndsAt))) return { allowed: false, retryAfterSeconds };
+
+  const day = Math.floor(now / DAY_MS);
+  const dayEndsAt = (day + 1) * DAY_MS;
+  const daily = ns.get(ns.idFromName(await counterName(key, "global-day", day)));
+  if (!(await daily.hit(globalDaily, dayEndsAt))) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((dayEndsAt - now) / 1000)) };
+  }
 
   return { allowed: true, retryAfterSeconds: 0 };
 }

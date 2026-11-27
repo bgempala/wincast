@@ -331,11 +331,26 @@ void SetOutboxDirForTest(const std::wstring& dir) {
 }
 
 namespace {
+std::mutex g_endpointLock;
+std::wstring g_endpointOverride;
+} // namespace
+
+void SetEndpointForTest(const std::wstring& url) {
+    std::lock_guard<std::mutex> guard(g_endpointLock);
+    g_endpointOverride = url;
+}
+
+namespace {
 
 enum class Outcome { Delivered, Retry, Rejected };
 
+std::wstring Endpoint() {
+    std::lock_guard<std::mutex> guard(g_endpointLock);
+    return g_endpointOverride.empty() ? std::wstring(WINCAST_FEEDBACK_URL) : g_endpointOverride;
+}
+
 Outcome Post(const std::string& payload, std::wstring& reportId, std::wstring& error) {
-    const std::wstring url = WINCAST_FEEDBACK_URL;
+    const std::wstring url = Endpoint();
     if (url.empty()) {
         error = L"Feedback isn't connected in this build yet.";
         return Outcome::Retry;

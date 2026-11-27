@@ -24,6 +24,7 @@ export interface Env {
   RATE_LIMIT_KEY: string;
   PER_IP_HOURLY_LIMIT?: string;
   GLOBAL_HOURLY_LIMIT?: string;
+  GLOBAL_DAILY_LIMIT?: string;
   NOTIFY_EMAIL?: string;
   NOTIFY_FROM?: string;
   NOTIFIER?: SendEmail;
@@ -169,7 +170,8 @@ async function handleReport(request: Request, env: Env, ctx: ExecutionContext): 
     env.RATE_LIMIT_KEY,
     request.headers.get("cf-connecting-ip") ?? "unknown",
     positiveInt(env.PER_IP_HOURLY_LIMIT, 10),
-    positiveInt(env.GLOBAL_HOURLY_LIMIT, 300),
+    positiveInt(env.GLOBAL_HOURLY_LIMIT, 60),
+    positiveInt(env.GLOBAL_DAILY_LIMIT, 150),
   );
   if (!limit.allowed) {
     log({ event: "rate_limited" });

@@ -12,7 +12,7 @@ Setup and deployment: see [DEPLOY.md](DEPLOY.md).
 
 ## API (schema 1)
 
-Base URL: `https://wincast-feedback.<account>.workers.dev` (or a custom domain).
+Base URL: `https://feedback.wincast.workers.dev` (a fork deploys its own and builds the app with `-DWINCAST_FEEDBACK_URL=...`).
 All responses are JSON with `Cache-Control: no-store`. There is no CORS: the
 only client is the desktop app.
 
@@ -63,7 +63,7 @@ valid UTF-8 for `application/json` and `text/plain`.
 | `201` | `{"id":"WC-XXXXXX"}` | Report stored and issue created. The id uses `23456789ABCDEFGHJKMNPQRSTVWXYZ`; show it to the user. |
 | `400` | `{"error":"..."}` | Wrong content type, invalid JSON, schema or per-field size problem (text, email, log, settings, attachment count/type/content). |
 | `413` | `{"error":"body too large"}` / `{"error":"attachments too large"}` | Body over 3 MB, or attachments over 2 MB decoded. |
-| `429` | `{"error":"..."}` + `Retry-After: <seconds>` | More than 10 reports this clock hour from this IP, or the global hourly cap (default 300) is reached. Every POST that passes the content-type and size checks counts. |
+| `429` | `{"error":"..."}` + `Retry-After: <seconds>` | More than 10 reports this clock hour from this IP, or the global hourly cap (default 60) or daily cap (default 150, per UTC day) is reached. Every POST that passes the content-type and size checks counts. |
 | `502` | `{"error":"..."}` | GitHub or R2 unavailable. Retry later (the app should queue the report). |
 | `503` | `{"error":"service not configured"}` | Deployment is missing its secrets. |
 | `405` | `{"error":"method not allowed"}` + `Allow` | Wrong method on a known path. |

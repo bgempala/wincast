@@ -308,6 +308,19 @@ describe("rate limiting", () => {
     expect(res.headers.get("retry-after")).toBeTruthy();
     expect(calls).toHaveLength(1);
   });
+
+  it("applies the global daily cap across clients and hours", async () => {
+    const { calls } = mockGitHub();
+    // Like the hourly cap, the daily counter is shared; a limit of 1 refuses
+    // the second report and asks the client to wait until the day ends.
+    expect((await post(validReport(), { env: { GLOBAL_DAILY_LIMIT: "1000" } })).status).toBe(201);
+    const res = await post(validReport(), { env: { GLOBAL_DAILY_LIMIT: "1" } });
+    expect(res.status).toBe(429);
+    const retry = Number(res.headers.get("retry-after"));
+    expect(retry).toBeGreaterThan(0);
+    expect(retry).toBeLessThanOrEqual(86400);
+    expect(calls).toHaveLength(1);
+  });
 });
 
 describe("privacy", () => {
