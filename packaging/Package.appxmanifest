@@ -14,7 +14,8 @@
   <Identity Name="@IDENTITY_NAME@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Wincast</DisplayName>
+    <!-- Must match the name reserved in Partner Center ("Wincast" was taken) -->
+    <DisplayName>Wincast Launcher</DisplayName>
     <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>A fast keyboard launcher for Windows 11: apps, files, settings, maths, currency, window snapping, writing tools and screen text, an optional AI assistant (local through Ollama, installed separately, or a cloud provider you choose) and control of the PC with a game controller.</Description>
@@ -32,7 +33,7 @@
   <Applications>
     <!-- The launcher people open from Start -->
     <Application Id="Wincast" Executable="Wincast.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Wincast" Description="Keyboard launcher with an AI assistant and game controller control"
+      <uap:VisualElements DisplayName="Wincast Launcher" Description="Keyboard launcher with an AI assistant and game controller control"
                           BackgroundColor="transparent"
                           Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />

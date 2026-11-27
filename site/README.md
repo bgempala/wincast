@@ -61,12 +61,11 @@ After publishing, use these in Partner Center:
 
 ## Placeholders to fill before publishing
 
-Search the folder for `TODO`, `#store`, `#github` and `example.com`:
+Search the folder for `TODO` and `#store` (the support address, `wincastlauncher@outlook.com`, is filled in):
 
 | Placeholder | Where | Replace with |
 |---|---|---|
 | `#store` | `index.html` (button), `help.html` (Getting started) | The Microsoft Store listing URL (`https://apps.microsoft.com/detail/<product id>`) |
-| `support@example.com` | `privacy.html` (Contact), `support.html` (Email) | The dedicated support address (not a personal one); also remove the yellow `TODO: real address` labels |
 | `Unreleased` | `changelog.html` | The 0.9.0 release date |
 
 ## Check against the shipped build

@@ -1,6 +1,7 @@
 # Builds Wincast's MSIX package from build\Release (run build.bat first).
 #
 #   .\packaging\make-msix.ps1                 -> packaging\out\Wincast_<version>_x64.msix (unsigned) + the layout folder
+#   .\packaging\make-msix.ps1 -Store          -> the same with the Partner Center identity: upload the .msixupload
 #   .\packaging\make-msix.ps1 -Register       -> also registers the layout for a test run (Developer Mode, no certificate)
 #   .\packaging\make-msix.ps1 -PfxPath x.pfx  -> also signs the .msix (the certificate's subject must equal -Publisher)
 #
@@ -11,11 +12,17 @@ param(
     [string]$IdentityName = "Wincast.Dev",
     [string]$Publisher = "CN=Wincast Dev",
     [string]$PublisherDisplayName = "Wincast (development build)",
+    [switch]$Store,      # the identity Partner Center assigned to "Wincast Launcher" (Store ID 9N3SW138BSC0)
     [switch]$Register,
     [string]$PfxPath,
     [string]$PfxPassword
 )
 $ErrorActionPreference = "Stop"
+if ($Store) {
+    $IdentityName = "Proxly.WincastLauncher"
+    $Publisher = "CN=8B6FE748-0549-4F4A-A4C4-BE63E52B3194"
+    $PublisherDisplayName = "Proxly"
+}
 $root = Split-Path $PSScriptRoot -Parent
 $release = Join-Path $root "build\Release"
 $out = Join-Path $PSScriptRoot "out"

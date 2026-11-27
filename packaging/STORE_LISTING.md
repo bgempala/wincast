@@ -8,12 +8,12 @@ version 7.20 (in force from 22 October 2026). Items marked **YOU** need the acco
 | Step | Who | Status |
 |---|---|---|
 | Partner Center individual developer account | **YOU** | to do |
-| Reserve the name "Wincast" (Apps and games > New product > MSIX or PWA app) | **YOU** | to do |
+| Reserve the name (Apps and games > New product > MSIX or PWA app) | done | **Wincast Launcher**, Store ID `9N3SW138BSC0` (26 Nov 2026; "Wincast" was taken). Submit within 3 months or the reservation lapses |
 | Copy Identity Name, Publisher (CN=...) and Publisher display name from Product management > Product identity, run `make-msix.ps1 -IdentityName <...> -Publisher "<CN=...>" -PublisherDisplayName "<...>"` | **YOU** gives the values, Claude builds | to do |
 | Website live on GitHub Pages (privacy policy URL must work during review, policy 10.5.1) | **YOU** creates the repo, Claude prepares it | to do |
-| Support email (dedicated, not personal) in `site/privacy.html` and `site/support.html` | **YOU** | to do |
+| Support email (dedicated, not personal) in `site/privacy.html` and `site/support.html` | done | `wincastlauncher@outlook.com` (an alias on the Microsoft account, 27 Nov 2026) |
 | Feedback service deployed (`feedback/DEPLOY.md`), then build with `-DWINCAST_FEEDBACK_URL=...` | **YOU** (Cloudflare account) | optional for 0.9: without it, feedback opens the support page and crash reports stay on the PC |
-| Store link in `site/index.html` and `site/help.html` (`https://apps.microsoft.com/detail/<Store ID>`) | Claude, once the Store ID exists | to do |
+| Store link in `site/index.html` and `site/help.html`: `https://apps.microsoft.com/detail/9N3SW138BSC0` | Claude, once the app is live | to do |
 
 ## 1. Packages
 
@@ -64,7 +64,7 @@ under-declare to get a lower rating (policy 11.11).
 
 ## 4. Store listing (English)
 
-**Product name:** Wincast
+**Product name:** Wincast Launcher (the reserved name; the app calls itself Wincast inside)
 
 **Short description** (shown on top, max 1000 chars but keep it short):
 
@@ -124,7 +124,9 @@ under-declare to get a lower rating (policy 11.11).
 - Control the PC with a game controller
 - No account, no telemetry
 
-**Screenshots** (at least 1, 1366 x 768 or larger, PNG; up to 10). Take them from the installed package at 100 %
+**Screenshots:** upload `packaging/screenshots/01_search.png` ... `07_welcome.png` in that order (1920 x 1080, made by `packaging/make-screenshots.py` from wincast_snap's renders). The plan they follow, for retaking them from the real app:
+
+(At least 1, 1366 x 768 or larger, PNG; up to 10.) Take them from the installed package at 100 %
 scale on a plain wallpaper, with no personal files, names or chats visible:
 1. Search for an app with results (dark theme)
 2. Maths and currency results
