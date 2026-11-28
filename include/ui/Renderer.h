@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <set>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -113,55 +114,106 @@ struct AiViewModel {
     bool generating = false;
     bool showCursor = true;
     int tick = 0;             // drives the animated dots
+    bool stepSummary = false; // Settings > AI > Show steps: "A summary" folds the done steps into one line
+    // What is unfolded: (message index, -1) its thinking, (message index, n) the step at actionLog[n] with its output
+    const std::set<std::pair<size_t, int>>* expanded = nullptr;
+    size_t copied = static_cast<size_t>(-1);     // the answer just copied: its button shows a check for a moment
+    size_t speaking = static_cast<size_t>(-1);   // the answer being read aloud: its button stops it
 };
 
 // ---- Settings panel -------------------------------------------------------------------------
 
-enum class RowKind { Header, Note, Toggle, Choice, Number, Text, Button, Hotkey, AddHotkey, Capture };
+// Preview: a wheel drawn in the page (options = slice labels, optionIndex = the highlighted one, value = centre text)
+// Hero: a page's top (glyph, label = name, hint = what it does; id != 0 = the feature's on / off switch, `on`)
+// Link: opens a sub-page or goes to a setting (value = its state, drawn with a chevron)
+// Empty: an empty list (glyph, label, hint), drawn as a soft card
+enum class RowKind { Header, Note, Toggle, Choice, Number, Text, Button, Hotkey, AddHotkey, Capture, Preview, Hero, Link, Empty };
 
 struct SettingsRow {
     RowKind kind = RowKind::Note;
-    int id = 0;               // identifies the setting this row edits
+    int id = 0;               // identifies the setting this row edits (a Header's id: its "+ Add" target)
     std::wstring label;
     std::wstring value;       // current value / button caption / key chord
-    std::wstring hint;        // second line (explanation or status)
+    std::wstring hint;        // second line (explanation or status); wraps onto up to three lines
     bool on = false;          // toggles
     bool enabled = true;
     int tone = 0;             // hint colour: 0 dim, 1 good, 2 warning, 3 error, 4 accent
     std::vector<std::wstring> options;  // Choice rows drawn as a segmented control (Theme: System / Light / Dark)
     int optionIndex = -1;               // the selected one
-    bool selectable() const { return kind != RowKind::Header && kind != RowKind::Note && enabled; }
+    wchar_t glyph = 0;                  // Hero / Empty / Link: Segoe Fluent Icons symbol
+    int lines = 1;                      // lines the hint takes at the current width (set from the renderer's measure)
+    bool resettable = false;            // changed from its default: a reset arrow before the control, Backspace resets
+    std::vector<uint32_t> swatches;     // 0xRRGGBB dots drawn before the value (theme previews)
+    bool selectable() const {
+        if (!enabled) return false;
+        switch (kind) {
+            case RowKind::Header: case RowKind::Note: case RowKind::Preview: case RowKind::Empty: return false;
+            case RowKind::Hero: return id != 0;
+            default: return true;
+        }
+    }
 };
 
 struct SettingsViewModel {
     std::wstring title = L"Settings";
     std::wstring page;                // big title above the rows: the tab, or "Shortcut" in the editor
+    std::wstring parent;              // a sub-page: the page it belongs to ("AI" in "AI > Provider"), drawn with a back arrow
     std::vector<std::wstring> tabs;
-    int tab = 0;
+    std::vector<std::wstring> tabGroups;   // per tab: a group label drawn above it ("" = none)
+    int tab = 0;                      // -1: none highlighted (search results)
     bool showTabs = true;
+    bool showSearch = false;          // the search box at the top of the sidebar
+    bool searching = false;           // typing goes into it
+    std::wstring searchText;
     std::vector<SettingsRow> rows;
     int selected = 0;
     float scroll = 0.0f;              // content scroll in DIPs
     bool editingText = false;         // selected Text row is being edited
     const Util::TextInput* input = nullptr;
     bool showCursor = true;
+
+    // The welcome tour: when active, the page is an animated stage with a title and a few lines (no rows)
+    struct TourModel {
+        bool active = false;
+        int scene = 0;            // Tour::Scene
+        int page = 0, count = 0;
+        double t = 0.0;           // seconds since the page appeared
+        bool still = false;       // reduced motion: everything in place, no entrance
+        std::wstring title, body, keys;
+    } tour;
 };
 
 namespace SettingsLayout {
-    constexpr float kSidebarW = 176.0f;
+    constexpr float kSidebarW = 184.0f;
     constexpr float kHeaderH = 52.0f;
-    constexpr float kTabH = 36.0f;
+    constexpr float kTabH = 30.0f;
+    constexpr float kGroupH = 26.0f;          // a group label above a run of tabs
+    constexpr float kSearchH = 32.0f;         // the sidebar's search box
     constexpr float kPad = 10.0f;
     constexpr float kPageTitleH = 46.0f;
     constexpr float kSegmentW = 64.0f;
     constexpr float kControlInset = 14.0f;   // controls stop this far from the row's right edge
+    constexpr float kHintLineH = 17.0f;      // each extra line of a wrapped hint
+
+    // The renderer measures how many lines a row's hint wraps onto at a window width (set while a renderer lives)
+    using MeasureFn = int (*)(void* ctx, const SettingsRow& row, float width);
+    struct Measurer { MeasureFn fn = nullptr; void* ctx = nullptr; };
+    inline Measurer& Measure() { static Measurer m; return m; }
+    // ...and how wide a row's control is (where the reset arrow sits)
+    using WidthFn = float (*)(void* ctx, const SettingsRow& row);
+    struct ControlWidther { WidthFn fn = nullptr; void* ctx = nullptr; };
+    inline ControlWidther& ControlWidth() { static ControlWidther m; return m; }
 
     inline float RowHeight(const SettingsRow& r) {
+        const float extra = static_cast<float>(std::clamp(r.lines, 1, 3) - 1) * kHintLineH;
         switch (r.kind) {
-            case RowKind::Header: return 38.0f;
-            case RowKind::Note: return r.hint.empty() ? 32.0f : 46.0f;
+            case RowKind::Header: return r.label.empty() ? 8.0f : 38.0f;
+            case RowKind::Note: return (r.hint.empty() ? 32.0f : 46.0f) + extra;
             case RowKind::Hotkey: return 56.0f;
-            default: return r.hint.empty() ? 50.0f : 60.0f;
+            case RowKind::Preview: return 250.0f;
+            case RowKind::Hero: return 88.0f + extra;
+            case RowKind::Empty: return 96.0f + extra;
+            default: return (r.hint.empty() ? 50.0f : 60.0f) + extra;
         }
     }
 
@@ -177,6 +229,29 @@ namespace SettingsLayout {
 
     // Right edge of a row's control for a window `width` wide.
     inline float ControlRight(float width) { return width - 16.0f - kControlInset; }
+
+    // The sidebar: the search box, then the tabs with their group labels
+    inline float SearchTop() { return kHeaderH + 10.0f; }
+    inline float TabsTop(bool showSearch) { return kHeaderH + 10.0f + (showSearch ? kSearchH + 10.0f : 0.0f); }
+    inline float TabTop(int i, bool showSearch, const std::vector<std::wstring>& groups) {
+        float y = TabsTop(showSearch);
+        for (int k = 0; k <= i; ++k) {
+            if (k < static_cast<int>(groups.size()) && !groups[static_cast<size_t>(k)].empty()) y += kGroupH;
+            if (k < i) y += kTabH;
+        }
+        return y;
+    }
+    // Which tab y falls on (-1: none)
+    inline int TabAt(float y, int count, bool showSearch, const std::vector<std::wstring>& groups) {
+        for (int i = 0; i < count; ++i) {
+            const float top = TabTop(i, showSearch, groups);
+            if (y >= top && y < top + kTabH) return i;
+        }
+        return -1;
+    }
+    inline bool InSearchBox(float x, float y, bool showSearch) {
+        return showSearch && x < kSidebarW && y >= SearchTop() && y < SearchTop() + kSearchH;
+    }
 
     // Which segment of a segmented Choice row x falls on, or -1.
     inline int SegmentAt(const SettingsRow& r, float x, float width) {
@@ -204,6 +279,8 @@ public:
 
     void Resize(UINT widthPx, UINT heightPx);
     void SetDpi(float dpi);
+    // Settings > AI > Chat text size: the answers' and code's text, 1 = normal
+    void SetChatTextScale(float scale);
     void SetTheme(const ThemeColors& theme);
 
     // glass: Windows draws a frosted backdrop behind the window; we lay a translucent tint over it.
@@ -238,9 +315,17 @@ public:
     void DrawAiView(const AiViewModel& vm, float width, float height, float& scrollY, bool stickToBottom);
 
     void DrawSettings(const SettingsViewModel& vm, float width, float height);
+    // How many lines a Settings row's hint wraps onto in a content area `contentWidth` wide, and how wide its control is
+    int SettingsHintLines(const SettingsRow& row, float contentWidth);
+    float SettingsControlWidth(const SettingsRow& row);
 
     // Largest scroll offset used by the last DrawAiView call.
     float AiMaxScroll() const { return m_aiMaxScroll; }
+    // The chat's foldable rows ("Thinking", "Ran a command") and an answer's buttons, as last drawn: which one is at a
+    // window point. item: -1 thinking, n a step, kAiCopy / kAiSpeak an answer's Copy / Read aloud
+    static constexpr int kAiCopy = -2, kAiSpeak = -3;
+    bool AiToggleAt(float x, float y, size_t& message, int& item) const;
+    std::vector<std::pair<size_t, int>> AiToggles() const;
 
     // Segoe Fluent Icons code point for a result (0 = none), exposed for tests.
     static wchar_t GlyphForEmoji(const std::wstring& emoji);
@@ -251,6 +336,9 @@ private:
     void DiscardDeviceResources();
 
     IDWriteTextFormat* MakeFormat(const wchar_t* family, DWRITE_FONT_WEIGHT weight, float size, bool wrap, bool ellipsis = false);
+    const wchar_t* m_textFamily = L"Segoe UI";
+    const wchar_t* m_monoFamily = L"Consolas";
+    float m_chatScale = 1.0f;
     ID2D1Bitmap* IconFor(const SearchResultItem& item);
     wchar_t GlyphFor(const SearchResultItem& item) const;
 
@@ -299,12 +387,38 @@ private:
     IDWriteTextFormat* m_fmtPage = nullptr;       // settings page title
     IDWriteTextFormat* m_fmtCode = nullptr;
     IDWriteTextFormat* m_fmtInput = nullptr;
+    IDWriteTextFormat* m_fmtSubWrap = nullptr;    // settings hints, wrapped
+    IDWriteTextFormat* m_fmtHeroTitle = nullptr;  // a settings page's hero
+    IDWriteTextFormat* m_fmtGlyphHero = nullptr;
+    std::unordered_map<std::wstring, int> m_hintLines;   // measured hint line counts
+    void RegisterSettingsMeasure();
+    float ChordWidth(const std::wstring& chord);
+    void DrawLogo(const D2D1_RECT_F& r);
+
+    // The welcome tour (RendererTour.cpp): the page under the header, and one stage per scene
+    void DrawTour(const SettingsViewModel::TourModel& tour, float width, float height);
+    void TourHello(const D2D1_RECT_F& stage, double t);
+    void TourSearch(const D2D1_RECT_F& stage, double t);
+    void TourAi(const D2D1_RECT_F& stage, double t);
+    void TourWriting(const D2D1_RECT_F& stage, double t);
+    void TourClipboard(const D2D1_RECT_F& stage, double t);
+    void TourWheel(const D2D1_RECT_F& stage, double t);
+    void TourController(const D2D1_RECT_F& stage, double t);
+    void TourReady(const D2D1_RECT_F& stage, double t);
+    void TourBar(const D2D1_RECT_F& r, const std::wstring& typed, bool caret, float alpha);   // a small search bar
+    void TourCursor(float x, float y, float alpha);   // an arrow pointer
+    void FillEllipse(float cx, float cy, float rx, float ry, const D2D1_COLOR_F& c);
+    void StrokeEllipse(float cx, float cy, float rx, float ry, const D2D1_COLOR_F& c, float width);
+    void FillSlice(float cx, float cy, float r0, float r1, float a0, float a1, const D2D1_COLOR_F& c);   // a ring segment, radians clockwise from up
     bool m_hasFluent = false;                     // Segoe Fluent Icons (Windows 11); else Segoe MDL2 Assets
 
     ThemeColors m_theme = ThemeColors::Dark();
     HWND m_hwnd = nullptr;
     float m_dpi = 96.0f;
     float m_aiMaxScroll = 0.0f;
+    struct AiToggle { D2D1_RECT_F rect; size_t message; int item; };   // content coordinates
+    std::vector<AiToggle> m_aiToggles;
+    float m_aiDy = 0.0f, m_aiViewTop = 0.0f, m_aiViewBottom = 0.0f;
     bool m_useGpu = false;
     bool m_glass = false;
     bool m_frame = true;

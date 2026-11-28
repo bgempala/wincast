@@ -7,6 +7,8 @@
 
 #include "ui/Renderer.h"
 #include "ui/SettingsController.h"
+#include "ui/SettingsIds.h"
+#include "ui/Themes.h"
 #include "engine/ResultGroups.h"
 #include "engine/TextTools.h"
 #include "engine/ChatStore.h"
@@ -19,6 +21,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <set>
 
 #pragma comment(lib, "windowscodecs.lib")
 
@@ -183,7 +186,14 @@ int wmain(int argc, wchar_t** argv) {
         Item(L"chat:2", ItemType::AiChat, L"What's using all my memory?", L"Yesterday 21:10 · 6 messages", L"Chat", L""),
         Item(L"chat:3", ItemType::AiChat, L"Write a polite reply saying I'll send the invoice on Monday", L"Wed 11:05 · 2 messages", L"Chat", L""),
         Item(L"chat:4", ItemType::AiChat, L"टाइमर 10 मिनट का सेट करो", L"3 Nov · 2 messages", L"Chat", L""),
+        Item(L"chat:5", ItemType::AiChat, L"Explain · fatal: unable to access github.com: SSL certificate problem", L"Today 10:02 · 4 messages", L"Screen", L""),
+        Item(L"chat:6", ItemType::AiChat, L"Change tone · Friendly · Hi all, the deploy is moved to Friday", L"Today 15:40 · 6 messages", L"Writing", L""),
+        Item(L"chat:7", ItemType::AiChat, L"Fix spelling and grammar · hey man sorry i couldnt make it", L"Yesterday 19:12 · 4 messages", L"Writing", L""),
     };
+    for (auto& c : chats) {
+        if (c.type != ItemType::AiChat) continue;
+        c.section = c.accessory == L"Writing" ? L"Writing tools" : c.accessory == L"Screen" ? L"Screen text" : L"Chats & projects";
+    }
     Engine::GroupResults(chats);
     Util::TextInput aiQuery;
     aiQuery.SetText(L"/ai ");
@@ -211,7 +221,48 @@ int wmain(int argc, wchar_t** argv) {
     chat[3].stats = L"3.1 s";
     Util::TextInput aiInput;
 
-    std::vector<Engine::ChatMessage> writing(2);
+    // Project work: steps with an edit's diff and a build's output under them
+    // Each round: a short note on what it's doing, its steps (a step with output folds open), its reasoning folded
+    std::vector<Engine::ChatMessage> project(4);
+    project[0].role = L"user";
+    project[0].content = L"The contact form doesn't validate emails. Fix it and run the tests";
+    project[1].role = L"assistant";
+    project[1].thinking = L"The form is probably in a file named contact-something. I'll find it, read how it sends, then add a check before send().";
+    project[1].content = L"Finding the form's code first.";
+    project[1].toolCallsJson = "[{}]";
+    project[1].actionLog = { L"✓ Opened project my-site", L"✓ Found 3 files for **/contact*", L"✓ Read contact.js (82 lines)" };
+    project[2].role = L"assistant";
+    project[2].content = L"It sends without checking the address; adding a check, then running the tests.";
+    project[2].toolCallsJson = "[{}]";
+    project[2].actionLog = {
+        L"✓ Edited contact.js (+3 −1)",
+        std::wstring(1, Engine::kStepDetailMark) + L"@@ line 41\n- if (form.email) send(form);\n+ if (!EMAIL.test(form.email)) {\n+     return showError('Please enter a valid email');\n+ }\n+ send(form);",
+        L"✓ Ran: npm test",
+        std::wstring(1, Engine::kStepDetailMark) + L"PASS  tests/contact.test.js\nTests:       14 passed, 14 total\nTime:        1.92 s",
+    };
+    project[3].role = L"assistant";
+    project[3].content = L"Fixed: the form now checks the address before sending, and all 14 tests pass.";
+    project[3].stats = L"38 s";
+    const std::set<std::pair<size_t, int>> projectOpen = { { 2, 2 } };   // "Ran: npm test" unfolded
+
+    // Still thinking: the row with its latest words underneath
+    std::vector<Engine::ChatMessage> pondering(2);
+    pondering[0].role = L"user";
+    pondering[0].content = L"Is it cheaper to run the heater all day or only when I'm home?";
+    pondering[1].role = L"assistant";
+    pondering[1].thinking = L"The question is about thermal loss. A house loses heat in proportion to the difference between inside and outside. "
+                            L"Keeping it warm all day means the difference is large for longer, so more heat leaks out. Reheating costs energy, "
+                            L"but less than what leaks while it's warm, unless it's a heat pump in deep cold where efficiency drops.";
+
+    // A long answer scrolled to its end: it used to go blank once its top left the view
+    std::vector<Engine::ChatMessage> longAnswer(2);
+    longAnswer[0].role = L"user";
+    longAnswer[0].content = L"List 60 things to check before a release";
+    longAnswer[1].role = L"assistant";
+    for (int n = 1; n <= 60; ++n) longAnswer[1].content += std::to_wstring(n) + L". Check item number " + std::to_wstring(n) + L" of the release list and note anything odd\n";
+    longAnswer[1].stats = L"12 s";
+
+    std::vector<Engine::ChatMessage> writing(6);
     writing[0].role = L"user";
     writing[0].content = L"Change tone · Friendly";
     writing[1].role = L"assistant";
@@ -220,6 +271,19 @@ int wmain(int argc, wchar_t** argv) {
     writing[1].content = after;
     for (const auto& d : Engine::TextTools::DiffWords(before, after)) writing[1].diff.push_back({ static_cast<int>(d.kind), d.text });
     writing[1].stats = L"1.8 s";
+    writing[2].role = L"user";
+    writing[2].content = L"why “heads-up”?";
+    writing[3].role = L"assistant";
+    writing[3].answer = true;
+    writing[3].content = L"“Quick heads-up” warns people casually before the news, so it reads friendlier than “the deploy is moved”.";
+    writing[3].stats = L"0.9 s";
+    writing[4].role = L"user";
+    writing[4].content = L"shorter";
+    writing[5].role = L"assistant";
+    const std::wstring shorter = L"Hi everyone! Heads-up: the deploy moves to Friday so QA can fix two blockers. Please hold off on merging into main until then. Thanks!";
+    writing[5].content = shorter;
+    for (const auto& d : Engine::TextTools::DiffWords(after, shorter)) writing[5].diff.push_back({ static_cast<int>(d.kind), d.text });
+    writing[5].stats = L"1.2 s";
 
     for (int t = 0; t < 2; ++t) {
         const bool dark = t == 0;
@@ -262,6 +326,36 @@ int wmain(int argc, wchar_t** argv) {
             r.DrawFooter(L"AI can be wrong", { { L"Ctrl+M", L"Model" }, { L"Ctrl+N", L"New chat" },
                                                               { L"Ctrl+H", L"History" }, { L"Ctrl+R", L"Report" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
         });
+        Snap(r, theme, 750, 640, scale, outDir + L"\\4_chat_project" + suffix, [&](float w, float h) {
+            AiViewModel vm;
+            vm.messages = &project;
+            vm.input = &aiInput;
+            vm.model = L"gemma4:12b";
+            vm.expanded = &projectOpen;
+            float scroll = 0;
+            r.DrawAiView(vm, w, h, scroll, true);
+            r.DrawFooter(L"AI can be wrong", { { L"Ctrl+N", L"New chat" }, { L"Ctrl+E", L"Details" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
+        });
+        Snap(r, theme, 750, 460, scale, outDir + L"\\4_chat_thinking" + suffix, [&](float w, float h) {
+            AiViewModel vm;
+            vm.messages = &pondering;
+            vm.input = &aiInput;
+            vm.model = L"qwen3:8b";
+            vm.generating = true;
+            vm.tick = 1;
+            float scroll = 0;
+            r.DrawAiView(vm, w, h, scroll, true);
+            r.DrawFooter(L"Thinking", { { L"Esc", L"Stop" } }, h - Layout::kFooterHeight, w);
+        });
+        Snap(r, theme, 750, 620, scale, outDir + L"\\4_chat_long" + suffix, [&](float w, float h) {
+            AiViewModel vm;
+            vm.messages = &longAnswer;
+            vm.input = &aiInput;
+            vm.model = L"gemma4:12b";
+            float scroll = 1.0e6f;   // clamped to the end
+            r.DrawAiView(vm, w, h, scroll, true);
+            r.DrawFooter(L"AI can be wrong", { { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
+        });
         const float chatsH = Layout::kBarHeight + 2 * Layout::kListPad + Layout::kFooterHeight + Layout::ListHeight(chats, 0, static_cast<int>(chats.size()));
         Snap(r, theme, 750, chatsH, scale, outDir + L"\\8_chats" + suffix, [&](float w, float h) {
             SearchViewModel vm;
@@ -281,10 +375,10 @@ int wmain(int argc, wchar_t** argv) {
             vm.model = L"llama3:latest";
             vm.title = L"Writing tools";
             vm.icon = L"✍️";
-            vm.placeholder = L"Refine it: “make it friendlier”, “shorter”, “in French”…";
+            vm.placeholder = L"Ask or change it: “shorter”, “in French”, “why this word?”… “undo” steps back";
             float scroll = 0;
-            r.DrawAiView(vm, w, h, scroll, false);
-            r.DrawFooter(L"Replaces the selection in Outlook", { { L"↵", L"Replace" }, { L"Ctrl+C", L"Copy" }, { L"Ctrl+R", L"Retry" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
+            r.DrawAiView(vm, w, h, scroll, true);
+            r.DrawFooter(L"Version 2", { { L"↵", L"Replace" }, { L"Ctrl+R", L"Retry" }, { L"Ctrl+D", L"Changes" }, { L"Ctrl+H", L"History" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
         });
         Snap(r, theme, 750, 620, scale, outDir + L"\\6_chat_empty" + suffix, [&](float w, float h) {
             std::vector<Engine::ChatMessage> none;
@@ -297,22 +391,141 @@ int wmain(int argc, wchar_t** argv) {
             r.DrawFooter(L"Runs on this PC through Ollama", { { L"Ctrl+N", L"New chat" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
         });
 
+        // The mouse wheel must keep the view where it put it: redraws used to pull it back to the selected row
+        {
+            SettingsController wheel;
+            wheel.Open({});
+            wheel.GoTo(SettingsIds::kTabSearch);   // a page longer than the window
+            const float atStart = wheel.BuildModel(false, 640).scroll;
+            wheel.OnWheel(-3.0f, 640);
+            const float afterThree = wheel.BuildModel(false, 640).scroll;
+            wheel.OnWheel(-30.0f, 640);
+            const float afterMany = wheel.BuildModel(false, 640).scroll;
+            wheel.OnWheel(-0.25f, 640);   // a touchpad's fraction of a notch still moves it (unless already at the end)
+            const float afterBit = wheel.BuildModel(false, 640).scroll;
+            if (!(afterThree > atStart && afterMany > afterThree && afterBit >= afterMany)) {
+                std::wcerr << L"FAIL settings wheel: " << atStart << L" -> " << afterThree << L" -> " << afterMany << L" -> "
+                           << afterBit << std::endl;
+                return 1;
+            }
+            std::wcout << L"settings wheel ok: " << atStart << L" -> " << afterThree << L" -> " << afterMany << std::endl;
+        }
+
         SettingsController settings;
         settings.Open({});
-        for (int tab = 0; tab < 6; ++tab) {
-            if (tab == 1) { settings.OnKeyDown(VK_TAB, false, false); continue; }
-            Snap(r, theme, 750, 640, scale, outDir + L"\\7_settings" + std::to_wstring(tab) + suffix, [&](float w, float h) {
-                SettingsViewModel vm = settings.BuildModel(true, h);
-                r.DrawSettings(vm, w, h);
-                r.DrawFooter(settings.StatusText(), settings.Pills(), h - Layout::kFooterHeight, w);
-            });
-            settings.OnKeyDown(VK_TAB, false, false);
+        auto snapSettings = [&](SettingsController& c, const std::wstring& name) {
+            for (int pass = 0; pass < 2; ++pass)   // the first pass measures wrapped hints, the second draws with them
+                Snap(r, theme, 750, 640, scale, outDir + L"\\" + name + suffix, [&](float w, float h) {
+                    SettingsViewModel vm = c.BuildModel(true, h, w);
+                    r.DrawSettings(vm, w, h);
+                    r.DrawFooter(c.StatusText(), c.Pills(), h - Layout::kFooterHeight, w);
+                });
+        };
+        for (int tab = 0; tab < SettingsIds::kTabCount; ++tab) {
+            settings.GoTo(tab);
+            snapSettings(settings, L"7_settings" + std::to_wstring(tab));
+        }
+        // Controller, further down: vibration test, the button card, Starter layouts and the wheel button
+        for (int step = 1; step <= 5; ++step) {
+            SettingsController pad;
+            pad.Open({});
+            pad.GoTo(SettingsIds::kTabController);
+            pad.BuildModel(true, 640, 750);
+            pad.OnWheel(-7.0f * step, 640);
+            snapSettings(pad, L"7_settings_controller_down" + std::to_wstring(step));
+        }
+        // Controller > Apps: DaVinci Resolve added, then a button's picker with Resolve's own shortcuts, searched
+        {
+            auto& padCfg = ConfigManager::Instance().GetMutableConfig();
+            const std::string oldProfiles = padCfg.controllerProfilesJson;
+            padCfg.controllerProfilesJson = R"([{"id":"app:resolve","title":"DaVinci Resolve","exe":"resolve","bindings":{}}])";
+            SettingsController apps;
+            apps.Open({});
+            apps.GoTo(SettingsIds::kTabController, -1, SettingsIds::kPadProfile);
+            apps.OnKeyDown(VK_RIGHT, false, false);   // Buttons for: DaVinci Resolve
+            apps.GoTo(SettingsIds::kTabController, -1, SettingsIds::kPadProfile);
+            snapSettings(apps, L"7_settings_controller_apps");
+            apps.OnWheel(-4.0f, 640);
+            snapSettings(apps, L"7_settings_controller_apps_down");
+            apps.GoTo(SettingsIds::kTabController, -1, SettingsIds::kPadBindBase);
+            apps.OnKeyDown(VK_RETURN, false, false);
+            snapSettings(apps, L"7_settings_controller_app_picker");
+            for (wchar_t c : std::wstring(L"blade")) apps.OnChar(c);
+            snapSettings(apps, L"7_settings_controller_app_picker_search");
+            apps.Close();
+            padCfg.controllerProfilesJson = oldProfiles;
+        }
+        // AI: a section opened from the overview
+        settings.GoTo(SettingsIds::kTabAi, 0);
+        snapSettings(settings, L"7_settings_ai_provider");
+        settings.GoTo(SettingsIds::kTabAi, 4);
+        snapSettings(settings, L"7_settings_ai_personal");
+        // Settings search: typing on any page
+        {
+            SettingsController search;
+            search.Open({});
+            for (wchar_t c : std::wstring(L"theme")) search.OnChar(c);
+            snapSettings(search, L"7_settings_search");
+        }
+
+        // The Wheel tab with a slice row selected (the preview lights it up), then the controller's wheel
+        {
+            SettingsController wheel;
+            wheel.Open({});
+            wheel.GoTo(SettingsIds::kTabWheel);
+            for (int i = 0; i < 6; ++i) wheel.OnKeyDown(VK_DOWN, false, false);
+            auto snapWheel = [&](const std::wstring& name) {
+                Snap(r, theme, 750, 640, scale, outDir + L"\\7_" + name + suffix, [&](float w, float h) {
+                    SettingsViewModel vm = wheel.BuildModel(true, h);
+                    r.DrawSettings(vm, w, h);
+                    r.DrawFooter(wheel.StatusText(), wheel.Pills(), h - Layout::kFooterHeight, w);
+                });
+            };
+            snapWheel(L"wheel_slice");
+            for (int i = 0; i < 12; ++i) wheel.OnKeyDown(VK_UP, false, false);
+            wheel.OnKeyDown(VK_RIGHT, false, false);   // Wheel for: Controller
+            snapWheel(L"wheel_controller");
+        }
+
+        // The action picker: the full list, then filtered by typing
+        {
+            SettingsController picker;
+            picker.Open({});
+            picker.OpenPicker(L"Wheel · Up", L"wincast_ai", true, nullptr);
+            auto snapPicker = [&](const std::wstring& name) {
+                Snap(r, theme, 750, 640, scale, outDir + L"\\9_" + name + suffix, [&](float w, float h) {
+                    SettingsViewModel vm = picker.BuildModel(true, h);
+                    r.DrawSettings(vm, w, h);
+                    r.DrawFooter(picker.StatusText(), picker.Pills(), h - Layout::kFooterHeight, w);
+                });
+            };
+            snapPicker(L"picker");
+            for (wchar_t c : std::wstring(L"window")) picker.OnChar(c);
+            snapPicker(L"picker_filtered");
         }
 
         // The first-run welcome, step by step (a portable build never asks Task Scheduler)
         {
             SettingsController welcome;
             welcome.OpenWelcome({});
+            // the tour comes first: each page at a few moments of its animation, the last one where it rests
+            const int pages = welcome.TourPageCount();
+            for (int page = 0; page < pages; ++page) {
+                welcome.TourGoTo(page);
+                const auto scene = static_cast<Tour::Scene>(page);
+                const double times[] = { 0.3, 1.5, 3.0, Tour::RestSeconds(scene) + 0.25 };
+                for (int i = 0; i < 4; ++i) {
+                    if (!dark && i < 3) continue;   // light: only the finished picture
+                    welcome.SetTourTime(times[i]);
+                    Snap(r, theme, 750, 640, scale, outDir + L"\\9_tour" + std::to_wstring(page) + L"_" + std::to_wstring(i) + suffix, [&](float w, float h) {
+                        SettingsViewModel vm = welcome.BuildModel(true, h);
+                        r.DrawSettings(vm, w, h);
+                        r.DrawFooter(welcome.StatusText(), welcome.Pills(), h - Layout::kFooterHeight, w);
+                    });
+                }
+            }
+            welcome.SetTourTime(-1.0);
+            welcome.OnKeyDown(VK_ESCAPE, false, false);   // skip the tour: the four choices
             for (int step = 0; step < 4; ++step) {
                 Snap(r, theme, 750, 640, scale, outDir + L"\\6_welcome" + std::to_wstring(step) + suffix, [&](float w, float h) {
                     SettingsViewModel vm = welcome.BuildModel(true, h);
@@ -330,8 +543,7 @@ int wmain(int argc, wchar_t** argv) {
                              R"("DaVinci Resolve":{"command":"C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\ResolveMCP.exe","trust":"trusted"}})";
         SettingsController connectors;
         connectors.Open({});
-        connectors.OnKeyDown(VK_TAB, false, false);
-        connectors.OnKeyDown(VK_TAB, false, false);
+        connectors.GoTo(SettingsIds::kTabAi, 2);
         for (int i = 0; i < 40; ++i) {
             SettingsViewModel probe = connectors.BuildModel(false, 640);
             if (probe.selected >= 0 && probe.selected < static_cast<int>(probe.rows.size()) && probe.rows[probe.selected].label == L"Refresh connector tools") break;
@@ -343,6 +555,24 @@ int wmain(int argc, wchar_t** argv) {
             r.DrawFooter(connectors.StatusText(), connectors.Pills(), h - Layout::kFooterHeight, w);
         });
         cfg.mcpServersJson = oldServers;
+
+        // The Projects section: one project folder that exists (this repository), one that's gone
+        const auto oldProjects = cfg.aiProjects;
+        cfg.aiProjects = { { std::filesystem::current_path().wstring(), true }, { L"D:\\code\\old-site", false } };
+        SettingsController projects;
+        projects.Open({});
+        projects.GoTo(SettingsIds::kTabAi, 3);
+        for (int i = 0; i < 60; ++i) {
+            SettingsViewModel probe = projects.BuildModel(false, 640);
+            if (probe.selected >= 0 && probe.selected < static_cast<int>(probe.rows.size()) && probe.rows[probe.selected].label == L"When the AI works in a project") break;
+            projects.OnKeyDown(VK_DOWN, false, false);
+        }
+        Snap(r, theme, 750, 640, scale, outDir + L"\\7_settings2_projects" + suffix, [&](float w, float h) {
+            SettingsViewModel vm = projects.BuildModel(true, h);
+            r.DrawSettings(vm, w, h);
+            r.DrawFooter(projects.StatusText(), projects.Pills(), h - Layout::kFooterHeight, w);
+        });
+        cfg.aiProjects = oldProjects;
 
         // The controller overlay: the connect card through its animation, the hint panel, the wheel, a toast
         {
@@ -368,10 +598,20 @@ int wmain(int argc, wchar_t** argv) {
             SnapOverlay(r, theme, hs.width, hs.height, scale, outDir + L"\\8_pad_hints" + suffix, [&](ID2D1RenderTarget* rt) {
                 PadVisuals::DrawHints(rt, dw, theme, L"Edit (hold RB)", items, 1.0f);
             });
-            std::wstring labels[8] = { L"Ask Wincast's AI", L"Screenshot (snip)", L"File Explorer", L"Quick settings", L"Show the desktop",
-                                       L"On-screen keyboard", L"Notifications", L"Wincast settings" };
+            const std::vector<std::wstring> labels = { L"Ask Wincast's AI", L"Screenshot (snip)", L"File Explorer", L"Quick settings", L"Show the desktop",
+                                                       L"On-screen keyboard", L"Notifications", L"Wincast settings" };
             SnapOverlay(r, theme, PadVisuals::kWheelSize, PadVisuals::kWheelSize, scale, outDir + L"\\8_pad_wheel" + suffix, [&](ID2D1RenderTarget* rt) {
                 PadVisuals::DrawWheel(rt, dw, theme, labels, 2, 1.0f);
+            });
+            // the keyboard & mouse wheel at 4 and 12 slices, with its own centre text
+            const std::vector<std::wstring> four = { L"Ask Wincast's AI", L"Screenshot (snip)", L"", L"File Explorer" };
+            SnapOverlay(r, theme, PadVisuals::WheelSize(4), PadVisuals::WheelSize(4), scale, outDir + L"\\8_wheel_4" + suffix, [&](ID2D1RenderTarget* rt) {
+                PadVisuals::DrawWheel(rt, dw, theme, four, 1, 1.0f, L"Release Ctrl+Alt+Space");
+            });
+            std::vector<std::wstring> twelve = labels;
+            for (const wchar_t* extra : { L"Task view", L"Volume up", L"Volume down", L"Play / pause" }) twelve.push_back(extra);
+            SnapOverlay(r, theme, PadVisuals::WheelSize(12), PadVisuals::WheelSize(12), scale, outDir + L"\\8_wheel_12" + suffix, [&](ID2D1RenderTarget* rt) {
+                PadVisuals::DrawWheel(rt, dw, theme, twelve, 9, 1.0f, L"Release Ctrl+Alt+Space");
             });
             std::vector<PadVisuals::SwitcherItem> sw = { { L"Wincast \u2014 README.md", L"code" }, { L"Inbox - Mail", L"msedge" },
                                                          { L"DaVinci Resolve - Reel 12", L"resolve" }, { L"Downloads", L"explorer" },
@@ -406,6 +646,31 @@ int wmain(int argc, wchar_t** argv) {
             });
             if (dw) dw->Release();
         }
+    }
+
+    // Every built-in theme: the search list and the Appearance page
+    for (const auto& info : Themes::All()) {
+        if (info.custom) continue;
+        const ThemeColors theme = Themes::Build(info.id, L"auto", nullptr, info.dark);
+        const std::wstring base = outDir + L"\\10_theme_" + info.id;
+        SearchViewModel vm;
+        vm.query = &query;
+        vm.list = &results;
+        vm.selected = 0;
+        vm.selectedHint = L"Open";
+        vm.status = std::to_wstring(results.size()) + L" results";
+        vm.pills = { { L"\u21b5", L"Open" }, { L"Tab", L"Ask AI" }, { L"Ctrl+K", L"Actions" } };
+        const float listH = Layout::kBarHeight + 2 * Layout::kListPad + Layout::kFooterHeight + Layout::ListHeight(results, 0, static_cast<int>(results.size()));
+        Snap(r, theme, 750, listH, scale, base + L"_search.png", [&](float w, float h) { r.DrawSearchView(vm, w, h, h); });
+        SettingsController look;
+        look.Open({});
+        look.GoTo(SettingsIds::kTabAppearance);
+        for (int pass = 0; pass < 2; ++pass)
+            Snap(r, theme, 750, 640, scale, base + L"_settings.png", [&](float w, float h) {
+                SettingsViewModel svm = look.BuildModel(true, h, w);
+                r.DrawSettings(svm, w, h);
+                r.DrawFooter(look.StatusText(), look.Pills(), h - Layout::kFooterHeight, w);
+            });
     }
 
     g_wic->Release();

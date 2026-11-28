@@ -1,9 +1,12 @@
 #include "Config.h"
+#include "SettingsSchema.h"
 #include "utils/JsonUtil.h"
 #include "utils/StringUtil.h"
 #include "utils/PathUtil.h"
 #include "Version.h"
 #include "engine/AiTools.h"
+#include "engine/Actions.h"
+#include "engine/Wheel.h"
 #include <algorithm>
 #include <fstream>
 #include <filesystem>
@@ -106,6 +109,21 @@ bool ConfigManager::Load() {
             if (root["ai_folders"][i].is_string()) m_config.aiFolders.push_back(Util::ToWide(root["ai_folders"][i].as_string()));
         }
     }
+    if (root.contains("ai_projects") && root["ai_projects"].is_array()) {
+        m_config.aiProjects.clear();
+        const auto& arr = root["ai_projects"];
+        for (size_t i = 0; i < arr.size(); ++i) {
+            AppConfig::AiProject p;
+            if (arr[i].is_string()) p.path = Util::ToWide(arr[i].as_string());
+            else if (arr[i].is_object()) {
+                if (arr[i]["path"].is_string()) p.path = Util::ToWide(arr[i]["path"].as_string());
+                if (arr[i]["commands"].is_bool()) p.commands = arr[i]["commands"].as_bool();
+            }
+            if (!p.path.empty()) m_config.aiProjects.push_back(std::move(p));
+        }
+    }
+    str("ai_project_mode", m_config.aiProjectMode);
+    if (m_config.aiProjectMode != L"careful" && m_config.aiProjectMode != L"balanced" && m_config.aiProjectMode != L"hands_off") m_config.aiProjectMode = L"balanced";
     str("ai_provider", m_config.aiProvider);
     str("cloud_model", m_config.cloudModel);
     str("cloud_base_url", m_config.cloudBaseUrl);
@@ -153,6 +171,28 @@ bool ConfigManager::Load() {
     }
     num("controller_idle_minutes", m_config.controllerIdleMinutes);
     m_config.controllerIdleMinutes = std::clamp(m_config.controllerIdleMinutes, 0, 120);
+    num("controller_wheel_slices", m_config.controllerWheelSlices);
+    m_config.controllerWheelSlices = Engine::Wheel::ClampSlices(m_config.controllerWheelSlices);
+    // 0.9.1 split "Starter layouts" (the full map and app profiles together): the map choice carries over, app
+    // profiles became ones you add per app
+    if (root.contains("controller_full_map")) flag("controller_full_map", m_config.controllerFullMap);
+    else flag("controller_starter_layouts", m_config.controllerFullMap);
+    flag("controller_video_remote", m_config.controllerVideoRemote);
+    flag("controller_slide_clicker", m_config.controllerSlideClicker);
+    str("controller_wheel_button", m_config.controllerWheelButton);
+    flag("controller_wheel_pick_a", m_config.controllerWheelPickA);
+    flag("controller_hints_always", m_config.controllerHintsAlways);
+    flag("desktop_wheel", m_config.desktopWheelEnabled);
+    str("desktop_wheel_keys", m_config.desktopWheelKeys);
+    if (Engine::Actions::ParseChord(m_config.desktopWheelKeys).size() < 2) m_config.desktopWheelKeys = L"ctrl+alt+space";   // needs a modifier
+    num("desktop_wheel_slices", m_config.desktopWheelSlices);
+    m_config.desktopWheelSlices = Engine::Wheel::ClampSlices(m_config.desktopWheelSlices);
+    if (root.contains("desktop_wheel_actions") && root["desktop_wheel_actions"].is_array()) {
+        m_config.desktopWheel.clear();
+        const auto& arr = root["desktop_wheel_actions"];
+        for (size_t i = 0; i < arr.size() && i < static_cast<size_t>(Engine::Wheel::kMaxSlices); ++i)
+            m_config.desktopWheel.push_back(arr[i].is_string() ? Util::ToWide(arr[i].as_string()) : std::wstring());
+    }
     if (root.contains("controller_macros") && root["controller_macros"].is_array()) m_config.controllerMacrosJson = root["controller_macros"].serialize(false);
     m_config.controllerPointerSpeed = std::clamp(m_config.controllerPointerSpeed, 1, 10);
     m_config.controllerAccel = std::clamp(m_config.controllerAccel, 1, 10);
@@ -225,6 +265,8 @@ bool ConfigManager::Load() {
         }
     }
 
+    Schema::Load(root, m_config);
+
     // Keep hand-edited values sane
     m_config.windowWidth = std::clamp(m_config.windowWidth, 480, 1600);
     m_config.windowHeight = std::clamp(m_config.windowHeight, 240, 1200);
@@ -277,6 +319,17 @@ bool ConfigManager::Save() {
         for (const auto& f : m_config.aiFolders) aiFolders.emplace_back(Util::ToUtf8(f));
         root["ai_folders"] = aiFolders;
     }
+    {
+        Util::JsonValue::ArrayType projects;
+        for (const auto& p : m_config.aiProjects) {
+            Util::JsonValue::ObjectType o;
+            o["path"] = Util::ToUtf8(p.path);
+            o["commands"] = p.commands;
+            projects.emplace_back(Util::JsonValue(o));
+        }
+        root["ai_projects"] = projects;
+    }
+    root["ai_project_mode"] = Util::ToUtf8(m_config.aiProjectMode);
     root["ai_provider"] = Util::ToUtf8(m_config.aiProvider);
     root["cloud_model"] = Util::ToUtf8(m_config.cloudModel);
     root["cloud_base_url"] = Util::ToUtf8(m_config.cloudBaseUrl);
@@ -319,6 +372,21 @@ bool ConfigManager::Save() {
         root["controller_always_apps"] = always;
     }
     root["controller_idle_minutes"] = m_config.controllerIdleMinutes;
+    root["controller_wheel_slices"] = m_config.controllerWheelSlices;
+    root["controller_full_map"] = m_config.controllerFullMap;
+    root["controller_video_remote"] = m_config.controllerVideoRemote;
+    root["controller_slide_clicker"] = m_config.controllerSlideClicker;
+    root["controller_wheel_button"] = Util::ToUtf8(m_config.controllerWheelButton);
+    root["controller_wheel_pick_a"] = m_config.controllerWheelPickA;
+    root["controller_hints_always"] = m_config.controllerHintsAlways;
+    root["desktop_wheel"] = m_config.desktopWheelEnabled;
+    root["desktop_wheel_keys"] = Util::ToUtf8(m_config.desktopWheelKeys);
+    root["desktop_wheel_slices"] = m_config.desktopWheelSlices;
+    if (!m_config.desktopWheel.empty()) {
+        Util::JsonValue::ArrayType wheel;
+        for (const auto& a : m_config.desktopWheel) wheel.emplace_back(Util::ToUtf8(a));
+        root["desktop_wheel_actions"] = wheel;
+    }
     if (auto pr = Util::JsonValue::parse(m_config.controllerProfilesJson); pr && pr->is_array()) root["controller_profiles"] = *pr;
     else root["controller_profiles"] = Util::JsonValue(Util::JsonValue::ArrayType{});
     if (auto m = Util::JsonValue::parse(m_config.controllerMacrosJson); m && m->is_array()) root["controller_macros"] = *m;
@@ -374,6 +442,8 @@ bool ConfigManager::Save() {
     }
     root["web_engines"] = enginesArr;
 
+    Schema::Save(m_config, root);
+
     std::string jsonStr = root.serialize(true);
 
     auto writeTo = [&](const std::wstring& path) {
@@ -384,6 +454,10 @@ bool ConfigManager::Save() {
     };
 
     return writeTo(GetConfigFilePath());
+}
+
+void ConfigManager::RemoveWebEngine(const std::wstring& prefix) {
+    m_webEngines.erase(prefix);
 }
 
 void ConfigManager::AddOrUpdateWebEngine(const WebEngine& engine) {

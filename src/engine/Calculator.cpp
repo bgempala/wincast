@@ -1,5 +1,6 @@
 #include "engine/Calculator.h"
 #include "utils/StringUtil.h"
+#include "Config.h"
 #include <cmath>
 #include <vector>
 #include <sstream>
@@ -23,6 +24,20 @@ namespace {
         double intPart;
         if (std::abs(val) < 9e14 && std::modf(val, &intPart) == 0.0) {
             return std::to_wstring(static_cast<long long>(val));
+        }
+
+        // Settings > Search > Decimal places: at most that many, without trailing zeros
+        const int decimals = ConfigManager::Instance().GetConfig().calcDecimals;
+        if (decimals >= 0 && std::abs(val) < 1e15) {
+            std::wostringstream fx;
+            fx << std::fixed << std::setprecision(decimals) << val;
+            std::wstring s = fx.str();
+            if (s.find(L'.') != std::wstring::npos) {
+                while (!s.empty() && s.back() == L'0') s.pop_back();
+                if (!s.empty() && s.back() == L'.') s.pop_back();
+            }
+            if (s == L"-0") s = L"0";
+            return s;
         }
 
         std::wostringstream ss;

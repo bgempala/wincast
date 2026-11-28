@@ -1,4 +1,5 @@
 #include "ui/PadVisuals.h"
+#include "Config.h"
 #include "engine/PadInput.h"
 #include <algorithm>
 #include <cmath>
@@ -127,6 +128,10 @@ bool HighContrastOn() {
 }
 
 bool ReducedMotion() {
+    // Settings > Appearance > Motion: "on" = less motion, "off" = full motion, "system" = Windows' animation effects
+    const std::wstring& pref = Wincast::ConfigManager::Instance().GetConfig().reduceMotion;
+    if (pref == L"on") return true;
+    if (pref == L"off") return false;
     BOOL anim = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
     return !anim;
@@ -385,13 +390,19 @@ void DrawHints(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& the
     SafeRelease(chip);
 }
 
-void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const std::wstring labels[8], int selected, float alpha) {
-    if (alpha <= 0.0f) return;
+void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const std::vector<std::wstring>& labels, int selected,
+               float alpha, const std::wstring& centreText) {
+    if (alpha <= 0.0f || labels.empty()) return;
     ID2D1Factory* factory = nullptr;
     rt->GetFactory(&factory);
     if (!factory) return;
-    const D2D1_POINT_2F c = D2D1::Point2F(kWheelSize / 2, kWheelSize / 2);
-    const float outer = kWheelSize / 2 - 20.0f, inner = 62.0f;
+    const int n = static_cast<int>(labels.size());
+    const float size = WheelSize(labels.size());
+    const D2D1_POINT_2F c = D2D1::Point2F(size / 2, size / 2);
+    const float outer = size / 2 - 20.0f, inner = 62.0f;
+    const float step = 360.0f / static_cast<float>(n);
+    // a label may use most of its slice's width at the middle radius, never more than the 8-slice width
+    const float labelHalf = std::min(52.0f, 3.14159265f * ((inner + outer) / 2 + 4) / static_cast<float>(n) * 0.92f);
     // the disc
     for (int i = 1; i <= 6; ++i) FillCircle(rt, D2D1::Point2F(c.x, c.y + 3), outer + i * 2.0f, D2D1::ColorF(0, 0, 0, (theme.dark ? 0.07f : 0.035f) * alpha));
     FillCircle(rt, c, outer, WithAlpha(WithAlpha(theme.panelBg, 0.97f), alpha));
@@ -404,8 +415,8 @@ void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& the
     const float pi = 3.14159265f;
     ID2D1SolidColorBrush* brush = nullptr;
     rt->CreateSolidColorBrush(theme.hairline, &brush);
-    for (int i = 0; i < 8; ++i) {
-        const float a0 = (static_cast<float>(i) * 45.0f - 22.5f) * pi / 180.0f, a1 = a0 + 45.0f * pi / 180.0f;
+    for (int i = 0; i < n; ++i) {
+        const float a0 = (static_cast<float>(i) * step - step / 2) * pi / 180.0f, a1 = a0 + step * pi / 180.0f;
         auto at = [&](float angle, float r) { return D2D1::Point2F(c.x + std::sin(angle) * r, c.y - std::cos(angle) * r); };
         if (i == selected && brush) {
             ID2D1PathGeometry* wedge = nullptr;
@@ -431,11 +442,13 @@ void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& the
             rt->DrawLine(at(a0, inner + 4), at(a0, outer - 8), brush, 1.0f);
         }
         const D2D1_POINT_2F mid = at((a0 + a1) / 2, (inner + outer) / 2 + 4);
-        Text(rt, label, labels[i], D2D1::RectF(mid.x - 52, mid.y - 22, mid.x + 52, mid.y + 22),
+        Text(rt, label, labels[static_cast<size_t>(i)].empty() ? std::wstring(L"–") : labels[static_cast<size_t>(i)],
+             D2D1::RectF(mid.x - labelHalf, mid.y - 22, mid.x + labelHalf, mid.y + 22),
              WithAlpha(i == selected ? theme.text : theme.textDim, alpha));
     }
     StrokeCircle(rt, c, inner, WithAlpha(theme.hairline, alpha), 1.0f);
-    Text(rt, centre, selected >= 0 ? L"Let go of View" : L"Push the right stick", D2D1::RectF(c.x - inner + 8, c.y - 22, c.x + inner - 8, c.y + 22),
+    const std::wstring hint = !centreText.empty() ? centreText : selected >= 0 ? std::wstring(L"Let go of View") : std::wstring(L"Push the right stick");
+    Text(rt, centre, hint, D2D1::RectF(c.x - inner + 8, c.y - 26, c.x + inner - 8, c.y + 26),
          WithAlpha(theme.textFaint, alpha));
     SafeRelease(brush);
     SafeRelease(label);

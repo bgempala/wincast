@@ -326,6 +326,22 @@ bool CurrentForeignWindow(Target& out) {
     return true;
 }
 
+HWND AppWindowInFront(const std::wstring& name, HWND fg) {
+    if (!fg || !IsWindow(fg)) return nullptr;
+    const std::wstring wanted = Util::ToLowerW(Util::TrimW(name));
+    if (wanted.empty()) return nullptr;
+    HWND root = GetAncestor(fg, GA_ROOTOWNER);
+    if (!root) root = fg;
+    if (IsIconic(root)) return nullptr;
+    const auto windows = EnumAppWindows();
+    const WindowInfo* w = BestWindowFor(windows, wanted);
+    if (!w) return nullptr;
+    if (w->hwnd == root || w->hwnd == fg) return root;
+    const std::wstring exe = AppOfWindow(root);
+    if (!exe.empty() && exe != L"applicationframehost" && exe == w->exeStem) return root;
+    return nullptr;
+}
+
 bool FocusApp(const std::wstring& name, Target& out, std::wstring& error) {
     const std::wstring wanted = Util::ToLowerW(Util::TrimW(name));
     if (wanted.empty()) {
@@ -441,8 +457,58 @@ std::vector<RECT> ClickableRects(HWND hwnd, int maxItems, int timeoutMs) {
     return out;
 }
 
+namespace {
+std::wstring MenuText(HMENU menu, UINT pos) {
+    MENUITEMINFOW mi{ sizeof(mi) };
+    mi.fMask = MIIM_STRING;
+    mi.dwTypeData = nullptr;
+    if (!GetMenuItemInfoW(menu, pos, TRUE, &mi) || mi.cch == 0 || mi.cch > 512) return {};
+    std::wstring text(mi.cch + 1, L'\0');
+    mi.dwTypeData = text.data();
+    mi.cch = static_cast<UINT>(text.size());
+    if (!GetMenuItemInfoW(menu, pos, TRUE, &mi)) return {};
+    text.resize(wcslen(text.c_str()));
+    return text;
+}
+
+std::wstring StripMnemonic(const std::wstring& s) {
+    std::wstring out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'&') { if (i + 1 < s.size() && s[i + 1] == L'&') { out += L'&'; ++i; } continue; }
+        out += s[i];
+    }
+    while (!out.empty() && (out.back() == L'.' || out.back() == L' ' || out.back() == 0x2026)) out.pop_back();   // "Open..."
+    return out;
+}
+
+void WalkMenu(HMENU menu, const std::wstring& group, int depth, std::vector<MenuShortcut>& out, size_t max) {
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count && out.size() < max; ++i) {
+        const std::wstring text = MenuText(menu, static_cast<UINT>(i));
+        if (text.empty()) continue;
+        const size_t tab = text.find(L'\t');
+        const std::wstring name = StripMnemonic(tab == std::wstring::npos ? text : text.substr(0, tab));
+        if (HMENU sub = GetSubMenu(menu, i)) {
+            if (depth < 4) WalkMenu(sub, group.empty() ? name : group, depth + 1, out, max);
+            continue;
+        }
+        if (tab != std::wstring::npos && !name.empty()) out.push_back({ group, name, text.substr(tab + 1) });
+    }
+}
+} // namespace
+
+std::vector<MenuShortcut> MenuShortcuts(HWND hwnd, size_t max) {
+    std::vector<MenuShortcut> out;
+    if (!hwnd) return out;
+    HWND top = GetAncestor(hwnd, GA_ROOT);
+    HMENU bar = GetMenu(top ? top : hwnd);
+    if (bar && IsMenu(bar)) WalkMenu(bar, L"", 0, out, max);
+    return out;
+}
+
 std::vector<std::pair<std::wstring, std::wstring>> HarvestShortcuts(HWND hwnd, int maxScan) {
     std::vector<std::pair<std::wstring, std::wstring>> out;
+    for (const auto& m : MenuShortcuts(hwnd, 200)) out.emplace_back(m.name, m.accel);   // the whole classic menu, closed submenus too
     ComPtr<IUIAutomation> uia;
     if (!hwnd || !CreateUia(uia)) return out;
     ComPtr<IUIAutomation2> uia2;

@@ -1,4 +1,5 @@
 #include "hotkey/KeyboardHook.h"
+#include "hotkey/HotkeyRules.h"
 #include "Config.h"
 #include "Types.h"
 #include "utils/Log.h"
@@ -32,6 +33,7 @@ HWND KeyboardHook::s_typedWindow = nullptr;
 bool KeyboardHook::s_winDown = false;
 bool KeyboardHook::s_otherKeyPressed = false;
 ULONGLONG KeyboardHook::s_winDownTimestamp = 0;
+WheelHold KeyboardHook::s_wheel;
 
 KeyboardHook& KeyboardHook::Instance() {
     static KeyboardHook s_instance;
@@ -47,6 +49,10 @@ KeyboardHook::~KeyboardHook() {
 void KeyboardHook::ReloadSnippets() {
     s_snippets = ConfigManager::Instance().GetConfig().snippetsEnabled ? Engine::Snippets::All() : std::vector<Engine::Snippets::Snippet>();
     s_matcher.Reset();
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    UINT mods = 0, vk = 0;
+    const bool ok = ParseChord(cfg.desktopWheelKeys, mods, vk);
+    s_wheel.Configure(mods, vk, ok && cfg.desktopWheelEnabled && WheelShortcutClash(cfg.desktopWheelKeys, cfg).empty());
 }
 
 // Snippets: remember the last few typed characters (nothing else, nothing stored) and tell the window when they
@@ -92,7 +98,7 @@ void KeyboardHook::TrackTyping(const KBDLLHOOKSTRUCT* kbd) {
     }
 
     s_matcher.Feed(chars[0]);
-    if (auto hit = s_matcher.Take(s_snippets)) {
+    if (auto hit = s_matcher.Take(s_snippets, ConfigManager::Instance().GetConfig().snippetExpand == L"space")) {
         auto* payload = new Engine::Snippets::Snippet(std::move(*hit));
         if (!s_targetWnd || !PostMessageW(s_targetWnd, WM_WINCAST_EXPAND, reinterpret_cast<WPARAM>(payload), reinterpret_cast<LPARAM>(foreground))) {
             delete payload;
@@ -156,6 +162,38 @@ LRESULT CALLBACK KeyboardHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
         DWORD vk = kbd->vkCode;
         bool isWin = (vk == VK_LWIN || vk == VK_RWIN);
         const auto& config = ConfigManager::Instance().GetConfig();
+
+        // The keyboard & mouse wheel: hold its shortcut anywhere but in Wincast itself (and not over a full-screen game)
+        {
+            const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+            UINT held = 0;
+            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) held |= kModCtrl;
+            if (GetAsyncKeyState(VK_MENU) & 0x8000) held |= kModAlt;
+            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) held |= kModShift;
+            if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) held |= kModWin;
+            const bool wasActive = s_wheel.Active();
+            WheelHold::Result r = s_wheel.OnKey(vk, down, held);
+            if (r.msg == WheelHold::Msg::Open && (GetForegroundWindow() == s_targetWnd || !s_targetWnd || (config.gameMode && FullScreenAppActive()))) {
+                s_wheel.Reset();   // not here: the key goes to the app as usual
+                s_wheel.OnKey(vk, false, held);   // forget that its press was kept
+                r = {};
+            }
+            if (r.msg == WheelHold::Msg::Open && (held & (kModAlt | kModWin))) {
+                // Alt / Win were pressed alone as far as the app knows: a key between keeps their release from
+                // opening the menu bar or Start
+                INPUT mask[2] = {};
+                mask[0].type = mask[1].type = INPUT_KEYBOARD;
+                mask[0].ki.wVk = mask[1].ki.wVk = s_maskVk;
+                mask[0].ki.dwExtraInfo = mask[1].ki.dwExtraInfo = kOwnInputTag;
+                mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, mask, sizeof(INPUT));
+                if (held & kModWin) s_otherKeyPressed = true;
+            }
+            if (r.msg != WheelHold::Msg::None && s_targetWnd)
+                PostMessageW(s_targetWnd, WM_WINCAST_WHEEL, static_cast<WPARAM>(r.msg), static_cast<LPARAM>(r.vk));
+            if (r.swallow) return 1;
+            if ((wasActive || s_wheel.Active()) && !WheelHold::IsModifier(vk)) return CallNextHookEx(nullptr, nCode, wParam, lParam);   // no snippets while it is open
+        }
 
         if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
             if (config.snippetsEnabled && !isWin) TrackTyping(kbd);

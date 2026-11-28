@@ -15,6 +15,9 @@
 
 namespace Wincast::Engine {
 
+// An actionLog line starting with this is the detail of the step above it (a diff, command output), drawn as a block
+constexpr wchar_t kStepDetailMark = L'\x1D';
+
 struct ChatMessage {
     std::wstring role;      // "user", "assistant", "system"
     std::wstring content;   // What the chat view shows
@@ -22,6 +25,7 @@ struct ChatMessage {
 
     // UI-only state for assistant messages
     bool isError = false;
+    bool answer = false;                   // Writing tools: a reply about the text (an explanation, an answer), not a version to paste
     std::wstring stats;                    // "12.4 tok/s · 87 tokens" once the answer is complete
     std::vector<std::pair<int, std::wstring>> diff;  // Writing tools: word-level changes (0 same, 1 added, 2 removed); empty = plain text
     std::wstring modelText;                // When set, this exact text is sent to the model instead of content + context
@@ -29,6 +33,7 @@ struct ChatMessage {
     bool hidden = false;                   // Internal message (e.g. what the AI saw on screen): sent to the model, never drawn
     bool outside = false;                  // Carries text the user didn't write (clipboard, a file, the screen, a page title)
     std::vector<std::wstring> actionLog;   // "✓ Opened Chrome" style lines
+    std::wstring thinking;                 // the model's reasoning, shown folded under "Thinking" (never sent back to it)
 
     // Native tool calling (models with the "tools" capability)
     std::string toolCallsJson;             // assistant: the tool calls the model made, as Ollama returned them (a JSON array)
@@ -68,6 +73,8 @@ struct ChatOptions {
     double temperature = -1.0;          // < 0: default
     bool forceNoThink = false;          // text tools never want a reasoning detour
     int maxTokens = 0;                  // 0: model default
+    std::wstring model;                 // non-empty: this model for this request only (Settings > Writing tools > Model)
+    std::wstring personal;              // filled by Chat: About you, memory and answer length, added to the system prompt
 
     // Native tool calling: used instead of the JSON action format when the model supports tools. When it doesn't,
     // the request falls back to taskMode above.

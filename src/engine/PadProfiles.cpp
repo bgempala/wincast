@@ -2,10 +2,13 @@
 #include "utils/JsonUtil.h"
 #include "utils/StringUtil.h"
 #include <algorithm>
+#include <atomic>
 
 namespace Wincast::Engine::Pad {
 
 namespace {
+
+std::atomic<uint32_t> g_wheelButton{ View };   // held to show the wheel (Settings > Controller > Wheel button)
 
 Binding Bind(Layer l, uint32_t b, When w, const wchar_t* a) { return Binding{ l, b, w, a }; }
 
@@ -171,6 +174,39 @@ std::vector<Profile> BuildDefaults() {
     return out;
 }
 
+// The basic map, used unless Starter layouts is on: the pad is a mouse with a few moves that need no learning.
+// A clicks, the triggers click, B backs out, the D-pad is arrows; LB switches apps, RB copies and pastes,
+// LB + RB is sound. No app profiles (only Wincast's own window), so every app gets the same buttons.
+std::vector<Profile> BuildBasic() {
+    using L = Layer;
+    using W = When;
+    std::vector<Profile> out;
+    Profile g;
+    g.id = L"global";
+    g.title = L"Everywhere";
+    g.bindings = {
+        Bind(L::Point, A, W::Press, L"mouse_left"), Bind(L::Point, Pad::B, W::Press, L"escape"), Bind(L::Point, X, W::Tap, L"right_click"),
+        Bind(L::Point, Y, W::Tap, L"wincast_open"),
+        Bind(L::Point, Up, W::Press, L"up"), Bind(L::Point, Down, W::Press, L"down"), Bind(L::Point, Left, W::Press, L"left"), Bind(L::Point, Right, W::Press, L"right"),
+        Bind(L::Point, RT, W::Press, L"mouse_left"), Bind(L::Point, LT, W::Tap, L"right_click"),
+        Bind(L::Point, View, W::Tap, L"task_view"), Bind(L::Point, Menu, W::Tap, L"wincast_open"),
+        Bind(L::Point, R3, W::Tap, L"voice_typing"), Bind(L::Point, R3, W::Hold, L"pad_keyboard"),
+        // Go (hold LB): switch apps
+        Bind(L::Go, Left, W::Press, L"alt_tab_prev"), Bind(L::Go, Right, W::Press, L"alt_tab_next"),
+        Bind(L::Go, Up, W::Press, L"task_view"), Bind(L::Go, Down, W::Press, L"desktop"),
+        // Edit (hold RB): the four everyone knows
+        Bind(L::Edit, Y, W::Press, L"copy"), Bind(L::Edit, A, W::Press, L"paste"), Bind(L::Edit, X, W::Press, L"cut"), Bind(L::Edit, Pad::B, W::Press, L"undo"),
+        // Control (hold LB + RB): sound
+        Bind(L::Control, A, W::Press, L"play_pause"), Bind(L::Control, Up, W::Press, L"volume_up"), Bind(L::Control, Down, W::Press, L"volume_down"),
+        Bind(L::Control, Left, W::Press, L"prev_track"), Bind(L::Control, Right, W::Press, L"next_track"), Bind(L::Control, Pad::B, W::Press, L"mute"),
+    };
+    const auto& starter = DefaultProfiles();
+    for (int i = 0; i < kMaxWedges; ++i) g.wedges[i] = starter[0].wedges[i];
+    out.push_back(g);
+    for (const auto& p : starter) if (p.id == L"wincast") out.push_back(p);   // Wincast's own window keeps its keys
+    return out;
+}
+
 const uint32_t kButtonOrder[] = { A, Pad::B, X, Y, Up, Down, Left, Right, LB, RB, LT, RT, View, Menu, L3, R3, P1, P2 };
 
 } // namespace
@@ -191,11 +227,28 @@ const wchar_t* LayerTitle(Layer layer) {
         case Layer::Go: return L"Go (hold LB)";
         case Layer::Edit: return L"Edit (hold RB)";
         case Layer::Control: return L"Control (hold LB + RB)";
-        case Layer::Wheel: return L"Wheel (hold View)";
+        case Layer::Wheel:
+            return g_wheelButton == L3 ? L"Wheel (hold L3)" : g_wheelButton == R3 ? L"Wheel (hold R3)"
+                 : g_wheelButton == P2 ? L"Wheel (hold the right paddle)" : L"Wheel (hold View)";
         case Layer::Paddle: return L"Paddle (hold the left paddle)";
         default: return L"Point";
     }
 }
+
+void SetWheelButton(uint32_t button) {
+    g_wheelButton = (button == L3 || button == R3 || button == P2) ? button : View;
+}
+
+uint32_t WheelButton() { return g_wheelButton; }
+
+uint32_t WheelButtonFromId(const std::wstring& id) {
+    if (id == L"l3") return L3;
+    if (id == L"r3") return R3;
+    if (id == L"p2") return P2;
+    return View;
+}
+
+uint32_t LayerButtons() { return kFixedLayerButtons | g_wheelButton; }
 
 Layer LayerFor(uint32_t held) {
     if (held & P1) return Layer::Paddle;   // the paddle is the outermost key: whatever else is held, it wins
@@ -203,7 +256,7 @@ Layer LayerFor(uint32_t held) {
     if (lb && rb) return Layer::Control;
     if (lb) return Layer::Go;
     if (rb) return Layer::Edit;
-    if (held & View) return Layer::Wheel;
+    if (held & g_wheelButton) return Layer::Wheel;
     return Layer::Point;
 }
 
@@ -223,6 +276,12 @@ const Profile* ProfileForApp(const std::vector<Profile>& profiles, const std::ws
         for (const auto& more : p.moreExes) if (more == exe) return &p;
     }
     return nullptr;
+}
+
+bool IsFullScreenWindow(const ScreenRect& w, const ScreenRect& m, bool maximized, bool caption) {
+    if (maximized || caption) return false;
+    if (m.right <= m.left || m.bottom <= m.top) return false;
+    return w.left == m.left && w.top == m.top && w.right == m.right && w.bottom == m.bottom;
 }
 
 std::wstring BindingKey(const Binding& b) {
@@ -261,6 +320,12 @@ std::vector<Profile> ParseCustomProfiles(const std::string& json) {
         p.id = o.contains("id") && o["id"].is_string() ? Util::ToWide(o["id"].as_string()) : L"app:" + p.exe;
         if (p.id.rfind(L"app:", 0) != 0) p.id = L"app:" + p.exe;   // never shadows a built-in id
         p.title = o.contains("title") && o["title"].is_string() ? Util::ToWide(o["title"].as_string()).substr(0, 60) : p.exe;
+        auto stick = [&](const char* key, StickRole& role) {
+            if (o.contains(key) && o[key].is_string()) role = StickRoleFromId(Util::ToWide(o[key].as_string()), role);
+        };
+        stick("left_stick", p.pointLeft);
+        stick("right_stick", p.pointRight);
+        stick("edit_right_stick", p.editRight);
         if (o.contains("bindings") && o["bindings"].is_object()) {
             for (const auto& [key, value] : o["bindings"].as_object()) {
                 if (!value.is_string()) continue;
@@ -287,6 +352,10 @@ std::string SerializeCustomProfiles(const std::vector<Profile>& profiles) {
         Util::JsonValue::ObjectType binds;
         for (const auto& b : p.bindings) binds[Util::ToUtf8(BindingKey(b))] = Util::ToUtf8(b.action);
         o["bindings"] = binds;
+        // only sticks that differ from the usual (pointer, scroll, select)
+        if (p.pointLeft != StickRole::Pointer) o["left_stick"] = Util::ToUtf8(StickRoleId(p.pointLeft));
+        if (p.pointRight != StickRole::Scroll) o["right_stick"] = Util::ToUtf8(StickRoleId(p.pointRight));
+        if (p.editRight != StickRole::Select) o["edit_right_stick"] = Util::ToUtf8(StickRoleId(p.editRight));
         arr.emplace_back(o);
     }
     return Util::JsonValue(arr).serialize(false);
@@ -321,10 +390,54 @@ std::string SerializeOverrides(const Overrides& overrides) {
 
 Map::Map() : m_profiles(DefaultProfiles()) {}
 
-void Map::SetCustomProfiles(const std::vector<Profile>& custom) {
+const std::vector<Profile>& BasicProfiles() {
+    static const std::vector<Profile> profiles = BuildBasic();
+    return profiles;
+}
+
+void Map::Configure(const std::vector<Profile>& custom, const MapChoice& choice) {
     m_profiles = custom;
     for (auto& p : m_profiles) p.custom = true;
-    const auto& defaults = DefaultProfiles();
+    m_profiles.push_back(choice.full ? DefaultProfiles().front() : BasicProfiles().front());
+    for (const auto& p : DefaultProfiles()) {
+        if (p.id == L"wincast" || (p.id == L"media" && choice.videoRemote) || (p.id == L"slideshow" && choice.slideClicker))
+            m_profiles.push_back(p);
+    }
+}
+
+const Profile* SuggestedFor(const std::wstring& exe) {
+    if (exe.empty()) return nullptr;
+    for (const auto& p : DefaultProfiles()) {
+        if (p.id == L"global" || p.id == L"wincast" || p.exe.empty()) continue;
+        if (p.exe == exe) return &p;
+        for (const auto& more : p.moreExes) if (more == exe) return &p;
+    }
+    return nullptr;
+}
+
+namespace {
+struct StickName { StickRole role; const wchar_t* id; };
+const StickName kStickNames[] = {
+    { StickRole::None, L"none" }, { StickRole::Pointer, L"pointer" }, { StickRole::Scroll, L"scroll" }, { StickRole::Arrows, L"arrows" },
+    { StickRole::Select, L"select" }, { StickRole::Shuttle, L"shuttle" }, { StickRole::Volume, L"volume" }, { StickRole::Brightness, L"brightness" },
+    { StickRole::WindowThrow, L"window_throw" }, { StickRole::Hop, L"hop" }, { StickRole::MiddleDrag, L"middle_drag" }, { StickRole::PanDrag, L"pan_drag" },
+};
+} // namespace
+
+const wchar_t* StickRoleId(StickRole role) {
+    for (const auto& s : kStickNames) if (s.role == role) return s.id;
+    return L"none";
+}
+
+StickRole StickRoleFromId(const std::wstring& id, StickRole fallback) {
+    for (const auto& s : kStickNames) if (id == s.id) return s.role;
+    return fallback;
+}
+
+void Map::SetCustomProfiles(const std::vector<Profile>& custom, bool starter) {
+    m_profiles = custom;
+    for (auto& p : m_profiles) p.custom = true;
+    const auto& defaults = starter ? DefaultProfiles() : BasicProfiles();
     m_profiles.insert(m_profiles.end(), defaults.begin(), defaults.end());
 }
 
@@ -369,7 +482,7 @@ bool Map::HasTapOrHold(const std::wstring& appProfile, Layer layer, uint32_t but
 }
 
 std::wstring Map::Wedge(const std::wstring& appProfile, int wedge) const {
-    if (wedge < 0 || wedge > 7) return {};
+    if (wedge < 0 || wedge >= kMaxWedges) return {};
     for (const std::wstring& id : { appProfile, std::wstring(L"global") }) {
         if (id.empty()) continue;
         if (auto it = m_overrides.find(WedgeKey(id, wedge)); it != m_overrides.end()) return it->second;
@@ -436,7 +549,7 @@ std::vector<Binding> Map::EditableRows(const std::wstring& profile, Layer layer)
             }
         }
         if (!any) {
-            const When w = (layer == Layer::Point && (kLayerButtons & button)) || button == Menu || button == L3 || button == R3 || button == P2 ? When::Tap : When::Press;
+            const When w = (layer == Layer::Point && (LayerButtons() & button)) || button == Menu || button == L3 || button == R3 || button == P2 ? When::Tap : When::Press;
             out.push_back({ layer, button, w, L"" });
         }
     }
@@ -452,7 +565,7 @@ void Map::Set(const std::wstring& profile, Layer layer, uint32_t button, When wh
 }
 
 void Map::SetWedge(const std::wstring& profile, int wedge, const std::wstring& action) {
-    if (wedge < 0 || wedge > 7) return;
+    if (wedge < 0 || wedge >= kMaxWedges) return;
     const std::wstring key = WedgeKey(profile, wedge);
     m_overrides.erase(key);
     const Profile* p = Find(profile);

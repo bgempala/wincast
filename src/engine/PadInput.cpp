@@ -235,13 +235,14 @@ uint32_t StickDirection(const Vec& v, double threshold) {
     return v.y > 0 ? Up : Down;
 }
 
-int StickSector(const Vec& v, double threshold) {
+int StickSector(const Vec& v, double threshold, int slices) {
     const double mag = std::sqrt(v.x * v.x + v.y * v.y);
-    if (mag < threshold) return -1;
+    if (mag < threshold || slices < 1) return -1;
     // angle clockwise from up, in degrees 0..360
     double deg = std::atan2(v.x, v.y) * 180.0 / 3.14159265358979323846;
     if (deg < 0) deg += 360.0;
-    return static_cast<int>(std::floor((deg + 22.5) / 45.0)) % 8;
+    const double size = 360.0 / slices;
+    return static_cast<int>(std::floor((deg + size / 2) / size)) % slices;
 }
 
 void RestCalibrator::Reset() {

@@ -61,12 +61,7 @@ After publishing, use these in Partner Center:
 
 ## Placeholders to fill before publishing
 
-Search the folder for `TODO` and `#store` (the support address, `wincastlauncher@outlook.com`, is filled in):
-
-| Placeholder | Where | Replace with |
-|---|---|---|
-| `#store` | `index.html` (button), `help.html` (Getting started) | The Microsoft Store listing URL (`https://apps.microsoft.com/detail/<product id>`) |
-| `Unreleased` | `changelog.html` | The 0.9.0 release date |
+All filled in: the support address (`wincastlauncher@outlook.com`) and the Store listing (`https://apps.microsoft.com/detail/9N3SW138BSC0`). Each release adds a section at the top of `changelog.html`, matching `CHANGELOG.md`.
 
 ## Check against the shipped build
 

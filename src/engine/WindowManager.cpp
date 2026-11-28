@@ -1,5 +1,6 @@
 #include "engine/WindowManager.h"
 #include "utils/StringUtil.h"
+#include "Config.h"
 #include <dwmapi.h>
 #include <algorithm>
 
@@ -52,6 +53,30 @@ void WindowManager::SnapToRect(HWND hwnd, const RECT& targetRect) {
     int adjH = targetH + topBorder + bottomBorder;
 
     SetWindowPos(hwnd, nullptr, adjX, adjY, adjW, adjH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+RECT WindowManager::ApplyGaps(RECT dest, const RECT& work, int gap, int edge) {
+    gap = std::clamp(gap, 0, 64);
+    edge = std::clamp(edge, 0, 64);
+    if (gap == 0 && edge == 0) return dest;
+    const int half = gap / 2;
+    const int otherHalf = gap - half;
+    dest.left += dest.left <= work.left ? edge : otherHalf;
+    dest.top += dest.top <= work.top ? edge : otherHalf;
+    dest.right -= dest.right >= work.right ? edge : half;
+    dest.bottom -= dest.bottom >= work.bottom ? edge : half;
+    // never collapse a window
+    if (dest.right - dest.left < 120) dest.right = dest.left + 120;
+    if (dest.bottom - dest.top < 80) dest.bottom = dest.top + 80;
+    return dest;
+}
+
+double WindowManager::CycleFraction(int step) {
+    switch (((step % 3) + 3) % 3) {
+        case 1: return 2.0 / 3.0;
+        case 2: return 1.0 / 3.0;
+        default: return 0.5;
+    }
 }
 
 bool WindowManager::TryParsePosition(const std::wstring& text, WindowSnapType& out) {
@@ -184,23 +209,38 @@ bool WindowManager::SnapWindow(WindowSnapType type, HWND specificHwnd) {
         }
         default: break;
     }
+    const auto& cfg = ConfigManager::Instance().GetConfig();
     if (type >= WindowSnapType::LeftThird && type <= WindowSnapType::ReasonableSize) {
-        SnapToRect(hwnd, dest);
+        const bool tiled = type < WindowSnapType::AlmostMaximize;   // thirds and quarters sit next to other windows
+        SnapToRect(hwnd, tiled ? ApplyGaps(dest, rcWork, cfg.snapGap, cfg.snapEdgeGap) : dest);
         return true;
     }
 
+    // Settings > Windows > Cycle sizes: the same half again on the same window makes it 2/3, then 1/3
+    const bool halfType = type == WindowSnapType::LeftHalf || type == WindowSnapType::RightHalf
+                       || type == WindowSnapType::TopHalf || type == WindowSnapType::BottomHalf;
+    int step = 0;
+    if (halfType && cfg.snapCycle && hwnd == m_cycleHwnd && type == m_cycleType) {
+        RECT now = {};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &now, sizeof(now)))) GetWindowRect(hwnd, &now);
+        const bool unmoved = std::abs(now.left - m_cycleRect.left) <= 8 && std::abs(now.top - m_cycleRect.top) <= 8
+                          && std::abs(now.right - m_cycleRect.right) <= 8 && std::abs(now.bottom - m_cycleRect.bottom) <= 8;
+        if (unmoved) step = m_cycleStep + 1;
+    }
+    const double frac = CycleFraction(step);
+
     switch (type) {
         case WindowSnapType::LeftHalf:
-            dest.right = rcWork.left + (workW / 2);
+            dest.right = rcWork.left + static_cast<LONG>(workW * frac);
             break;
         case WindowSnapType::RightHalf:
-            dest.left = rcWork.left + (workW / 2);
+            dest.left = rcWork.right - static_cast<LONG>(workW * frac);
             break;
         case WindowSnapType::TopHalf:
-            dest.bottom = rcWork.top + (workH / 2);
+            dest.bottom = rcWork.top + static_cast<LONG>(workH * frac);
             break;
         case WindowSnapType::BottomHalf:
-            dest.top = rcWork.top + (workH / 2);
+            dest.top = rcWork.bottom - static_cast<LONG>(workH * frac);
             break;
         case WindowSnapType::Center: {
             int targetW = static_cast<int>(workW * 0.70);
@@ -215,6 +255,13 @@ bool WindowManager::SnapWindow(WindowSnapType type, HWND specificHwnd) {
             return false;
     }
 
+    if (halfType) {
+        dest = ApplyGaps(dest, rcWork, cfg.snapGap, cfg.snapEdgeGap);
+        m_cycleHwnd = hwnd;
+        m_cycleType = type;
+        m_cycleStep = step % 3;
+        m_cycleRect = dest;
+    }
     SnapToRect(hwnd, dest);
     return true;
 }

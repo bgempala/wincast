@@ -31,6 +31,10 @@ public:
 
     static AppScanner& Instance();
 
+    // Settings > Search > Leave out: folder names, wildcards (*.tmp) or full paths that are never indexed or listed
+    static bool IsExcluded(const std::wstring& path);
+    static bool IsExcludedBy(const std::wstring& path, const std::vector<std::wstring>& rules);   // pure, unit tested
+
     void StartScanAsync();
     void RescanIfStale(std::chrono::minutes maxAge = std::chrono::minutes(5));
     void WaitForInitialScan();

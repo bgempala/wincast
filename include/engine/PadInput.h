@@ -130,8 +130,8 @@ void ScrollStep(const Vec& v, double notchesPerSecond, double dtSeconds, Carry& 
 
 // 4-way direction of a stick pushed past `threshold` (0..1): 0 none, else Up / Down / Left / Right (Button bits)
 uint32_t StickDirection(const Vec& v, double threshold);
-// 8 wedges for the wheel: -1 none, else 0 = up, then clockwise (1 up-right, 2 right ... 7 up-left)
-int StickSector(const Vec& v, double threshold);
+// The wheel's slice a stick points at: -1 none, else 0 = up, then clockwise (with 8: 1 up-right, 2 right ... 7 up-left)
+int StickSector(const Vec& v, double threshold, int slices = 8);
 
 // ---- Feel ----
 

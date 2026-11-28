@@ -23,14 +23,25 @@ struct Action {
     const wchar_t* group;      // "Wincast", "Windows", "Keys", "Mouse", "Media", "Edit"
     Kind kind;
     const wchar_t* keys;       // a key chord for key actions ("ctrl+c"), "" for the rest
+    const wchar_t* description = L"";   // one line for the action picker: what happens
+    bool padOnly = false;               // only makes sense on a controller (held mouse buttons, the pad keyboard)
 };
 
 const std::vector<Action>& All();
 const Action* Find(const std::wstring& id);
 // "Copy", or "Keys: ctrl+shift+t" for a custom chord ("keys:ctrl+shift+t"), "Nothing" for ""
 std::wstring Title(const std::wstring& id);
+// One line saying what the action does ("Presses Ctrl+Shift+T" for a custom chord, the macro's steps count...)
+std::wstring Description(const std::wstring& id);
+// The group shown as a heading in the picker: the catalog's group, "Macros" for macros, "" for nothing / keys
+std::wstring Group(const std::wstring& id);
+// True when the action can't run from the keyboard & mouse wheel (see Action::padOnly)
+bool IsPadOnly(const std::wstring& id);
 // The ids people can pick in Settings, in a sensible order (the catalog plus "" = nothing)
 std::vector<std::wstring> PickList();
+// The picker's rows for a filter typed by the user: ids whose title, description, group or keys contain every
+// word of `filter` (case-insensitive), in PickList order. `forPad` false leaves out pad-only actions.
+std::vector<std::wstring> Filter(const std::wstring& filter, bool forPad);
 // The user's macros (id, name): their `macro:<id>` actions get a title and join the pick list. Any thread.
 void SetMacroNames(const std::vector<std::pair<std::wstring, std::wstring>>& macros);
 // Never bound by default and refused in a custom chord: Delete, Alt+F4, Ctrl+W, shut down...

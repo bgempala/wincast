@@ -45,7 +45,10 @@ struct State {
     // wheel
     bool wheel = false;
     ULONGLONG wheelStart = 0;
-    std::array<std::wstring, 8> wheelLabels;
+    std::vector<std::wstring> wheelLabels;
+    std::wstring wheelCentre;
+    bool wheelAnchored = false;
+    POINT wheelAnchor = {};
     int wedge = -1;
     // toast
     std::wstring toast;
@@ -169,10 +172,11 @@ bool EnsureSurface(int w, int h) {
     return true;
 }
 
-// The monitor the user is looking at: where the pointer is
+// The monitor the user is looking at: where the pointer is (or where the anchored wheel was opened)
 void MonitorInfo(RECT& work, float& scale) {
     POINT pt;
-    GetCursorPos(&pt);
+    if (g.wheel && g.wheelAnchored) pt = g.wheelAnchor;
+    else GetCursorPos(&pt);
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(mon, &mi);
@@ -226,7 +230,7 @@ void Render() {
     switch (content) {
         case Content::Card: size = PadVisuals::CardSize(); break;
         case Content::Hints: size = PadVisuals::HintsSize(g.hintItems.size()); break;
-        case Content::Wheel: size = D2D1::SizeF(PadVisuals::kWheelSize, PadVisuals::kWheelSize); break;
+        case Content::Wheel: size = D2D1::SizeF(PadVisuals::WheelSize(g.wheelLabels.size()), PadVisuals::WheelSize(g.wheelLabels.size())); break;
         case Content::Toast: size = PadVisuals::ToastSize(g.dw, g.toast); break;
         case Content::Switcher: size = PadVisuals::SwitcherSize(g.switchEntries.size()); break;
         case Content::Practice: size = PadVisuals::PracticeSize(); break;
@@ -239,7 +243,11 @@ void Render() {
     const int workW = work.right - work.left, workH = work.bottom - work.top;
     POINT pos;
     pos.x = work.left + (workW - w) / 2;
-    if (content == Content::Wheel || content == Content::Switcher) pos.y = work.top + (workH - h) / 2;
+    if (content == Content::Wheel && g.wheelAnchored) {
+        // centred on where the shortcut was pressed, kept inside the screen
+        pos.x = std::clamp(static_cast<int>(g.wheelAnchor.x) - w / 2, static_cast<int>(work.left), std::max(static_cast<int>(work.left), static_cast<int>(work.right) - w));
+        pos.y = std::clamp(static_cast<int>(g.wheelAnchor.y) - h / 2, static_cast<int>(work.top), std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - h));
+    } else if (content == Content::Wheel || content == Content::Switcher) pos.y = work.top + (workH - h) / 2;
     else if (content == Content::Toast) pos.y = work.bottom - h - static_cast<int>(56 * scale);
     else pos.y = work.bottom - h - static_cast<int>(28 * scale);
 
@@ -278,9 +286,7 @@ void Render() {
             animating = fadeIn(g.hintsStart) < 1.0f;
             break;
         case Content::Wheel: {
-            std::wstring labels[8];
-            for (int i = 0; i < 8; ++i) labels[i] = g.wheelLabels[static_cast<size_t>(i)];
-            PadVisuals::DrawWheel(g.rt, g.dw, theme, labels, g.wedge, fadeIn(g.wheelStart));
+            PadVisuals::DrawWheel(g.rt, g.dw, theme, g.wheelLabels, g.wedge, fadeIn(g.wheelStart), g.wheelCentre);
             animating = fadeIn(g.wheelStart) < 1.0f;
             break;
         }
@@ -429,13 +435,18 @@ void HideHints() {
     Render();
 }
 
-void ShowWheel(const std::array<std::wstring, 8>& labels, int selected) {
+void ShowWheel(const std::vector<std::wstring>& labels, int selected, const std::wstring& centre, const POINT* anchor) {
     if (!g.wheel) g.wheelStart = GetTickCount64();
     g.wheel = true;
     g.wheelLabels = labels;
+    g.wheelCentre = centre;
+    g.wheelAnchored = anchor != nullptr;
+    if (anchor) g.wheelAnchor = *anchor;
     g.wedge = selected;
     Render();
 }
+
+bool WheelShowing() { return g.wheel; }
 
 void HideWheel() {
     if (!g.wheel) return;

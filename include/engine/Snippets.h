@@ -14,6 +14,7 @@ namespace Wincast::Engine::Snippets {
 struct Snippet {
     std::wstring trigger;   // ":date"
     std::wstring text;      // may contain {date} {time} {datetime} {clipboard}
+    bool afterSpace = false; // set by Matcher: the trigger was ended by a space, which is removed and typed again
 };
 
 // Built-in snippets (:date :time :now :shrug) plus the ones from config.json, the user's winning a clash.
@@ -33,7 +34,9 @@ public:
 
     // When the typed text ends with a trigger (not glued to a longer word before it) returns that snippet and
     // forgets what was typed. Longer triggers are tried first. Case does not matter.
-    std::optional<Snippet> Take(const std::vector<Snippet>& snippets);
+    // afterSpace (Settings > Snippets > Expand: After a space): only a trigger followed by a space counts, so
+    // words that start with a trigger can still be typed.
+    std::optional<Snippet> Take(const std::vector<Snippet>& snippets, bool afterSpace = false);
 
 private:
     std::wstring m_typed;

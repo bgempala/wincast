@@ -37,6 +37,36 @@ bool IsSkippedDirectory(const std::wstring& nameLower) {
 
 } // namespace
 
+bool AppScanner::IsExcludedBy(const std::wstring& path, const std::vector<std::wstring>& rules) {
+    if (rules.empty() || path.empty()) return false;
+    const std::wstring lower = Util::ToLowerW(path);
+    for (const auto& raw : rules) {
+        std::wstring rule = Util::ToLowerW(Util::TrimW(raw));
+        while (!rule.empty() && (rule.back() == L'\\' || rule.back() == L'/')) rule.pop_back();
+        if (rule.empty()) continue;
+        for (auto& c : rule) if (c == L'/') c = L'\\';
+        if (rule.find(L':') != std::wstring::npos) {   // a full path: that folder and everything in it
+            if (lower == rule || lower.rfind(rule + L"\\", 0) == 0) return true;
+            continue;
+        }
+        const bool wildcard = rule.find_first_of(L"*?") != std::wstring::npos;
+        // every part of the path is checked: "build" leaves out ...\build\ wherever it is
+        size_t start = 0;
+        while (start <= lower.size()) {
+            size_t end = lower.find(L'\\', start);
+            if (end == std::wstring::npos) end = lower.size();
+            const std::wstring part = lower.substr(start, end - start);
+            if (!part.empty() && (wildcard ? PathMatchSpecW(part.c_str(), rule.c_str()) != FALSE : part == rule)) return true;
+            start = end + 1;
+        }
+    }
+    return false;
+}
+
+bool AppScanner::IsExcluded(const std::wstring& path) {
+    return IsExcludedBy(path, ConfigManager::Instance().GetConfig().indexExcludes);
+}
+
 bool AppScanner::ScanResult::AddApp(SearchResultItem item) {
     item.titleLower = Util::ToLowerW(item.title);
     if (item.titleLower.empty() || item.titleLower.rfind(L"uninstall ", 0) == 0) return false;
@@ -234,6 +264,7 @@ void IndexSystemApps(AppScanner::ScanResult& scan) {
 void IndexFolder(const std::wstring& root, int maxDepth, AppScanner::ScanResult& scan) {
     std::error_code ec;
     if (root.empty() || !fs::exists(root, ec)) return;
+    const std::vector<std::wstring> excludes = ConfigManager::Instance().GetConfig().indexExcludes;
 
     fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
@@ -241,7 +272,8 @@ void IndexFolder(const std::wstring& root, int maxDepth, AppScanner::ScanResult&
 
         std::error_code fec;
         if (it->is_directory(fec)) {
-            if (IsSkippedDirectory(Util::ToLowerW(it->path().filename().wstring()))) {
+            if (IsSkippedDirectory(Util::ToLowerW(it->path().filename().wstring()))
+                || AppScanner::IsExcludedBy(it->path().filename().wstring(), excludes) || AppScanner::IsExcludedBy(it->path().wstring(), excludes)) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -249,7 +281,7 @@ void IndexFolder(const std::wstring& root, int maxDepth, AppScanner::ScanResult&
             scan.AddFile(it->path().wstring(), true);
         } else if (it->is_regular_file(fec)) {
             const auto name = it->path().filename().wstring();
-            if (!name.empty() && name[0] != L'.' && Util::ToLowerW(it->path().extension().wstring()) != L".lnk") {
+            if (!name.empty() && name[0] != L'.' && Util::ToLowerW(it->path().extension().wstring()) != L".lnk" && !AppScanner::IsExcludedBy(name, excludes)) {
                 scan.AddFile(it->path().wstring(), false);
             }
         }

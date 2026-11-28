@@ -129,6 +129,15 @@ struct AppConfig {
     // Extra folders the AI may sort, move and rename in (besides Desktop, Documents, Downloads, Pictures, Videos, Music,
     // OneDrive). System and program folders, AppData and code repositories stay off limits whatever is listed here.
     std::vector<std::wstring> aiFolders;
+    // Project folders (code, websites, writing...) the AI may work in like a developer: read and search everything,
+    // write and edit files (each change saved first, so a task can be undone), and, when `commands` is on, run builds
+    // and tests there. .git internals, secrets and Wincast's own folders stay off limits.
+    struct AiProject { std::wstring path; bool commands = true; };
+    std::vector<AiProject> aiProjects;
+    // How the safety model decides in a project: "careful" asks before anything that changes files outside the
+    // AI's own edits, "balanced" asks only when a step is risky or doesn't fit what you asked, "hands_off" asks
+    // only before destructive or outward steps. Hard limits apply in every mode.
+    std::wstring aiProjectMode = L"balanced";
 
     // Which AI answers: "ollama" (local, default), "openai", "anthropic", "gemini", "openrouter", "custom" (any
     // OpenAI-compatible server) or "claude_code" (the Claude Code app on this PC, with Wincast's tools only).
@@ -193,6 +202,18 @@ struct AppConfig {
     std::string controllerStatsJson = "{}";       // how often each layer was used (counts only): hints wait longer as you learn
     bool controllerPracticeDone = false;          // the one-minute practice ran (or was skipped)
     std::vector<std::wstring> controllerAlwaysApps;   // programs never treated as games (the user said so)
+    int controllerWheelSlices = 8;                // slices on the controller's wheel (4-12)
+    bool controllerFullMap = false;               // the full intent map (Go / Edit / Control / Paddle layers); off = the basic map
+    bool controllerVideoRemote = false;           // a full-screen video turns the buttons into a remote (A plays, triggers seek)
+    bool controllerSlideClicker = false;          // a PowerPoint slide show turns the buttons into a clicker
+    std::wstring controllerWheelButton = L"view"; // what opens the wheel: "view", "r3", "p1", "p2", "lbrb"
+    bool controllerWheelPickA = false;            // pick a slice with A (true) or by letting go of the wheel button
+    bool controllerHintsAlways = true;            // the layer card shows after the delay even while other buttons are held
+    // The wheel for keyboard and mouse: hold the shortcut, move the mouse (or arrows) to a slice, let go to run it
+    bool desktopWheelEnabled = true;
+    std::wstring desktopWheelKeys = L"ctrl+alt+space";   // the chord held to show it (Actions chord syntax)
+    int desktopWheelSlices = 8;
+    std::vector<std::wstring> desktopWheel;           // action ids, slice 0 at the top, clockwise; empty = defaults
     int controllerIdleMinutes = 10;               // hand control back after this long untouched (0 = never)    // custom app profiles (made by Wincast's AI): see Pad::ParseCustomProfiles   // "auto" (a TV-sized monitor), "on", "off": bigger overlay, pointer ring   // [{"id":"m1","name":"...","steps":[{"keys":"ctrl+s"},{"wait":200},...]}]         // a short buzz when control changes
     std::string controllerBindingsJson = "{}";  // only the user's changes to the button map (see PadProfiles.h)
 
@@ -200,6 +221,57 @@ struct AppConfig {
     int indexDepth = 3;
 
     std::vector<HotkeyBinding> hotkeys;
+
+    // ---- Settings declared in SettingsSchema.cpp (loaded, saved, reset and listed from one table) ----
+    // Appearance
+    std::wstring darkTheme = L"graphite-dark";     // the theme used while Wincast is dark (Themes::All ids)
+    std::wstring lightTheme = L"graphite-light";
+    std::wstring accentColor = L"auto";            // auto / windows / theme / blue / violet / ... / #RRGGBB
+    std::wstring interfaceSize = L"medium";        // small / medium / large / larger: everything scales together
+    std::wstring reduceMotion = L"system";         // system / on / off
+    // Opening Wincast
+    std::wstring openOnScreen = L"active";         // active (the app you were in) / mouse / primary
+    int freshAfterSeconds = 0;                     // reopening within this keeps the last search; 0 = always fresh, -1 = never
+    std::wstring escapeBehavior = L"clear";        // clear (clear the search first) / close
+    // Search
+    bool searchApps = true, searchFiles = true, searchCalculator = true, searchCurrency = true;
+    bool searchSettingsPages = true, searchSystemCommands = true;
+    bool filesFirst = false;                       // files before apps in the results
+    std::vector<std::wstring> fallbackActions = { L"web", L"ai" };   // offered when nothing matches, in order
+    bool searchHistory = true;                     // Up arrow in an empty box brings back recent searches
+    std::vector<std::wstring> indexExcludes = { L"node_modules", L".git", L"*.tmp" };
+    int calcDecimals = -1;                         // -1 = automatic
+    std::wstring homeCurrency;                     // empty = from the Windows region
+    // Shortcuts
+    struct Alias { std::wstring alias, target; };
+    std::vector<Alias> aliases;                    // typing the alias puts the target first ("ps" -> Photoshop)
+    // Clipboard
+    int clipboardKeepDays = 0;                     // 0 = until removed
+    int clipboardMaxItems = 300;
+    std::vector<std::wstring> clipboardIgnoreApps; // exe names whose copies are never recorded
+    // Snippets
+    std::wstring snippetExpand = L"immediately";   // immediately / space (after a space or punctuation)
+    // Writing tools
+    std::wstring writingEnter = L"replace";        // replace (the selection) / copy
+    std::wstring writingModel;                     // empty = the chat's model
+    // Window snapping
+    int snapGap = 0;                               // pixels between snapped windows
+    int snapEdgeGap = 0;                           // pixels from the screen edge
+    bool snapCycle = false;                        // the same half again: 1/2 -> 2/3 -> 1/3
+    // Screen text
+    std::wstring ocrAfter = L"show";               // show / copy / ai
+    // AI
+    std::wstring aiAboutMe;                        // always told to the AI
+    bool aiMemory = false;                         // the AI may remember things you ask it to
+    std::wstring aiAnswerLength = L"normal";       // short / normal / detailed
+    std::wstring aiCreativity = L"balanced";       // precise / balanced / creative
+    int aiChatRetentionDays = 0;                   // 0 = keep saved chats until deleted
+    int aiFreshChatMinutes = 0;                    // reopening /ai after this long starts a new chat; 0 = never
+    std::wstring chatTextSize = L"medium";         // small / medium / large
+    std::vector<std::wstring> aiAlwaysAllow;       // tools that never ask first (still bound by the hard rules)
+    std::vector<std::wstring> aiBlocked;           // apps (exe) and sites (domain) the AI never touches
+    std::wstring aiStepDetail = L"detailed";       // detailed / summary
+    bool aiNotifyDone = true;                      // a notification when a task finishes while Wincast is hidden
 };
 
 } // namespace Wincast

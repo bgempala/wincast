@@ -133,7 +133,7 @@ bool CheckBinding(const std::wstring& layerIn, const std::wstring& buttonIn, con
     if (!out.button || out.button == Home || out.button == P1 || out.button == P2) { why = L"unknown button “" + buttonIn + L"”"; return false; }
     out.when = when == L"tap" ? When::Tap : when == L"hold" ? When::Hold : When::Press;
     // layer keys: only as a tap in the default layer (holding them opens their layer)
-    if (out.button & kLayerButtons) {
+    if (out.button & LayerButtons()) {
         if (out.layer != Layer::Point) { why = L"a layer's own key"; return false; }
         out.when = When::Tap;
     }

@@ -53,6 +53,74 @@ Windows components only in short-lived helper processes.
 8. **Calendar / My Schedule**: Mac-only in Raycast's manual; would need Outlook or Google sign-in.
 9. **Extensions store / themes / cloud sync**: out of scope for a ~10 MB launcher.
 
+## Ideas from Raycast's Settings window (looked through on 28 Nov 2026, Raycast for Windows 2.14.1)
+
+Nothing here is started. Graphite stays as it is (dark + light, glass, plain Fluent icons, not Raycast's coloured tiles).
+
+### Settings design
+1. **Search box at the top of the sidebar**: typing searches every setting on every tab (label, description, section);
+   Enter jumps to the tab and selects the row. Results grouped by tab, "Nothing matches" when empty.
+2. **Descriptions wrap to two lines** instead of being cut off with "…" (today: "Draw with the GPU", the Shortcuts
+   intro, About's one-liner). Raycast wraps to two lines and then ends with "… Show more".
+3. **Page header on About** (and perhaps AI / Controller / Wheel): the logo, name, version and one line, centred.
+4. **Empty states in their own faded card** ("No connectors yet", "No projects") and a **+** at the right of a list's
+   section heading to add one.
+5. **Drill-in rows with a chevron** opening a sub-page, with the page name and a back arrow in the header, and a count
+   badge on the row ("Connectors 2"). Would split the long AI tab: Provider & models, Connectors, Projects, Chats.
+6. **Picture choices**: thumbnails for Theme or window size, a "− 100% +" stepper with a reset arrow, Aa/Aa/Aa text size.
+7. **A commands table per feature**: name, alias, hotkey and an on/off tick for every command Wincast offers.
+8. Small touches: a reset arrow next to a changed shortcut, a "Learn …" card with a short video, an on/off switch for
+   a whole feature in its page header, a tinted card for an important notice.
+
+### Launcher and keyboard
+- **Fallback commands**: what Enter offers when nothing matches (web search, ask the AI, search files), user-ordered.
+- **Back to the main search after N seconds** of being closed (Raycast "Pop to Root Search", default 90 s).
+- **Search history**: Up arrow in an empty search box brings back recent searches; a Reset button in Settings.
+- **Root search sensitivity** (Low / Medium / High), and toggles for including files / file contents in root search.
+- **Which screen Wincast opens on** (screen with the mouse / with the active window / primary).
+- **Escape behaviour** (clear the search → go back → close, or close at once).
+- **Hyper key** (Caps Lock = Ctrl+Alt+Shift+Win) and **navigation bindings** (Alt+J/K or Emacs keys to move in lists).
+- **Interface size** (small / medium / large text).
+
+### Windows, text and files
+- **Window snapping**: gap between windows, gap from the screen edge, pressing the same half again cycles ½ → ⅔ → ⅓,
+  custom layouts, close empty virtual desktops automatically.
+- **Snippets**: expansion mode, injection delay, a sound on expansion (Wincast has snippets, off by default).
+- **Quicklinks**: pass the selected text into a link, link previews, export / import.
+- **Clipboard history**: keep for 1 day / week / month / forever, text recognition in copied pictures, apps whose copies
+  are never recorded.
+- **Screenshots**: search screenshots by the text in them, folders to index, grid column count.
+- **Emoji & symbols**: grid size, skin tone, paste or copy as the main action, `:` inline picker.
+- **Applications**: extra folders to search for apps, "deep search" 3 levels down, quit apps automatically after you stop
+  using them, what an app's hotkey does (open / toggle visibility).
+- **File search**: folders to search, ignore patterns (`node_modules`, `*.tmp`, `.gitignore` rules).
+- **Calculator**: colour conversion (#hex ↔ rgb), rem/em ↔ px, weather in search.
+- **Floating notes** with a zoom setting and checked tasks moving to the bottom; **Focus sessions** (block apps and
+  sites, snooze length, reopen closed apps afterwards).
+- **Open folders in File Explorer tabs** instead of new windows.
+
+### AI
+- **Default model per place**: quick answers, the chat and the writing tools can each use a different model.
+- **Models table**: speed, intelligence and context size per model; hide models from the picker; sort by maker.
+- **Profile** (things the AI should always know about you) and **memory** ("remember I'm vegetarian"), with Show / Import.
+- **Start a new chat after N minutes** away; **auto-archive** chats after N days (pinned ones stay).
+- **Tool permissions**: Ask / Auto plus a **list of tools that always run without asking**, per chat overrides.
+- **Warnings before deleting** chats, editing messages, deleting saved prompts.
+- **Saved AI prompts** ("AI Commands") with a hotkey each, and **agents** (a prompt + tools for a recurring job).
+- **Screen awareness commands**: send the element under the mouse, the focused window, an area, the whole screen or the
+  selected text to the AI, each with its own hotkey.
+- **Automations**: AI prompts that run on a schedule ("catch me up every morning").
+- **Browser companion**: an extension so the AI can read and act in the open tab; a **blocked websites** list the AI
+  may never read or control.
+- **Sign in with a subscription**: Raycast connects Claude and ChatGPT accounts through their CLIs (Wincast has Claude
+  Code; Codex CLI would be the ChatGPT equivalent). Ollama host, "install a model" box and a model library link.
+- **Background notification** when a long AI task finishes while the window is hidden.
+
+### Advanced and About
+- **Export / import settings**, encrypted with a passphrase; scheduled backups.
+- **Use the system proxy**; diagnostics that can be turned on when Wincast is slow.
+- **About**: a health check ("All checks passed"), Check for updates, the changelog, "What's new" after an update.
+
 ## The AI harness and its guardrails (how "any model can't wipe your files" holds)
 
 The rules live in code (`engine/AiTools.cpp` `Classify`, `engine/FileOps.cpp`), not in the prompt, so they hold for

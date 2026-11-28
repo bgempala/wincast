@@ -21,6 +21,7 @@ namespace Wincast::UI {
 // Colours with alpha are drawn over the window tint, so they work over the frosted backdrop and the solid one.
 struct ThemeColors {
     bool dark = true;
+    bool solid = false;          // never drawn on the frosted backdrop (high contrast: legibility first)
 
     D2D1_COLOR_F windowBg;       // solid background (no frosted backdrop)
     D2D1_COLOR_F windowTint;     // laid over the frosted backdrop Windows draws behind the window

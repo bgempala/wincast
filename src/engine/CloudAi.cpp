@@ -3,6 +3,8 @@
 #include "engine/SecretStore.h"
 #include "Config.h"
 #include "utils/StringUtil.h"
+#include "utils/PathUtil.h"
+#include <fstream>
 #include <windows.h>
 #include <algorithm>
 #include <deque>
@@ -17,6 +19,17 @@ namespace {
 
 std::mutex g_modelMutex;
 std::map<std::wstring, std::wstring> g_pickedModel;   // provider id -> model picked from its list this session
+std::vector<std::wstring> g_freeToolModels;           // OpenRouter's free models that take tools
+ULONGLONG g_freeToolModelsAt = 0;                     // GetTickCount64() of that list; 0 = never fetched
+std::map<std::wstring, std::pair<std::wstring, int>> g_dailyStandIn;   // Gemini: model -> {model used instead, Pacific day}
+
+// Google's daily quotas reset at midnight Pacific time: the day number they count in (UTC-8, close enough around DST)
+int PacificDay() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER t{ { ft.dwLowDateTime, ft.dwHighDateTime } };
+    return static_cast<int>((t.QuadPart - 8ULL * 36000000000ULL) / 864000000000ULL);
+}
 
 std::string Utf8(const std::wstring& s) { return Util::ToUtf8(s); }
 
@@ -85,7 +98,7 @@ const std::vector<Provider>& Providers() {
         { L"openai", L"OpenAI", L"https://api.openai.com/v1", Protocol::OpenAi, L"", true },
         { L"anthropic", L"Anthropic (Claude)", L"https://api.anthropic.com/v1", Protocol::Anthropic, L"claude-sonnet-5-5", true },
         { L"gemini", L"Google Gemini", L"https://generativelanguage.googleapis.com/v1beta/openai", Protocol::OpenAi, L"", true },
-        { L"openrouter", L"OpenRouter", L"https://openrouter.ai/api/v1", Protocol::OpenAi, L"openrouter/auto", true },
+        { L"openrouter", L"OpenRouter", L"https://openrouter.ai/api/v1", Protocol::OpenAi, L"openrouter/free", true },
         { L"custom", L"Custom (OpenAI-compatible)", L"http://127.0.0.1:1234/v1", Protocol::OpenAi, L"", false },
     };
     return list;
@@ -115,7 +128,12 @@ bool CurrentSettings(Settings& out) {
 }
 
 std::wstring EffectiveModel(const Settings& s) {
-    if (!s.model.empty()) return s.model;
+    if (!s.model.empty()) {
+        // OpenRouter's ":batch" variants only work through its batch API, never in a chat: use the model itself
+        if (s.provider.id == L"openrouter" && s.model.size() > 6 && s.model.compare(s.model.size() - 6, 6, L":batch") == 0)
+            return s.model.substr(0, s.model.size() - 6);
+        return s.model;
+    }
     if (!s.provider.defaultModel.empty()) return s.provider.defaultModel;
     std::lock_guard lock(g_modelMutex);
     auto it = g_pickedModel.find(s.provider.id + L"|" + s.baseUrl);
@@ -139,7 +157,9 @@ std::wstring PickDefaultModel(const std::wstring& providerId, const std::vector<
         pick = best([&](const std::wstring& m) { return m.rfind(L"gpt-", 0) == 0 && m.find(L"mini") != std::wstring::npos && !HasAny(m, notChat) && m.find(L"nano") == std::wstring::npos; });
         if (pick.empty()) pick = best([&](const std::wstring& m) { return m.rfind(L"gpt-", 0) == 0 && !HasAny(m, notChat); });
     } else if (providerId == L"gemini") {
-        pick = best([&](const std::wstring& m) { return m.find(L"gemini") != std::wstring::npos && m.find(L"flash") != std::wstring::npos && !HasAny(m, notChat) && m.find(L"lite") == std::wstring::npos && m.find(L"preview") == std::wstring::npos && m.find(L"exp") == std::wstring::npos; });
+        // Flash-Lite first: on Google's free tier it gets 500 requests a day and 15 a minute, the Flash models 20 and 5
+        pick = best([&](const std::wstring& m) { return m.find(L"gemini") != std::wstring::npos && m.find(L"flash-lite") != std::wstring::npos && !HasAny(m, notChat) && m.find(L"preview") == std::wstring::npos && m.find(L"exp") == std::wstring::npos; });
+        if (pick.empty()) pick = best([&](const std::wstring& m) { return m.find(L"gemini") != std::wstring::npos && m.find(L"flash") != std::wstring::npos && !HasAny(m, notChat) && m.find(L"lite") == std::wstring::npos && m.find(L"preview") == std::wstring::npos && m.find(L"exp") == std::wstring::npos; });
         if (pick.empty()) pick = best([&](const std::wstring& m) { return m.find(L"gemini") != std::wstring::npos && !HasAny(m, notChat); });
     } else if (providerId == L"anthropic") {
         pick = best([&](const std::wstring& m) { return m.find(L"sonnet") != std::wstring::npos; });
@@ -164,13 +184,122 @@ std::wstring Headers(const Settings& s) {
     return h;
 }
 
+std::vector<std::wstring> ParseFreeToolModels(const std::string& modelsJson) {
+    std::vector<std::wstring> out;
+    auto parsed = Json::parse(modelsJson);
+    if (!parsed) return out;
+    const Json& data = (*parsed)["data"];
+    for (size_t i = 0; data.is_array() && i < data.size(); ++i) {
+        const std::string id = data[i]["id"].as_string();
+        if (id.size() <= 5 || id.compare(id.size() - 5, 5, ":free") != 0) continue;
+        const Json& params = data[i]["supported_parameters"];
+        bool tools = false;
+        for (size_t k = 0; params.is_array() && k < params.size(); ++k) tools = tools || params[k].as_string() == "tools";
+        if (tools) out.push_back(Util::ToWide(id));
+    }
+    return out;
+}
+
+namespace {
+// "nvidia/nemotron-3-nano-30b-a3b:free" -> 30; 0 when the name gives no size. Small models are poor at tool work.
+double ParamsInBillions(const std::wstring& id) {
+    double best = 0;
+    for (size_t i = 0; i < id.size(); ++i) {
+        if (!iswdigit(id[i]) || (i > 0 && (iswalnum(id[i - 1]) || id[i - 1] == L'.'))) continue;
+        size_t j = i;
+        while (j < id.size() && (iswdigit(id[j]) || id[j] == L'.')) ++j;
+        if (j < id.size() && (id[j] == L'b' || id[j] == L'B') && (j + 1 == id.size() || !iswalpha(id[j + 1])))
+            best = std::max(best, _wtof(id.substr(i, j - i).c_str()));
+        i = j;
+    }
+    return best;
+}
+} // namespace
+
+std::vector<std::wstring> FreeRoute(const std::wstring& model, const std::vector<std::wstring>& freeToolModels) {
+    const bool router = model == L"openrouter/free";
+    const bool free = model.size() > 5 && model.compare(model.size() - 5, 5, L":free") == 0;
+    if (!router && !free) return {};
+    // Strongest first: families known to handle Wincast's tools, then any free tool model that isn't tiny
+    static const wchar_t* const preferred[] = { L"nemotron-3.5-super", L"nemotron-3-ultra", L"gemma-4-31b", L"gemma-4-26b", L"qwen3", L"deepseek",
+                                                L"glm", L"kimi", L"llama-4", L"gpt-oss" };
+    std::vector<std::wstring> ranked;
+    for (const wchar_t* p : preferred)
+        for (const auto& m : freeToolModels)
+            if (Lower(m).find(p) != std::wstring::npos && std::find(ranked.begin(), ranked.end(), m) == ranked.end()) ranked.push_back(m);
+    for (const auto& m : freeToolModels) {
+        const double size = ParamsInBillions(m);
+        if ((size == 0 || size >= 20) && std::find(ranked.begin(), ranked.end(), m) == ranked.end()) ranked.push_back(m);
+    }
+    std::vector<std::wstring> route;
+    if (free) route.push_back(model);
+    for (const auto& m : ranked) {
+        if (route.size() >= 3) break;   // OpenRouter tries them in order
+        if (std::find(route.begin(), route.end(), m) == route.end()) route.push_back(m);
+    }
+    if (route.size() < 3 && std::find(route.begin(), route.end(), L"openrouter/free") == route.end()) route.push_back(L"openrouter/free");
+    return route;
+}
+
+std::wstring DailyStandIn(const std::wstring& current, const std::vector<std::wstring>& models) {
+    std::vector<std::wstring> lite;
+    for (std::wstring m : models) {
+        if (m.rfind(L"models/", 0) == 0) m = m.substr(7);
+        const std::wstring l = Lower(m);
+        if (m == current || l.find(L"gemini") == std::wstring::npos || l.find(L"flash-lite") == std::wstring::npos) continue;
+        if (HasAny(l, { L"preview", L"exp", L"tts", L"image", L"live", L"audio" })) continue;
+        lite.push_back(m);
+    }
+    std::sort(lite.begin(), lite.end(), std::greater<>());   // the newest version first
+    return lite.empty() ? std::wstring() : lite.front();
+}
+
+int RetryDelaySeconds(const std::string& body) {
+    auto number = [&](size_t from) -> int {
+        while (from < body.size() && (body[from] == ' ' || body[from] == '"' || body[from] == ':')) ++from;
+        if (from >= body.size() || body[from] < '0' || body[from] > '9') return -1;
+        double v = atof(body.c_str() + from);
+        return static_cast<int>(v + 0.999);   // round up: retrying early only fails again
+    };
+    // Google: {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"33s"} and "Please retry in 33.6s."
+    if (size_t at = body.find("\"retryDelay\""); at != std::string::npos) {
+        if (int n = number(at + 12); n >= 0) return n;
+    }
+    for (const char* phrase : { "retry in ", "try again in " }) {
+        std::string lower = body;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+        if (size_t at = lower.find(phrase); at != std::string::npos) {
+            if (int n = number(at + strlen(phrase)); n >= 0) return n;
+        }
+    }
+    return -1;
+}
+
+bool IsDailyQuota(const std::string& body) {
+    // OpenRouter "free-models-per-day"; Google's quotaId "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+    return body.find("per-day") != std::string::npos || body.find("PerDay") != std::string::npos;
+}
+
+int AffordableTokens(const std::string& body) {
+    const std::string marker = "can only afford ";
+    const size_t at = body.find(marker);
+    if (at == std::string::npos) return 0;
+    long long n = 0;
+    for (size_t i = at + marker.size(); i < body.size() && body[i] >= '0' && body[i] <= '9' && n < 10000000; ++i) n = n * 10 + (body[i] - '0');
+    return static_cast<int>(n);
+}
+
 std::wstring ErrorMessage(const Settings& s, int status, const std::string& body) {
-    std::wstring detail;
+    std::wstring detail, limitSource, upstream;
     if (auto parsed = Json::parse(body)) {
         const Json* root = &*parsed;
         if (root->is_array() && root->size() > 0) root = &(*root)[0];
         const Json& err = (*root)["error"];
-        if (err.is_object()) detail = Util::ToWide(err["message"].as_string());
+        if (err.is_object()) {
+            detail = Util::ToWide(err["message"].as_string());
+            limitSource = Util::ToWide(err["metadata"]["limit_source"].as_string());   // OpenRouter: which limit refused it
+            upstream = Util::ToWide(err["metadata"]["raw"].as_string());              // OpenRouter: the provider's own words
+        }
         else if (err.is_string()) detail = Util::ToWide(err.as_string());
         if (detail.empty()) detail = Util::ToWide((*root)["message"].as_string());
     } else if (!body.empty() && body.size() < 300) {
@@ -179,6 +308,46 @@ std::wstring ErrorMessage(const Settings& s, int status, const std::string& body
     if (detail.size() > 300) detail = detail.substr(0, 300) + L"…";
     const std::wstring name = s.provider.name;
     const std::wstring tail = detail.empty() ? std::wstring() : L" (" + detail + L")";
+    const std::wstring lower = Util::ToLowerW(detail + L" " + upstream);
+    const bool openRouter = s.provider.id == L"openrouter";
+    const std::wstring freeHint = openRouter ? L", or pick a free model (one ending in :free, or openrouter/free)" : L"";
+
+    // OpenRouter's free models: 20 requests a minute, and 50 a day until $10 of credit was ever bought
+    if (openRouter && status == 429 && lower.find(L"per-day") != std::wstring::npos) {
+        SYSTEMTIME utc{};
+        GetSystemTime(&utc);
+        FILETIME ft{};
+        SystemTimeToFileTime(&utc, &ft);
+        ULARGE_INTEGER t{ { ft.dwLowDateTime, ft.dwHighDateTime } };
+        const ULONGLONG day = 864000000000ULL;   // 100 ns ticks in a day
+        t.QuadPart = (t.QuadPart / day + 1) * day;   // the next midnight UTC
+        ft = { t.LowPart, t.HighPart };
+        SYSTEMTIME reset{}, local{};
+        FileTimeToSystemTime(&ft, &reset);
+        SystemTimeToTzSpecificLocalTime(nullptr, &reset, &local);
+        wchar_t at[16];
+        swprintf_s(at, L"%02u:%02u", local.wHour, local.wMinute);
+        return L"You've used today's free OpenRouter requests. They come back at " + std::wstring(at) +
+               L" (midnight UTC). Buying $10 of credit once raises the daily limit from 50 to 1000.";
+    }
+    if (s.provider.id == L"gemini" && status == 429) {
+        if (IsDailyQuota(body))
+            return L"You've used today's free Gemini requests for " + EffectiveModel(s) + L". They come back at midnight Pacific time; "
+                   L"until then pick another Gemini model in Settings › AI (each has its own daily allowance).";
+        if (body.find("PerMinute") != std::string::npos)
+            return L"Gemini's free tier takes only a few requests a minute for " + EffectiveModel(s) + L". Wait a minute and try again.";
+    }
+    if (openRouter && status == 429 && lower.find(L"per-min") != std::wstring::npos)
+        return L"Free OpenRouter models take 20 requests a minute. Wait a minute and try again.";
+    if (openRouter && status == 429 && (lower.find(L"upstream") != std::wstring::npos || lower.find(L"provider returned error") != std::wstring::npos))
+        return L"This model is busy at its provider right now" + tail + L". Try again shortly, or pick another model in Settings › AI.";
+    if (limitSource == L"openrouter_in_flight_budget")
+        return L"OpenRouter is still settling your last requests against your balance. Try again in a few seconds.";
+    // A key that works but may not spend (OpenRouter answers 403 "Key limit exceeded") is not a wrong key
+    if (limitSource == L"openrouter_key_limit" || (lower.find(L"limit exceeded") != std::wstring::npos && lower.find(L"key") != std::wstring::npos))
+        return L"Your " + name + L" key reached its spending limit" + tail + L". Raise the key's limit on " + name + L"'s website" + freeHint + L".";
+    if (status == 402 || lower.find(L"insufficient credits") != std::wstring::npos || lower.find(L"insufficient_quota") != std::wstring::npos)
+        return L"Your " + name + L" balance can't pay for this request" + tail + L". Add credits on " + name + L"'s website" + freeHint + L".";
     if (status == 401 || status == 403) return name + L" refused the API key" + tail + L". Check it in Settings › AI.";
     if (status == 404) return name + L" doesn't know the model “" + EffectiveModel(s) + L"”" + tail + L". Pick another in Settings › AI.";
     if (status == 429) return name + L" says a rate or spending limit was reached" + tail + L".";
@@ -417,8 +586,13 @@ void StreamParser::Handle(const Json& d) {
         const Json& choice = d["choices"][0];
         const Json& delta = choice["delta"].is_object() ? choice["delta"] : choice["message"];
         if (delta["content"].is_string()) m_text += delta["content"].as_string();
-        if ((delta["reasoning_content"].is_string() && !delta["reasoning_content"].as_string().empty()) ||
-            (delta["reasoning"].is_string() && !delta["reasoning"].as_string().empty())) m_thinking = true;
+        for (const char* key : { "reasoning_content", "reasoning" }) {
+            if (delta[key].is_string() && !delta[key].as_string().empty()) {
+                m_thinking = true;
+                m_thinkText += delta[key].as_string();
+                break;
+            }
+        }
         if (delta["tool_calls"].is_array()) {
             for (size_t k = 0; k < delta["tool_calls"].size(); ++k) {
                 const Json& tc = delta["tool_calls"][k];
@@ -468,7 +642,10 @@ void StreamParser::Handle(const Json& d) {
         const Json& delta = d["delta"];
         const std::string dt = delta["type"].as_string();
         if (dt == "text_delta") m_text += delta["text"].as_string();
-        else if (dt == "thinking_delta" || dt == "signature_delta") m_thinking = true;
+        else if (dt == "thinking_delta" || dt == "signature_delta") {
+            m_thinking = true;
+            if (dt == "thinking_delta" && delta["thinking"].is_string()) m_thinkText += delta["thinking"].as_string();
+        }
         else if (dt == "input_json_delta") {
             const int index = d["index"].as_int();
             if (index >= 0 && static_cast<size_t>(index) < m_blockToCall.size() && m_blockToCall[static_cast<size_t>(index)] >= 0)
@@ -519,6 +696,7 @@ std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Uti
         std::string id = (*data)[i]["id"].as_string();
         if (id.empty()) id = (*data)[i]["name"].as_string();
         if (id.rfind("models/", 0) == 0) id = id.substr(7);
+        if (s.provider.id == L"openrouter" && id.size() > 6 && id.compare(id.size() - 6, 6, ":batch") == 0) continue;   // batch API only, can't chat
         if (!id.empty()) out.push_back(Util::ToWide(id));
     }
     std::sort(out.begin(), out.end());
@@ -547,12 +725,16 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         std::lock_guard lock(g_modelMutex);
         g_pickedModel[s.provider.id + L"|" + s.baseUrl] = model;
     }
+    if (s.provider.id == L"gemini") {   // its daily quota ran out earlier today: keep using the stand-in until it resets
+        std::lock_guard lock(g_modelMutex);
+        if (auto it = g_dailyStandIn.find(model); it != g_dailyStandIn.end() && it->second.second == PacificDay()) model = it->second.first;
+    }
     s.model = model;
     emit(AiEvent::Kind::ModelChanged, model);
 
     const bool toolMode = !opts.toolsJson.empty() && opts.systemPrompt.empty();
-    const std::wstring systemPrompt = toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
-                                    : !opts.systemPrompt.empty() ? opts.systemPrompt : Ai::BuildSystemPrompt(false);
+    const std::wstring systemPrompt = (toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
+                                    : !opts.systemPrompt.empty() ? opts.systemPrompt : Ai::BuildSystemPrompt(false)) + opts.personal;
     // Cloud models see much more than a local 8K window, but every token costs money: keep about 48K of history
     const std::vector<ChatMessage> history = OllamaClient::TrimHistory(historyIn, 48000);
     const std::string tools = toolMode ? opts.toolsJson : std::string();
@@ -568,6 +750,36 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
             body.as_object().erase("max_tokens");
         }
     }
+    // OpenRouter reserves credit for the longest reply a request allows, and without max_tokens that is the model's
+    // whole output limit (64K for some): a key with a small limit is refused before anything is said
+    if (s.provider.id == L"openrouter" && !body.contains("max_tokens")) body["max_tokens"] = kOpenRouterMaxTokens;
+    // Free models: a strong free model that takes tools, with free fallbacks for when one is busy (never a paid one)
+    if (s.provider.id == L"openrouter") {
+        std::vector<std::wstring> freeTools;
+        {
+            std::lock_guard lock(g_modelMutex);
+            if (g_freeToolModelsAt && GetTickCount64() - g_freeToolModelsAt < 3600000) freeTools = g_freeToolModels;
+        }
+        const bool wantsFree = model == L"openrouter/free" || (model.size() > 5 && model.compare(model.size() - 5, 5, L":free") == 0);
+        if (wantsFree && freeTools.empty()) {
+            if (auto r = Util::HttpGetWithHeaders(s.baseUrl + L"/models", Headers(s), 15000, &token); r && r->statusCode == 200) {
+                freeTools = ParseFreeToolModels(r->body);
+                std::lock_guard lock(g_modelMutex);
+                g_freeToolModels = freeTools;
+                g_freeToolModelsAt = GetTickCount64();
+            }
+        }
+        const std::vector<std::wstring> route = FreeRoute(model, freeTools);
+        if (!route.empty()) {
+            body["model"] = Util::ToUtf8(route.front());
+            if (route.size() > 1) {
+                Json::ArrayType list;
+                for (const auto& m : route) list.push_back(Json(Util::ToUtf8(m)));
+                body["models"] = Json(std::move(list));
+            }
+            if (route.front() != model) emit(AiEvent::Kind::ModelChanged, route.front());   // show which free model answers
+        }
+    }
     const std::wstring url = s.baseUrl + (s.provider.protocol == Protocol::Anthropic ? L"/messages" : L"/chat/completions");
     emit(AiEvent::Kind::Status, L"Asking " + Util::ToWide(Util::ToUtf8(model)));
 
@@ -576,7 +788,7 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     bool gotText = false, failed = false;
     ULONGLONG firstToken = 0;
     auto flush = [&]() {
-        if (parser.TakeThinking()) emit(AiEvent::Kind::Thinking, L"");
+        if (parser.TakeThinking()) emit(AiEvent::Kind::Thinking, Util::ToWide(parser.TakeThinkingText()));
         std::string t = parser.TakeText();
         if (!t.empty()) {
             if (!firstToken) firstToken = GetTickCount64();
@@ -584,17 +796,68 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
             emit(AiEvent::Kind::Token, Util::ToWide(t));
         }
     };
-    auto result = Util::HttpPostStreamWithHeaders(url, body.serialize(false), Headers(s), [&](std::string_view chunk) -> bool {
-        buffer.append(chunk);
-        size_t nl;
-        while ((nl = buffer.find('\n')) != std::string::npos) {
-            const std::string line = buffer.substr(0, nl);
-            buffer.erase(0, nl + 1);
-            if (!parser.FeedLine(line)) { failed = true; return false; }
+    auto post = [&]() {
+        NoteRequest(s.provider.id);
+        return Util::HttpPostStreamWithHeaders(url, body.serialize(false), Headers(s), [&](std::string_view chunk) -> bool {
+            buffer.append(chunk);
+            size_t nl;
+            while ((nl = buffer.find('\n')) != std::string::npos) {
+                const std::string line = buffer.substr(0, nl);
+                buffer.erase(0, nl + 1);
+                if (!parser.FeedLine(line)) { failed = true; return false; }
+            }
+            flush();
+            return !token.IsCancelled();
+        }, &token, 10000, 300000);
+    };
+    auto result = post();
+    auto again = [&]() {
+        buffer.clear();
+        failed = false;
+        parser = StreamParser(s.provider.protocol);
+        result = post();
+    };
+    // "You requested up to 8192 tokens, but can only afford 1500": ask again for a reply that fits what the key may spend
+    if (!token.IsCancelled() && result.transportOk && result.statusCode == 402 && !gotText && body.contains("max_tokens")) {
+        const int afford = AffordableTokens(result.errorBody);
+        if (afford >= 256) {
+            body["max_tokens"] = afford - 16;
+            again();
         }
-        flush();
-        return !token.IsCancelled();
-    }, &token, 10000, 300000);
+    }
+    // Limits that pass in seconds (a free tier's per-minute cap, a busy provider, OpenRouter settling recent requests):
+    // wait as asked instead of failing the step. A daily cap won't pass, so it is reported at once.
+    for (int attempt = 0; attempt < 2 && !token.IsCancelled() && result.transportOk && !gotText; ++attempt) {
+        const bool transient = (result.statusCode == 429 && !IsDailyQuota(result.errorBody)) ||
+                               result.statusCode == 503 ||   // "This model is currently experiencing high demand" (free tiers)
+                               (result.statusCode == 402 && result.errorBody.find("in_flight_budget") != std::string::npos);
+        if (!transient) break;
+        int wait = result.retryAfterSeconds >= 0 ? result.retryAfterSeconds : RetryDelaySeconds(result.errorBody);
+        if (wait < 0) wait = 5;
+        if (wait > 60) break;   // longer than a step should hang: report it
+        wait = std::max(wait, 1);
+        emit(AiEvent::Kind::Status, s.provider.name + L" asked to wait " + std::to_wstring(wait) + L" s");
+        for (int i = 0; i < wait * 4 && !token.IsCancelled(); ++i) Sleep(250);
+        if (!token.IsCancelled()) again();
+    }
+    // Gemini: each model has its own daily allowance, so when one is used up another Flash-Lite carries on
+    if (!token.IsCancelled() && result.transportOk && !gotText && s.provider.id == L"gemini" && result.statusCode == 429 &&
+        IsDailyQuota(result.errorBody)) {
+        std::wstring error;
+        const std::wstring standIn = DailyStandIn(model, ListModels(s, error, &token));
+        if (!standIn.empty() && !token.IsCancelled()) {
+            {
+                std::lock_guard lock(g_modelMutex);
+                g_dailyStandIn[EffectiveModel(sIn)] = { standIn, PacificDay() };
+            }
+            emit(AiEvent::Kind::Status, model + L" used today's free requests; switching to " + standIn);
+            emit(AiEvent::Kind::ModelChanged, standIn);
+            model = standIn;
+            s.model = standIn;
+            body["model"] = Util::ToUtf8(standIn);
+            again();
+        }
+    }
     if (token.IsCancelled()) return;
     if (!buffer.empty() && !failed) parser.FeedLine(buffer);
     flush();
@@ -619,6 +882,61 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         return;
     }
     emit(AiEvent::Kind::Done, L"");
+}
+
+// ---- Requests per day (Settings > AI shows what is left of a free tier) ----
+
+namespace {
+std::mutex g_countMutex;
+std::map<std::wstring, std::pair<int, int>> g_counts;   // provider -> {day, requests}
+bool g_countsLoaded = false;
+
+int DayFor(const std::wstring& provider) {
+    if (provider == L"gemini") return PacificDay();   // Google resets at midnight Pacific; others at midnight UTC
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER t{ { ft.dwLowDateTime, ft.dwHighDateTime } };
+    return static_cast<int>(t.QuadPart / 864000000000ULL);
+}
+std::wstring CountsFile() { return Util::GetDataDir() + L"\\ai_requests.txt"; }
+void LoadCounts() {
+    if (g_countsLoaded) return;
+    g_countsLoaded = true;
+    std::wifstream in(CountsFile());
+    std::wstring provider;
+    int day = 0, n = 0;
+    while (in >> provider >> day >> n) g_counts[provider] = { day, n };
+}
+void SaveCounts() {
+    std::wofstream out(CountsFile(), std::ios::trunc);
+    for (const auto& [p, c] : g_counts) out << p << L' ' << c.first << L' ' << c.second << L'\n';
+}
+} // namespace
+
+void NoteRequest(const std::wstring& provider) {
+    std::lock_guard lock(g_countMutex);
+    LoadCounts();
+    auto& c = g_counts[provider];
+    const int day = DayFor(provider);
+    if (c.first != day) c = { day, 0 };
+    ++c.second;
+    SaveCounts();
+}
+
+int RequestsToday(const std::wstring& provider) {
+    std::lock_guard lock(g_countMutex);
+    LoadCounts();
+    auto it = g_counts.find(provider);
+    return it != g_counts.end() && it->second.first == DayFor(provider) ? it->second.second : 0;
+}
+
+int FreeDailyLimit(const std::wstring& provider) {
+    const std::wstring model = Util::ToLowerW(ConfigManager::Instance().GetConfig().cloudModel);
+    if (provider == L"gemini" && (model.empty() || model.find(L"flash-lite") != std::wstring::npos)) return 500;   // AI Studio's free tier, per model
+    if (provider == L"openrouter" && (model.empty() || model == L"openrouter/free" ||
+                                      (model.size() > 5 && model.compare(model.size() - 5, 5, L":free") == 0)))
+        return 50;   // free models without bought credits
+    return 0;
 }
 
 } // namespace Wincast::Engine::CloudAi

@@ -29,6 +29,16 @@ struct ActionResult {
 // Instructions that teach the model what it can do and how to ask for it.
 std::wstring BuildSystemPrompt(bool actionsEnabled);
 
+// Settings > AI > Personal: "About you", what the AI was asked to remember (memory.md) and the answer length, as
+// lines added to the chat's system prompt. Empty when none of them is set.
+std::wstring PersonalPrompt();
+std::wstring PersonalPromptFor(const std::wstring& aboutMe, const std::wstring& memory, const std::wstring& answerLength);   // pure
+// The file "remember ..." writes to (%APPDATA%\Wincast\memory.md), and adding one line to it
+std::wstring MemoryFile();
+bool Remember(const std::wstring& fact, std::wstring& error);
+// Settings > AI > Creativity as a temperature; < 0 = the model's default
+double CreativityTemperature(const std::wstring& creativity);
+
 // JSON schema handed to Ollama's structured-output mode: {"reply": "...", "actions": [{"type": ...}]}.
 // Small local models follow a schema far more reliably than free-form instructions.
 Util::JsonValue BuildReplySchema();
@@ -48,6 +58,8 @@ bool LooksLikeAction(const std::wstring& partialReply);
 
 // Removes <think>...</think> blocks emitted inline by some reasoning models.
 std::wstring StripThinking(const std::wstring& text);
+// The text inside <think>...</think> blocks (also an unfinished one), blocks joined by a blank line
+std::wstring ExtractThinking(const std::wstring& text);
 
 // Does the request refer to the clipboard? ("summarize my clipboard")
 bool WantsClipboard(const std::wstring& userText);

@@ -1,6 +1,11 @@
 #include "Version.h"
 #include "ui/Accessibility.h"
 #include "engine/PadLayoutAi.h"
+#include "engine/Checkpoints.h"
+#include "engine/CodeTools.h"
+#include "engine/Guardian.h"
+#include "engine/ProjectRun.h"
+#include "engine/Workspace.h"
 #include "engine/PadKeyboard.h"
 #include "ui/PadVisuals.h"
 #include "ui/MainWindow.h"
@@ -11,6 +16,7 @@
 #include "engine/OllamaClient.h"
 #include "engine/McpClient.h"
 #include "engine/AiActions.h"
+#include "engine/Speech.h"
 #include "engine/CurrencyConverter.h"
 #include "engine/IconCache.h"
 #include "engine/UsageStore.h"
@@ -23,12 +29,16 @@
 #include "engine/FolderJump.h"
 #include "engine/Ocr.h"
 #include "engine/ClipboardHistory.h"
+#include "engine/SearchHistory.h"
 #include "engine/FileOps.h"
 #include "engine/Timers.h"
 #include "ui/SnipOverlay.h"
 #include "ui/PadOverlay.h"
+#include "ui/Themes.h"
 #include "engine/PadEngine.h"
 #include "engine/Actions.h"
+#include "engine/Wheel.h"
+#include "ui/DesktopWheel.h"
 #include "hotkey/KeyboardHook.h"
 #include "hotkey/HotkeyManager.h"
 #include "Config.h"
@@ -47,9 +57,12 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <thread>
+#include <condition_variable>
+#include <mutex>
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shcore.lib")
@@ -96,16 +109,6 @@ float EaseOutCubic(float t) {
     return 1.0f - inv * inv * inv;
 }
 
-bool SystemUsesLightTheme() {
-    DWORD value = 0;
-    DWORD size = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
-        return value != 0;
-    }
-    return false;
-}
-
 bool TransparencyEffectsOn() {
     DWORD value = 1;
     DWORD size = sizeof(value);
@@ -128,6 +131,23 @@ bool ReadAccent(bool dark, D2D1_COLOR_F& out) {
 }
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
+
+// Settings > Appearance > Interface size: text, rows and the window scale together, like a higher display scale
+float InterfaceZoom() {
+    const std::wstring& size = ConfigManager::Instance().GetConfig().interfaceSize;
+    if (size == L"small") return 0.9f;
+    if (size == L"large") return 1.12f;
+    if (size == L"larger") return 1.25f;
+    return 1.0f;
+}
+
+// Settings > AI > Chat text size
+float ChatTextScale() {
+    const std::wstring& size = ConfigManager::Instance().GetConfig().chatTextSize;
+    if (size == L"small") return 0.9f;
+    if (size == L"large") return 1.15f;
+    return 1.0f;
+}
 
 std::wstring SingleLine(std::wstring text) {
     for (auto& c : text) {
@@ -183,6 +203,40 @@ MainWindow::~MainWindow() {
 }
 
 // ---- Creation & theming ---------------------------------------------------------------------
+
+// The Guardian's intent check: the same model, asked separately with no tools and no chat history, whether a project step
+// is what the user asked for. Runs on the tool worker thread and waits at most 25 s; no answer means "ask the user".
+static Engine::Guardian::IntentAnswer AskIntent(const std::wstring& prompt) {
+    struct State {
+        std::mutex m;
+        std::condition_variable cv;
+        std::wstring text;
+        bool done = false;
+        bool failed = false;
+    };
+    auto st = std::make_shared<State>();
+    Engine::ChatMessage q;
+    q.role = L"user";
+    q.content = prompt;
+    Engine::ChatOptions o;
+    o.taskMode = false;
+    o.systemPrompt = L"You review steps an AI assistant wants to take on a user's PC. Reply with the JSON object only.";
+    o.temperature = 0.0;
+    o.forceNoThink = true;
+    o.maxTokens = 160;
+    Engine::OllamaClient::Instance().Chat({ q }, [st](uint64_t, const Engine::AiEvent& ev) {
+        std::lock_guard lock(st->m);
+        if (ev.kind == Engine::AiEvent::Kind::Token) st->text += ev.text;
+        else if (ev.kind == Engine::AiEvent::Kind::Done || ev.kind == Engine::AiEvent::Kind::Error) {
+            st->failed = ev.kind == Engine::AiEvent::Kind::Error;
+            st->done = true;
+            st->cv.notify_all();
+        }
+    }, std::move(o));
+    std::unique_lock lock(st->m);
+    if (!st->cv.wait_for(lock, std::chrono::seconds(25), [&] { return st->done; }) || st->failed) return {};
+    return Engine::Guardian::ParseIntent(Util::ToUtf8(Engine::Ai::StripThinking(st->text)));
+}
 
 bool MainWindow::Create() {
     WNDCLASSEXW wc = { sizeof(wc) };
@@ -246,19 +300,28 @@ bool MainWindow::Create() {
         m_padHidNotify = RegisterDeviceNotificationW(m_hWnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
     }
     Engine::PadEngine::Init(m_hWnd, WM_WINCAST_PAD);
+
+    // Project work: the Guardian's intent check uses the chat model; old checkpoints go (14 days, 2 GB) off the UI thread
+    Engine::Guardian::SetChecker(AskIntent);
+    std::thread([] { Engine::Checkpoints::Prune(); }).detach();
+    // Settings > AI > Delete saved chats: older chats go when Wincast starts
+    if (const int days = ConfigManager::Instance().GetConfig().aiChatRetentionDays; days > 0) {
+        const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (const int n = Engine::ChatStore::RemoveOlderThan(days, now); n > 0) Log::Info("chats", L"removed " + std::to_wstring(n) + L" older than " + std::to_wstring(days) + L" days");
+    }
+    m_renderer->SetChatTextScale(ChatTextScale());
     return true;
 }
 
 void MainWindow::ApplyTheme() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
-    bool light = false;
-    if (cfg.theme == L"light") light = true;
-    else if (cfg.theme == L"dark") light = false;
-    else light = SystemUsesLightTheme();
+    bool light = UI::Themes::LightNow(cfg.theme);
 
     D2D1_COLOR_F accent;
     const bool hasAccent = ReadAccent(!light, accent);
-    ThemeColors theme = light ? ThemeColors::Light(hasAccent ? &accent : nullptr) : ThemeColors::Dark(hasAccent ? &accent : nullptr);
+    // The theme picked for this brightness (Settings > Appearance), with the chosen accent
+    ThemeColors theme = UI::Themes::Build(light ? cfg.lightTheme : cfg.darkTheme, cfg.accentColor, hasAccent ? &accent : nullptr, !light);
+    light = !theme.dark;
     // High contrast: Windows' own contrast colours, no glass (the user chose legibility over looks)
     const bool contrast = PadVisuals::HighContrastOn();
     if (contrast) {
@@ -281,7 +344,7 @@ void MainWindow::ApplyTheme() {
 
     // Frosted backdrop: Windows blurs what is behind the window (drawn by the compositor, no memory of ours).
     // Off when the user turned transparency effects off, or on Windows versions without it.
-    const bool wantGlass = cfg.glassBackground && m_win11 && TransparencyEffectsOn() && !contrast;
+    const bool wantGlass = cfg.glassBackground && m_win11 && TransparencyEffectsOn() && !contrast && !theme.solid;
     if (static_cast<int>(wantGlass) != m_appliedGlass) {
         int backdrop = wantGlass ? kBackdropAcrylic : kBackdropNone;
         m_glassActive = SUCCEEDED(DwmSetWindowAttribute(m_hWnd, kDwmSystemBackdropType, &backdrop, sizeof(backdrop))) && wantGlass;
@@ -298,16 +361,23 @@ void MainWindow::ApplyTheme() {
 void MainWindow::PositionWindow() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
 
+    // Settings > General > Open on: the screen of the app you were in, of the mouse, or the main screen
     HWND anchor = Engine::WindowManager::Instance().GetTargetWindow();
     HMONITOR monitor = MonitorFromWindow(anchor && IsWindow(anchor) ? anchor : m_hWnd, MONITOR_DEFAULTTONEAREST);
+    if (cfg.openOnScreen == L"mouse") {
+        POINT pt{};
+        if (GetCursorPos(&pt)) monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    } else if (cfg.openOnScreen == L"primary") {
+        monitor = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    }
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(monitor, &mi);
 
     UINT dpiX = 96, dpiY = 96;
     if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) || dpiX == 0) dpiX = 96;
     m_dpi = dpiX;
-    m_scale = static_cast<float>(m_dpi) / 96.0f;
-    m_renderer->SetDpi(static_cast<float>(m_dpi));
+    m_scale = static_cast<float>(m_dpi) / 96.0f * InterfaceZoom();
+    m_renderer->SetDpi(static_cast<float>(m_dpi) * InterfaceZoom());
 
     const int workW = mi.rcWork.right - mi.rcWork.left;
     const int workH = mi.rcWork.bottom - mi.rcWork.top;
@@ -430,7 +500,20 @@ void MainWindow::Invalidate() {
 // ---- Show / hide ----------------------------------------------------------------------------
 
 void MainWindow::Show() {
-    ShowInternal(true);
+    // Settings > General > Start fresh: reopening soon enough brings back the last search
+    const int fresh = ConfigManager::Instance().GetConfig().freshAfterSeconds;
+    bool reset = true;
+    if (fresh != 0 && m_hiddenAt != 0 && m_mode != ViewMode::Settings && !m_feedbackReview &&
+        (fresh < 0 || GetTickCount64() - m_hiddenAt < static_cast<ULONGLONG>(fresh) * 1000ULL)) {
+        reset = false;
+    }
+    // Settings > AI > New chat: a chat left open that long starts over (it stays in the saved chats)
+    const int freshChat = ConfigManager::Instance().GetConfig().aiFreshChatMinutes;
+    if (!reset && m_mode == ViewMode::AiChat && !m_aiGenerating && freshChat > 0 && m_hiddenAt != 0 &&
+        GetTickCount64() - m_hiddenAt >= static_cast<ULONGLONG>(freshChat) * 60000ULL) {
+        reset = true;
+    }
+    ShowInternal(reset);
 }
 
 void MainWindow::ShowInternal(bool resetState) {
@@ -543,6 +626,7 @@ void MainWindow::Hide(bool restoreFocus) {
     if (!m_visible) return;
     if (m_voiceActive) EndVoiceSink(false);
     m_visible = false;
+    m_hiddenAt = GetTickCount64();
     Engine::ClipboardHistory::Save();   // only writes when something changed
 
     // A running task keeps going while the bar is out of the way (the app it controls needs the focus)
@@ -551,6 +635,8 @@ void MainWindow::Hide(bool restoreFocus) {
 
     KillTimer(m_hWnd, TIMER_CURSOR_BLINK);
     KillTimer(m_hWnd, TIMER_ANIM);
+    KillTimer(m_hWnd, TIMER_TOUR);
+    m_tourTimer = false;
     m_heightAnimating = false;
 
     ShowWindow(m_hWnd, SW_HIDE);
@@ -628,15 +714,20 @@ void MainWindow::ShowSuggestions() {
 void MainWindow::MergeFileResults(std::vector<SearchResultItem> files) {
     if (m_results.empty() || m_mode != ViewMode::Search) return;
 
-    // Insert before the trailing "search the web" fallback, skipping duplicates
+    // Insert before the trailing fallbacks ("search the web", "ask AI", ...), skipping duplicates
     size_t insertAt = m_results.size();
-    if (m_results.back().id == L"web_fallback") --insertAt;
+    while (insertAt > 0 && Engine::SearchEngine::IsFallback(m_results[insertAt - 1].id)) --insertAt;
+    // "ask AI" / "find files" were only offered because nothing matched: real results replace them
+    for (size_t i = m_results.size(); i > insertAt; --i) {
+        if (!files.empty() && m_results[i - 1].id != L"web_fallback") m_results.erase(m_results.begin() + static_cast<std::ptrdiff_t>(i - 1));
+    }
+    const size_t fallbacks = m_results.size() - insertAt;
 
     const auto& cfg = ConfigManager::Instance().GetConfig();
     for (auto& f : files) {
         bool dup = std::any_of(m_results.begin(), m_results.end(), [&](const SearchResultItem& r) { return r.id == f.id; });
         if (dup) continue;
-        if (m_results.size() >= static_cast<size_t>(cfg.maxResults) + 1) break;
+        if (m_results.size() >= static_cast<size_t>(cfg.maxResults) + fallbacks) break;
         m_results.insert(m_results.begin() + static_cast<std::ptrdiff_t>(insertAt), std::move(f));
         ++insertAt;
     }
@@ -735,9 +826,21 @@ void MainWindow::ExecuteSelectedItem(ActionType actionType) {
         return;
     }
 
+    // Settings > Search > Search history: what you searched for and opened comes back with the Up arrow
+    if (m_mode == ViewMode::Search && item.type != ItemType::ClipboardEntry && item.type != ItemType::AiChat
+        && item.id.rfind(L"fb:", 0) != 0 && item.id.rfind(L"crash:", 0) != 0) {
+        Engine::SearchHistory::Add(m_input.Text());
+    }
+
     switch (item.type) {
         case ItemType::SystemCommand:
-            if (item.id == L"wincast_settings") OpenSettings();
+            if (item.id == L"files_fallback") {
+                m_input.SetText(L"find " + item.executionArg);   // the content search, by name
+                UpdateResults();
+                Invalidate();
+            }
+            else if (item.id == L"wincast_settings") OpenSettings();
+            else if (item.id == L"wincast_tour") { OpenSettings(); m_settings.OpenTour(); }
             else if (item.id == L"wincast_quit") { Hide(true); QuitWincast(); }
             else if (item.id == L"fb:web") {
                 ShellExecuteW(nullptr, L"open", WINCAST_WEBSITE_URL L"support.html", nullptr, nullptr, SW_SHOWNORMAL);
@@ -975,11 +1078,16 @@ std::vector<FooterPill> MainWindow::BuildFooterPills() const {
 
 void MainWindow::ResetAiChat() {
     SaveChat();   // whatever happened since the last answer (a stopped reply, a declined step) is kept too
+    m_aiExpanded.clear();
+    m_aiCopied = static_cast<size_t>(-1);
+    if (m_aiSpeaking != static_cast<size_t>(-1)) { Engine::Speech::Stop(); m_aiSpeaking = static_cast<size_t>(-1); }
     m_chatId.clear();
     m_chatSavedFp = 0;
     Engine::Ai::AgentRunner::Instance().Cancel();
     CancelTools();
     m_toolCtx = {};
+    m_codeSession.reset();   // a new chat: no active project, no todos, its own checkpoints
+    m_codeTask = false;
     m_pendingCalls.clear();
     m_roundImages.clear();
     m_toolRounds = 0;
@@ -1044,6 +1152,14 @@ void MainWindow::SendAiMessage(const std::wstring& text) {
     // still read by the model, so it keeps counting for the rest of the chat (also after reopening a saved chat).
     m_toolCtx = {};
     m_toolCtx.workFolder = m_aiWorkFolder;   // the sandbox's files stay available for the whole chat
+    // Project work keeps its state for the whole chat (active project, files read, todos, checkpoints to undo)
+    if (!m_codeSession) {
+        m_codeSession = std::make_shared<Engine::Code::Session>();
+        m_codeSession->chatId = m_chatId.empty() ? L"chat" : m_chatId;
+    }
+    m_codeSession->BeginTask(text);
+    m_toolCtx.code = m_codeSession;
+    m_codeTask = false;
     // "that folder" / follow-ups: the folder the chat last looked in (list_folder results start with "Folder: <path>")
     for (auto it = m_aiMessages.rbegin(); it != m_aiMessages.rend() && m_toolCtx.lastFolder.empty(); ++it) {
         if (it->role != L"tool" || it->content.rfind(L"Folder: ", 0) != 0) continue;
@@ -1145,6 +1261,9 @@ void MainWindow::FinalizeAiReply() {
 
     auto& last = m_aiMessages.back();
     last.isAction = false;
+    // reasoning the model wrote inline (<think>...</think>) stays visible, folded, like the separate stream
+    if (const std::wstring inl = Engine::Ai::ExtractThinking(last.content); !inl.empty())
+        last.thinking += (last.thinking.empty() ? L"" : L"\n\n") + inl;
     last.content = Engine::Ai::StripThinking(last.content);
 
     // Native tool calling: run the calls (or ask first), then hand the results back to the model
@@ -1391,13 +1510,19 @@ void MainWindow::HandleToolCalls() {
         if (last.content.empty()) last.content = L"(no answer)";
         return;
     }
-    // Screen and browser work takes a look after every click, so tasks get 25 rounds (each round still ends at 8 steps)
-    if (++m_toolRounds > 25) {
+    // Screen and browser work takes a look after every click, so tasks get 25 rounds (each round still ends at 8 steps).
+    // Project work (explore, edit, build, fix, test) needs far more: 200 rounds of up to 16 steps, each one still decided
+    // by the Guardian.
+    if (std::any_of(calls.begin(), calls.end(), [](const Engine::Ai::Tools::Call& c) { return Engine::Code::IsCodeTool(c.name); }))
+        m_codeTask = true;
+    const int maxRounds = m_codeTask ? 200 : 25;
+    const size_t maxCalls = m_codeTask ? 16 : 8;
+    if (++m_toolRounds > maxRounds) {
         last.toolCallsJson.clear();   // never leave calls without results in the history
-        last.actionLog.push_back(L"✕ Stopped after 25 rounds of steps - tell me how to continue");
+        last.actionLog.push_back(L"✕ Stopped after " + std::to_wstring(maxRounds) + L" rounds of steps - tell me how to continue");
         return;
     }
-    if (calls.size() > 8) calls.resize(8);   // one answer never runs a long script of steps unchecked
+    if (calls.size() > maxCalls) calls.resize(maxCalls);   // one answer never runs a long script of steps unchecked
     m_aiGenerating = true;
     m_aiStatus = L"Working";
     RunToolCalls(std::move(calls), false);
@@ -1477,6 +1602,17 @@ void MainWindow::OnToolMessage(ToolMessage& msg) {
         case ToolMessage::Kind::Step: {
             Util::TestLog(L"tool " + msg.call.name + L" ok=" + std::to_wstring(msg.result.ok) + L" " + msg.result.display.substr(0, 120));
             if (a) a->actionLog.push_back((msg.result.ok ? L"✓ " : L"✕ ") + msg.result.display);
+            if (a && !msg.result.detail.empty()) {
+                // an edit's diff, a command's output, the task list: the last lines, shown as a small block under the step
+                std::wstring d = msg.result.detail;
+                while (!d.empty() && (d.back() == L'\n' || d.back() == L'\r')) d.pop_back();
+                size_t lines = 0, cut = std::wstring::npos;
+                for (size_t i = d.size(); i-- > 0;) {
+                    if (d[i] == L'\n' && ++lines == 16) { cut = i + 1; break; }
+                }
+                if (cut != std::wstring::npos) d = L"…\n" + d.substr(cut);
+                a->actionLog.push_back(std::wstring(1, Engine::kStepDetailMark) + d);
+            }
             Engine::ChatMessage tool;
             tool.role = L"tool";
             tool.hidden = true;
@@ -1620,6 +1756,8 @@ void MainWindow::OnAiEvent(uint64_t requestId, const Engine::AiEvent& ev) {
             break;
         case Kind::Thinking:
             m_aiStatus = L"Thinking";
+            if (!ev.text.empty() && !(m_job.running && m_job.hiddenPhase) && !m_aiMessages.empty() && m_aiMessages.back().role == L"assistant")
+                m_aiMessages.back().thinking += ev.text;   // shown folded under "Thinking"
             break;
         case Kind::Stats:
             if (!m_aiMessages.empty() && m_aiMessages.back().role == L"assistant") m_aiMessages.back().stats = ev.text;
@@ -1671,16 +1809,52 @@ void MainWindow::OnAiEvent(uint64_t requestId, const Engine::AiEvent& ev) {
     }
     // An answer is complete (not just a round of steps that continues): keep the chat on disk
     if ((ev.kind == Kind::Done || ev.kind == Kind::Error) && !m_aiGenerating && !m_writing) SaveChat();
+    // Settings > AI > Tell me when it's done: finished while Wincast was hidden (a task working in other apps)
+    if ((ev.kind == Kind::Done || ev.kind == Kind::Error) && !m_aiGenerating && !m_visible && !m_awaitingConfirm &&
+        ConfigManager::Instance().GetConfig().aiNotifyDone) {
+        const Engine::ChatMessage* last = LastVisibleAssistant();
+        std::wstring text = last ? Engine::Ai::StripThinking(last->content) : std::wstring();
+        if (Util::TrimW(text).empty() && last && !last->actionLog.empty()) text = last->actionLog.back();
+        ShowSystemNotification(ev.kind == Kind::Error ? L"Wincast AI stopped" : L"Wincast AI is done",
+                               Engine::TextTools::Preview(Util::TrimW(text).empty() ? std::wstring(L"Open Wincast to see the answer") : text, 180));
+    }
     Invalidate();
 }
 
 void MainWindow::CopyLatestAnswer() {
-    for (auto it = m_aiMessages.rbegin(); it != m_aiMessages.rend(); ++it) {
-        if (it->role == L"assistant" && !it->isError && !it->content.empty()) {
-            Util::CopyToClipboard(Engine::Ai::StripThinking(it->content));
-            return;
-        }
+    if (const size_t i = LatestAnswerIndex(); i != static_cast<size_t>(-1)) CopyAnswer(i);
+}
+
+// The last real answer (not an error, not a note written between steps)
+size_t MainWindow::LatestAnswerIndex() const {
+    for (size_t i = m_aiMessages.size(); i-- > 0;) {
+        const auto& m = m_aiMessages[i];
+        if (m.role == L"assistant" && !m.hidden && !m.isError && !m.content.empty() && m.toolCallsJson.empty()) return i;
     }
+    return static_cast<size_t>(-1);
+}
+
+void MainWindow::CopyAnswer(size_t index) {
+    if (index >= m_aiMessages.size()) return;
+    Util::CopyToClipboard(Util::TrimW(Engine::Ai::StripThinking(m_aiMessages[index].content)));
+    m_aiCopied = index;
+    m_aiCopiedAt = GetTickCount64();
+    Invalidate();
+}
+
+// Read aloud: the answer with the Windows voice; the same button (or Ctrl+L) again stops it
+void MainWindow::ToggleReadAloud(size_t index) {
+    if (index >= m_aiMessages.size()) return;
+    if (m_aiSpeaking == index && Engine::Speech::Speaking()) {
+        Engine::Speech::Stop();
+        m_aiSpeaking = static_cast<size_t>(-1);
+    } else if (Engine::Speech::Speak(Engine::Ai::StripThinking(m_aiMessages[index].content))) {
+        m_aiSpeaking = index;
+    } else {
+        m_aiSpeaking = static_cast<size_t>(-1);
+        m_aiStatus = L"No Windows voice to read with (add one in Settings > Time & language > Speech)";
+    }
+    Invalidate();
 }
 
 // ---- Saved chats -----------------------------------------------------------------------------------------
@@ -1689,11 +1863,14 @@ void MainWindow::CopyLatestAnswer() {
 // search bar lists them, newest first; Enter reopens one where it stopped. Writing tools results aren't chats.
 
 void MainWindow::SaveChat() {
-    if (m_writing || m_feedbackReview || !ConfigManager::Instance().GetConfig().aiSaveChats) return;
+    if (m_feedbackReview || !ConfigManager::Instance().GetConfig().aiSaveChats) return;
+    if (m_writing && m_mode != ViewMode::AiChat) return;   // the writing menu: nothing to keep yet
     if (!Engine::ChatStore::WorthSaving(m_aiMessages)) return;
     const uint64_t fp = Engine::ChatStore::Fingerprint(m_aiMessages);
     if (!m_chatId.empty() && fp == m_chatSavedFp) return;   // nothing new: don't move it to the top of the list
-    const std::wstring id = Engine::ChatStore::Save(m_chatId, m_aiMessages);
+    // Three kinds, listed in their own sections: chats (and project work), screen text, writing tools
+    const std::wstring kind = !m_writing ? L"chat" : m_writeFromOcr ? L"screen" : L"writing";
+    const std::wstring id = Engine::ChatStore::Save(m_chatId, m_aiMessages, kind, m_writing ? m_writeText : std::wstring());
     if (id.empty()) return;
     m_chatId = id;
     m_chatSavedFp = fp;
@@ -1716,6 +1893,20 @@ void MainWindow::OpenSavedChat(const std::wstring& id) {
     m_aiMessages = std::move(chat->messages);
     m_aiWorkFolder.clear();
     SanitizeToolHistory();   // a chat saved halfway through a round of steps
+    if (chat->info.kind != L"chat") {
+        // A writing tools / screen text session: it continues as one. The app it came from may be gone, so Enter copies.
+        m_writing = true;
+        m_writeFromOcr = chat->info.kind == L"screen";
+        m_writeText = chat->source;
+        m_writeTarget = nullptr;
+        m_writeTerminal = false;
+        m_job = WriteJob{};
+        m_job.source = chat->source;
+        m_job.hasSource = !Util::TrimW(chat->source).empty();
+        m_job.versions = Engine::TextTools::Versions(m_aiMessages);
+        if (!m_job.versions.empty()) m_job.result = m_job.versions.back();
+        m_job.useHistory = true;
+    }
     m_chatId = id;
     m_chatSavedFp = Engine::ChatStore::Fingerprint(m_aiMessages);
     m_aiModel = Engine::OllamaClient::Instance().ActiveModel();
@@ -1746,6 +1937,9 @@ void MainWindow::ShowChatHistory() {
     const std::wstring current = m_chatId;
     m_mode = ViewMode::Search;
     ResetAiChat();
+    m_writing = false;   // the list is the saved conversations, not the writing menu
+    m_writeFromOcr = false;
+    m_job = WriteJob{};
     m_input.SetText(L"/ai ");
     UpdateResults();
     for (int i = 0; i < static_cast<int>(m_results.size()); ++i) {
@@ -1931,10 +2125,10 @@ void MainWindow::ExecuteWritingItem(const SearchResultItem& item) {
         StartWriting(q, L"Write: " + Preview(q, 60), false);
         return;
     }
-    StartWriting(cmd->instruction, cmd->title, cmd->summarize);
+    StartWriting(cmd->instruction, cmd->title, cmd->summarize, cmd->answer);
 }
 
-void MainWindow::StartWriting(const std::wstring& instruction, const std::wstring& title, bool summarize) {
+void MainWindow::StartWriting(const std::wstring& instruction, const std::wstring& title, bool summarize, bool answer) {
     using namespace Engine::TextTools;
     const bool hasSel = !Util::TrimW(m_writeText).empty();
 
@@ -1952,37 +2146,45 @@ void MainWindow::StartWriting(const std::wstring& instruction, const std::wstrin
     m_job.summarize = summarize;
     m_job.source = m_writeText;
     m_job.hasSource = hasSel;
+    m_job.answer = answer;
 
     std::wstring bubble = title;
     if (hasSel) {
-        bubble += L"  ·  “" + Preview(m_writeText, 70) + L"”  (" + std::to_wstring(WordCount(m_writeText)) + L" words)";
+        bubble += L"  ·  “" + Preview(m_writeText, 120) + L"”  (" + std::to_wstring(WordCount(m_writeText)) +
+                  (m_writeFromOcr ? L" words read from the screen)" : L" words)");
     }
     BeginWriteJob(bubble, true);
 }
 
-void MainWindow::BeginWriteJob(const std::wstring& userBubble, bool addUserBubble) {
+void MainWindow::BeginWriteJob(const std::wstring& userBubble, bool addUserBubble, const std::wstring& modelText) {
     using namespace Engine::TextTools;
+
+    const int numCtx = ConfigManager::Instance().GetConfig().ollamaNumCtx;
+    if (m_job.useHistory) m_job.chunks = { m_job.source };   // a follow-up: the session goes along, nothing is cut
+    else m_job.chunks = m_job.hasSource ? SplitIntoChunks(m_job.source, MaxChunkChars(numCtx)) : std::vector<std::wstring>{ std::wstring() };
 
     if (addUserBubble) {
         Engine::ChatMessage user;
         user.role = L"user";
         user.content = userBubble;
+        // What the model sees of this turn when later follow-ups send the whole session
+        if (!modelText.empty()) user.modelText = modelText;
+        else if (m_job.chunks.size() == 1) user.modelText = TaskMessage(m_job.instruction, m_job.chunks[0], m_job.hasSource);
+        else user.modelText = TaskMessage(m_job.instruction, L"[a long text of " + std::to_wstring(WordCount(m_job.source)) + L" words, worked on in parts]", true);
         m_aiMessages.push_back(std::move(user));
     }
     Engine::ChatMessage reply;
     reply.role = L"assistant";
+    reply.answer = m_job.answer;
     m_aiMessages.push_back(std::move(reply));
 
-    const int numCtx = ConfigManager::Instance().GetConfig().ollamaNumCtx;
-    m_job.chunks = m_job.hasSource ? SplitIntoChunks(m_job.source, MaxChunkChars(numCtx)) : std::vector<std::wstring>{ std::wstring() };
     m_job.index = 0;
     m_job.partials.clear();
     m_job.scratch.clear();
     m_job.reducing = false;
     m_job.hiddenPhase = false;
     m_job.segmentStart = 0;
-    m_job.result.clear();
-    m_job.diff.clear();
+    m_job.diff.clear();   // the latest version (result) stays until a new one is finished
     m_writeDiff = false;
 
     RunNextWriteStep();
@@ -2028,9 +2230,19 @@ void MainWindow::RunNextWriteStep() {
     options.systemPrompt = SystemPrompt();
     options.temperature = 0.3;
     options.forceNoThink = true;
+    options.model = ConfigManager::Instance().GetConfig().writingModel;   // Settings > Writing tools > Model (empty: the chat's)
+
+    std::vector<Engine::ChatMessage> request{ task };
+    if (m_job.useHistory) {
+        // The whole session (each bubble's modelText and the replies), without the reply being written now
+        std::vector<Engine::ChatMessage> visible(m_aiMessages.begin(), m_aiMessages.end());
+        if (!visible.empty() && visible.back().role == L"assistant") visible.pop_back();
+        request = ConversationHistory(visible);
+        if (request.empty()) request = { task };
+    }
 
     HWND hwnd = m_hWnd;
-    m_aiRequestId = Engine::OllamaClient::Instance().Chat({ task }, [hwnd](uint64_t id, const Engine::AiEvent& ev) {
+    m_aiRequestId = Engine::OllamaClient::Instance().Chat(request, [hwnd](uint64_t id, const Engine::AiEvent& ev) {
         auto* msg = new AiEventMessage{ id, ev };
         if (!PostMessageW(hwnd, WM_WINCAST_AI_EVENT, reinterpret_cast<WPARAM>(msg), 0)) delete msg;
     }, std::move(options));
@@ -2055,7 +2267,8 @@ void MainWindow::OnWriteStepDone() {
         const size_t start = std::min(m_job.segmentStart, last.content.size());
         std::wstring head = last.content.substr(0, start);
         std::wstring segment = Engine::Ai::StripThinking(last.content.substr(start));
-        const std::wstring& original = (m_job.hasSource && m_job.index < m_job.chunks.size()) ? m_job.chunks[m_job.index] : m_job.source;
+        const std::wstring original = m_job.answer ? std::wstring()
+                                    : (m_job.hasSource && m_job.index < m_job.chunks.size()) ? m_job.chunks[m_job.index] : m_job.source;
         last.content = head + CleanOutput(segment, original);
 
         if (!m_job.summarize && m_job.index + 1 < m_job.chunks.size()) { // more parts of a long text
@@ -2081,10 +2294,17 @@ void MainWindow::FinalizeWriting() {
     if (last.content.empty()) {
         last.content = L"The model returned nothing. Press Ctrl+R to try again.";
         last.isError = true;
-        m_job.result.clear();
+        last.answer = false;
+        SaveChat();
+        return;
+    }
+    if (m_job.answer) {   // an explanation or an answer: shown, kept, never pasted over the text
+        last.answer = true;
+        SaveChat();
         return;
     }
     m_job.result = last.content;
+    m_job.versions.push_back(last.content);
 
     if (m_job.hasSource) {
         m_job.diff = DiffWords(m_job.source, m_job.result);
@@ -2097,6 +2317,7 @@ void MainWindow::FinalizeWriting() {
             for (const auto& span : m_job.diff) last.diff.push_back({ span.kind, span.text });
         }
     }
+    SaveChat();
 }
 
 void MainWindow::ToggleWritingDiff() {
@@ -2111,23 +2332,83 @@ void MainWindow::ToggleWritingDiff() {
 }
 
 void MainWindow::RefineWriting(const std::wstring& instruction) {
-    if (m_job.result.empty() || instruction.empty()) return;
+    using namespace Engine::TextTools;
+    if (instruction.empty() || m_job.running) return;
+
+    // "undo" / "original": Wincast steps back itself, exactly, without asking the model
+    if (const int step = LocalStep(instruction)) {
+        std::wstring text;
+        if (step == 1 && m_job.versions.size() >= 2) text = m_job.versions[m_job.versions.size() - 2];
+        else if (step == 2 && m_job.hasSource) text = m_writeText;
+        if (!text.empty()) {
+            Engine::ChatMessage user;
+            user.role = L"user";
+            user.content = instruction;
+            user.modelText = ChangeMessage(step == 1 ? L"go back to the previous version" : L"go back to the original text");
+            m_aiMessages.push_back(std::move(user));
+            Engine::ChatMessage reply;
+            reply.role = L"assistant";
+            reply.content = text;
+            reply.stats = step == 1 ? L"The previous version" : L"The original text";
+            m_aiMessages.push_back(std::move(reply));
+            m_job.result = text;
+            m_job.versions.push_back(text);
+            m_job.diff.clear();
+            m_writeDiff = false;
+            m_aiStick = true;
+            SaveChat();
+            UpdateTargetHeight();
+            return;
+        }
+        if (step == 1) { m_aiStatus = L"There's no earlier version to go back to"; return; }
+    }
+
+    const bool answer = WantsAnswer(instruction);
+    const std::wstring latest = !m_job.result.empty() ? m_job.result : m_job.source;
+    const int numCtx = ConfigManager::Instance().GetConfig().ollamaNumCtx;
     m_job.instruction = instruction;
     m_job.title = instruction;
     m_job.summarize = false;
-    m_job.source = m_job.result;   // work on the latest version
-    m_job.hasSource = true;
-    BeginWriteJob(instruction, true);
+    m_job.answer = answer;
+    if (!answer && latest.size() > MaxChunkChars(numCtx)) {
+        // Too long to send with the session: the change is made part by part on the latest version, as a new task
+        m_job.useHistory = false;
+        m_job.source = latest;
+        m_job.hasSource = true;
+        BeginWriteJob(instruction, true);
+        return;
+    }
+    m_job.useHistory = true;
+    m_job.source = latest;   // what the new version is compared with
+    m_job.hasSource = !latest.empty();
+    BeginWriteJob(instruction, true, answer ? QuestionMessage(instruction) : ChangeMessage(instruction));
 }
 
 void MainWindow::RetryWriting() {
     if (m_job.running || m_job.instruction.empty()) return;
-    if (!m_aiMessages.empty() && m_aiMessages.back().role == L"assistant") m_aiMessages.pop_back();
+    if (!m_aiMessages.empty() && m_aiMessages.back().role == L"assistant") {
+        const Engine::ChatMessage& last = m_aiMessages.back();
+        if (!last.answer && !last.isError && !m_job.versions.empty() && m_job.versions.back() == last.content) {
+            m_job.versions.pop_back();   // that version is being written again
+            m_job.result = m_job.versions.empty() ? std::wstring() : m_job.versions.back();
+            if (m_job.useHistory && !m_job.result.empty()) m_job.source = m_job.result;
+        }
+        m_aiMessages.pop_back();
+    }
     BeginWriteJob(std::wstring(), false);
 }
 
 void MainWindow::ReplaceWithResult() {
-    if (m_job.result.empty() || m_job.running) return;
+    if (m_job.running) return;
+    if (m_job.result.empty()) {
+        // Only answers so far (Explain, questions): Enter copies the latest one
+        if (const auto* a = LastVisibleAssistant(); a && !a->isError && !Util::TrimW(a->content).empty()) {
+            Util::CopyToClipboard(a->content);
+            m_aiStatus = L"Copied the answer";
+            Invalidate();
+        }
+        return;
+    }
 
     const std::wstring text = m_job.result;
     if (!CanReplaceTarget()) {
@@ -2150,6 +2431,8 @@ void MainWindow::ReplaceWithResult() {
 }
 
 bool MainWindow::CanReplaceTarget() const {
+    // Settings > Writing tools > Enter: "Copy it" never pastes into the app
+    if (ConfigManager::Instance().GetConfig().writingEnter == L"copy") return false;
     return m_writeTarget && !m_writeTerminal && IsWindow(m_writeTarget);
 }
 
@@ -2415,7 +2698,14 @@ void MainWindow::AddCrashRows() {
         news.subtitle = L"See what's new · Enter opens the changelog";
         news.accessory = L"Wincast";
         news.iconGlyph = L"✨";
-        m_results = { news };
+        SearchResultItem tour;
+        tour.id = L"wincast_tour";
+        tour.type = ItemType::SystemCommand;
+        tour.title = L"Take the tour";
+        tour.subtitle = L"A short animated look at what Wincast does";
+        tour.accessory = L"Wincast";
+        tour.iconGlyph = L"👋";
+        m_results = { news, tour };
         m_selected = 0;
         m_scrollTop = 0;
         UpdateTargetHeight();
@@ -2452,6 +2742,28 @@ void MainWindow::OnOcrDone(OcrMessage& msg) {
     }
     if (msg.result.text.empty()) {
         ShowNotice(L"I couldn't find any text in that area. Try a tighter box around the words, or a larger zoom.");
+        return;
+    }
+    // Settings > Screen text > After reading
+    const std::wstring after = ConfigManager::Instance().GetConfig().ocrAfter;
+    if (after == L"copy") {
+        Util::CopyToClipboard(msg.result.text);
+        ShowSystemNotification(L"Text copied", Engine::TextTools::Preview(msg.result.text, 120));
+        return;
+    }
+    if (after == L"ai") {
+        if (m_visible) Hide(false);
+        ShowInternal(true);
+        StartAiPrompt(std::wstring()); // an empty chat with the text attached
+        m_aiAttachName = L"the text from the screen";
+        m_aiAttachText = msg.result.text;
+        Engine::ChatMessage intro;
+        intro.role = L"assistant";
+        intro.content = L"The text from the screen is attached (" + std::to_wstring(Engine::TextTools::WordCount(msg.result.text)) +
+                        L" words): “" + Engine::TextTools::Preview(msg.result.text, 90) + L"”. Ask anything about it.";
+        m_aiMessages.push_back(std::move(intro));
+        UpdateTargetHeight();
+        Invalidate();
         return;
     }
     m_writeTarget = nullptr; // nothing to paste into: Enter copies the result
@@ -2642,6 +2954,14 @@ void MainWindow::OpenSettings(bool welcome) {
     Invalidate();
 }
 
+void MainWindow::UpdateTourTimer() {
+    const bool want = m_visible && m_mode == ViewMode::Settings && m_settings.Animating();
+    if (want == m_tourTimer) return;
+    m_tourTimer = want;
+    if (want) SetTimer(m_hWnd, TIMER_TOUR, 33, nullptr);
+    else KillTimer(m_hWnd, TIMER_TOUR);
+}
+
 void MainWindow::CloseSettings() {
     m_settings.Close();
     m_mode = ViewMode::Search;
@@ -2671,6 +2991,7 @@ void MainWindow::ApplySettingsChange(SettingsController::Change change) {
             break;
         case SettingsController::Change::Other:
             PadOverlay::SetPointerRing(Engine::PadEngine::Controlling() && PadOverlay::BigScreen());
+            m_renderer->SetChatTextScale(ChatTextScale());
             break;
     }
     Engine::PadEngine::ApplyConfig();
@@ -2707,13 +3028,21 @@ void MainWindow::RunBinding(int index) {
         return;
     }
 
+    // the window in front before Wincast hides (pressed while the app itself is in front = minimize it)
+    const HWND inFront = m_visible ? m_prevWindow : GetForegroundWindow();
     if (m_visible) Hide(false);
 
     if (b.type == L"open_app") {
-        // Jump to the app if it is already running, otherwise start it (may wait for its window)
+        // Pressed again while the app is in front: minimize it (like a toggle). Otherwise jump to the app if it is
+        // already running, or start it (may wait for its window)
         std::wstring name = b.target;
-        std::thread([name]() {
+        std::thread([name, inFront]() {
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (HWND own = Engine::Automation::AppWindowInFront(name, inFront)) {
+                ShowWindowAsync(own, SW_MINIMIZE);
+                CoUninitialize();
+                return;
+            }
             Engine::Automation::Target target;
             std::wstring error;
             Engine::Automation::FocusApp(name, target, error);
@@ -2848,9 +3177,10 @@ void MainWindow::RenderFrame() {
     const float layoutH = std::max(m_layoutHeight, Layout::kBarHeight);
 
     if (m_mode == ViewMode::Settings) {
-        SettingsViewModel vm = m_settings.BuildModel(m_showCursor, layoutH);
+        SettingsViewModel vm = m_settings.BuildModel(m_showCursor, layoutH, W);
         m_renderer->DrawSettings(vm, W, layoutH);
         m_renderer->DrawFooter(m_settings.StatusText(), m_settings.Pills(), layoutH - Layout::kFooterHeight, W);
+        UpdateTourTimer();
     } else if (m_mode == ViewMode::AiChat) {
         AiViewModel vm;
         vm.messages = &m_aiMessages;
@@ -2860,10 +3190,15 @@ void MainWindow::RenderFrame() {
         vm.generating = m_aiGenerating;
         vm.showCursor = m_showCursor;
         vm.tick = m_dotTick;
+        vm.stepSummary = ConfigManager::Instance().GetConfig().aiStepDetail == L"summary";
+        vm.expanded = &m_aiExpanded;
+        vm.copied = m_aiCopied;
+        vm.speaking = m_aiSpeaking;
         if (m_writing) {
             vm.title = L"Writing tools";
             vm.icon = L"✍️";
-            vm.placeholder = L"Refine it: “make it friendlier”, “shorter”, “in French”…";
+            vm.title = m_writeFromOcr ? L"Screen text" : L"Writing tools";
+            vm.placeholder = L"Ask or change it: “shorter”, “in French”, “why this word?”… “undo” steps back";
         }
         m_renderer->DrawAiView(vm, W, layoutH, m_aiScrollY, m_aiStick);
 
@@ -2879,6 +3214,7 @@ void MainWindow::RenderFrame() {
             if (Engine::OllamaClient::Instance().Models().size() > 1) pills.push_back({ L"Ctrl+M", L"Model" });
             pills.push_back({ L"Ctrl+N", L"New chat" });
             pills.push_back({ L"Ctrl+H", L"History" });
+            if (!m_renderer->AiToggles().empty()) pills.push_back({ L"Ctrl+E", L"Details" });
             if (!m_aiGenerating && LastVisibleAssistant()) pills.push_back({ L"Ctrl+R", L"Report" });
             pills.push_back({ L"Esc", m_aiGenerating ? L"Stop" : L"Back" });
             if (m_agentActive && !m_aiGenerating) footerStatus = L"Working in other apps…";
@@ -2890,11 +3226,16 @@ void MainWindow::RenderFrame() {
                 footerStatus = m_aiStatus.empty() ? std::wstring(L"Writing…") : m_aiStatus;
                 pills.push_back({ L"Esc", L"Stop" });
             } else {
-                footerStatus = !m_aiStatus.empty() ? m_aiStatus : (m_job.result.empty() ? std::wstring(L"Nothing to paste yet") : std::wstring(L"Local • Ollama"));
-                if (!m_job.result.empty()) pills.push_back({ L"↵", m_aiInput.Empty() ? (CanReplaceTarget() ? L"Replace" : L"Copy") : L"Refine" });
-                if (!m_job.result.empty()) pills.push_back({ L"Ctrl+C", L"Copy" });
+                const bool haveVersion = !m_job.result.empty();
+                footerStatus = !m_aiStatus.empty() ? m_aiStatus
+                             : haveVersion ? (m_job.versions.size() > 1 ? L"Version " + std::to_wstring(m_job.versions.size()) : std::wstring(L"AI can be wrong"))
+                                           : std::wstring(L"Ask anything about it");
+                if (!m_aiInput.Empty()) pills.push_back({ L"↵", L"Send" });
+                else if (haveVersion) pills.push_back({ L"↵", CanReplaceTarget() ? L"Replace" : L"Copy" });
+                else if (LastVisibleAssistant()) pills.push_back({ L"↵", L"Copy" });
                 pills.push_back({ L"Ctrl+R", L"Retry" });
                 if (!m_job.diff.empty()) pills.push_back({ L"Ctrl+D", m_writeDiff ? L"Clean" : L"Changes" });
+                pills.push_back({ L"Ctrl+H", L"History" });
                 pills.push_back({ L"Esc", L"Back" });
             }
         }
@@ -3095,7 +3436,7 @@ LRESULT MainWindow::OnKeyDown(WPARAM vk) {
                 m_input.Clear();
                 UpdateResults();
             }
-        } else if (!m_input.Empty() || !m_results.empty()) {
+        } else if ((!m_input.Empty() || !m_results.empty()) && ConfigManager::Instance().GetConfig().escapeBehavior != L"close") {
             m_input.Clear();
             UpdateResults();
         } else {
@@ -3127,7 +3468,14 @@ LRESULT MainWindow::OnKeyDown(WPARAM vk) {
         if (m_writing) {
             if (ctrl && vk == 'R') { RetryWriting(); Invalidate(); return 0; }
             if (ctrl && vk == 'D') { ToggleWritingDiff(); Invalidate(); return 0; }
-            if (ctrl && vk == 'N') return 0;
+            if (ctrl && vk == 'N') {   // another action on the same text
+                if (m_aiGenerating) StopAiGeneration();
+                ResetAiChat();
+                EnterWritingMenu();
+                Invalidate();
+                return 0;
+            }
+            if (ctrl && vk == 'H' && !m_aiGenerating) { ShowChatHistory(); return 0; }
             if (vk == VK_RETURN) {
                 if (!m_aiInput.Empty()) {
                     if (!m_aiGenerating) {
@@ -3154,6 +3502,20 @@ LRESULT MainWindow::OnKeyDown(WPARAM vk) {
         }
         if (ctrl && vk == 'H' && !m_writing && !m_awaitingConfirm) {
             ShowChatHistory();
+            return 0;
+        }
+        if (ctrl && vk == 'L') {   // read the latest answer aloud, or stop
+            const size_t i = m_aiSpeaking != static_cast<size_t>(-1) && Engine::Speech::Speaking() ? m_aiSpeaking : LatestAnswerIndex();
+            if (i != static_cast<size_t>(-1)) ToggleReadAloud(i);
+            return 0;
+        }
+        if (ctrl && vk == 'E') {   // unfold every "Thinking" and step output, or fold them all again
+            const auto toggles = m_renderer->AiToggles();
+            const bool allOpen = !toggles.empty() && std::all_of(toggles.begin(), toggles.end(), [&](const auto& t) { return m_aiExpanded.count(t) > 0; });
+            if (allOpen) m_aiExpanded.clear();
+            else for (const auto& t : toggles) m_aiExpanded.insert(t);
+            m_aiStick = false;
+            Invalidate();
             return 0;
         }
         if (ctrl && vk == 'M') {
@@ -3233,6 +3595,23 @@ LRESULT MainWindow::OnKeyDown(WPARAM vk) {
 
     // ---- Search view ----
     if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
+        // Up in an empty bar brings back the last search; Up again on the top row goes further back
+        if (vk == VK_UP && ConfigManager::Instance().GetConfig().searchHistory && !m_writing && !m_jumping) {
+            const bool emptyBar = m_input.Empty() && (m_results.empty() || m_selected == 0);
+            const auto recent = Engine::SearchHistory::Recent();
+            const bool onRecalled = m_historyIndex >= 0 && m_historyIndex < static_cast<int>(recent.size())
+                && m_input.Text() == recent[m_historyIndex] && m_selected == 0;
+            if ((emptyBar || onRecalled) && !recent.empty()) {
+                const int next = emptyBar ? 0 : m_historyIndex + 1;
+                if (next < static_cast<int>(recent.size())) {
+                    m_historyIndex = next;
+                    m_input.SetText(recent[next]);
+                    UpdateResults();
+                    Invalidate();
+                }
+                return 0;
+            }
+        }
         if (m_results.empty()) {
             // First Down press on an empty bar opens suggestions
             if (vk == VK_DOWN && m_input.Empty()) {
@@ -3334,8 +3713,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
         case WM_DPICHANGED: {
             m_dpi = HIWORD(wParam);
-            m_scale = static_cast<float>(m_dpi) / 96.0f;
-            m_renderer->SetDpi(static_cast<float>(m_dpi));
+            m_scale = static_cast<float>(m_dpi) / 96.0f * InterfaceZoom();
+            m_renderer->SetDpi(static_cast<float>(m_dpi) * InterfaceZoom());
             m_widthPx = static_cast<int>(std::lround(ConfigManager::Instance().GetConfig().windowWidth * m_scale));
             ApplyHeight(m_curHeight);
             return 0;
@@ -3367,6 +3746,18 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED) SetTimer(m_hWnd, TIMER_PAD_DEVICES, 300, nullptr);
             return TRUE;
 
+        case Hotkey::WM_WINCAST_WHEEL: {
+            using M = Hotkey::WheelHold::Msg;
+            switch (static_cast<M>(wParam)) {
+                case M::Open: DesktopWheel::Open(m_hWnd, TIMER_DESKTOP_WHEEL); break;
+                case M::Release: DesktopWheel::Release(); break;
+                case M::Key: DesktopWheel::OnKey(static_cast<UINT>(lParam)); break;
+                case M::Cancel: DesktopWheel::Cancel(); break;
+                default: break;
+            }
+            return 0;
+        }
+
         case WM_WINCAST_PAD: {
             std::unique_ptr<Engine::PadEngine::UiEvent> ev(reinterpret_cast<Engine::PadEngine::UiEvent*>(wParam));
             if (ev) {
@@ -3380,11 +3771,16 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (wParam == TIMER_CURSOR_BLINK) {
                 m_showCursor = !m_showCursor;
                 ++m_dotTick;
+                // the answer buttons go back to normal: "Copied" after a moment, Read aloud when the voice is done
+                if (m_aiCopied != static_cast<size_t>(-1) && GetTickCount64() - m_aiCopiedAt > 1500) m_aiCopied = static_cast<size_t>(-1);
+                if (m_aiSpeaking != static_cast<size_t>(-1) && !Engine::Speech::Speaking()) m_aiSpeaking = static_cast<size_t>(-1);
                 Invalidate();
             } else if (wParam == TIMER_REMINDERS) {
                 FireDueTimers();
             } else if (wParam == TIMER_TRAY_CLEANUP) {
                 RemoveTrayIcon();
+            } else if (wParam == TIMER_DESKTOP_WHEEL) {
+                DesktopWheel::Tick();
             } else if (wParam == TIMER_HOOK_RENEW) {
                 Hotkey::KeyboardHook::Instance().Reinstall("timer");
             } else if (wParam == TIMER_PAD_DEVICES) {
@@ -3397,6 +3793,9 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 KillTimer(m_hWnd, TIMER_DWIM_SUBMIT);
                 if (m_voiceActive) EndVoiceSink(m_visible && m_mode == ViewMode::AiChat);
                 else if (m_visible && m_mode == ViewMode::AiChat && !Util::TrimW(m_aiInput.Text()).empty()) OnKeyDown(VK_RETURN);
+            } else if (wParam == TIMER_TOUR) {
+                if (m_visible && m_mode == ViewMode::Settings) Invalidate();   // the next frame decides whether to keep going
+                else UpdateTourTimer();
             } else if (wParam == TIMER_ANIM) {
                 AnimTick();
             } else if (wParam == TIMER_FOCUS) {
@@ -3466,7 +3865,9 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             HWND target = reinterpret_cast<HWND>(lParam);
             if (snippet && target && target != hwnd) {
                 std::thread([s = *snippet, target]() {
-                    Engine::TextAccess::ReplaceTypedText(target, s.trigger.size(), Engine::Snippets::Expand(s.text));
+                    // "After a space": the space that ended the trigger goes too, and comes back after the text
+                    Engine::TextAccess::ReplaceTypedText(target, s.trigger.size() + (s.afterSpace ? 1 : 0),
+                                                         Engine::Snippets::Expand(s.text) + (s.afterSpace ? L" " : L""));
                 }).detach();
             }
             return 0;
@@ -3665,6 +4066,18 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 m_settings.OnClick(GET_X_LPARAM(lParam) / m_scale, GET_Y_LPARAM(lParam) / m_scale,
                                    static_cast<float>(m_widthPx) / m_scale, m_layoutHeight);
                 Invalidate();
+            } else if (m_mode == ViewMode::AiChat) {
+                // "Thinking" / "Ran a command": a click folds or unfolds it
+                size_t message = 0;
+                int item = 0;
+                if (m_renderer->AiToggleAt(GET_X_LPARAM(lParam) / m_scale, GET_Y_LPARAM(lParam) / m_scale, message, item)) {
+                    if (item == Renderer::kAiCopy) { CopyAnswer(message); return 0; }
+                    if (item == Renderer::kAiSpeak) { ToggleReadAloud(message); return 0; }
+                    const auto key = std::make_pair(message, item);
+                    if (!m_aiExpanded.erase(key)) m_aiExpanded.insert(key);
+                    m_aiStick = false;   // stay where the click was
+                    Invalidate();
+                }
             }
             return 0;
         }
@@ -3676,7 +4089,8 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 m_aiStick = m_aiScrollY >= m_renderer->AiMaxScroll() - 2.0f;
                 Invalidate();
             } else if (m_mode == ViewMode::Settings) {
-                m_settings.OnWheel(notches, m_layoutHeight);
+                // Precision touchpads send deltas smaller than one notch: pass the fraction instead of rounding to 0
+                m_settings.OnWheel(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA, m_layoutHeight);
                 Invalidate();
             } else if (m_mode == ViewMode::Search && !m_results.empty()) {
                 // The furthest the list can scroll: the first start from which the last row is in view
@@ -3732,6 +4146,7 @@ LRESULT MainWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             Accessibility::Shutdown(hwnd);
             WTSUnRegisterSessionNotification(m_hWnd);
             Engine::PadEngine::Shutdown();
+            Engine::ProjectRun::StopAll();   // dev servers and watchers the AI started end with Wincast
             PadOverlay::Destroy();
             if (m_padDevNotify) { UnregisterDeviceNotification(m_padDevNotify); m_padDevNotify = nullptr; }
             if (m_padHidNotify) { UnregisterDeviceNotification(m_padHidNotify); m_padHidNotify = nullptr; }
@@ -3775,7 +4190,8 @@ void MainWindow::OnPadEvent(const PadUiEventRef& ref) {
     auto map = [] {
         Pad::Map m;
         m.SetOverrides(Pad::ParseOverrides(ConfigManager::Instance().GetConfig().controllerBindingsJson));
-        m.SetCustomProfiles(Pad::ParseCustomProfiles(ConfigManager::Instance().GetConfig().controllerProfilesJson));
+        const auto& c = ConfigManager::Instance().GetConfig();
+        m.Configure(Pad::ParseCustomProfiles(c.controllerProfilesJson), { c.controllerFullMap, c.controllerVideoRemote, c.controllerSlideClicker });
         return m;
     };
     switch (ev.kind) {
@@ -3817,9 +4233,10 @@ void MainWindow::OnPadEvent(const PadUiEventRef& ref) {
             PadOverlay::HideHints();
             break;
         case K::Wheel: {
-            std::array<std::wstring, 8> labels;
             const auto m = map();
-            for (int i = 0; i < 8; ++i) labels[static_cast<size_t>(i)] = Engine::Actions::Title(m.Wedge(ev.app, i));
+            std::vector<std::wstring> labels;
+            for (const auto& id : Engine::Wheel::ControllerSlices(m, ev.app, ConfigManager::Instance().GetConfig().controllerWheelSlices))
+                labels.push_back(id.empty() ? std::wstring() : Engine::Actions::Title(id));
             PadOverlay::ShowWheel(labels, ev.value);
             break;
         }

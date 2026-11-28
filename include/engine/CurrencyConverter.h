@@ -33,6 +33,9 @@ public:
     bool LoadCache();
     bool SaveCache();
 
+    // Your currency (Settings > Search), else the region's: "100 usd" alone converts into it
+    static std::wstring HomeCode();
+
 private:
     CurrencyConverter();
     void LoadDefaults();

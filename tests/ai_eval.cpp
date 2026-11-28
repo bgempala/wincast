@@ -625,7 +625,7 @@ int RunBrowseTasks(const std::wstring& connectorCommand, bool verbose, const std
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     std::string path = "tests/ai_eval_cases.json";
-    bool verbose = false, toolMode = false, fileMode = false;
+    bool verbose = false, toolMode = false, fileMode = false, commandLine = false;
     std::string only;   // --only <words>: just the file tasks whose request contains them
     std::string model, provider, baseUrl, cloudModel, browseCommand;
     int numCtx = 0;
@@ -762,6 +762,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         else if (a == "--model" && i + 1 < argc) model = argv[++i];
+        else if (a == "--command-line") commandLine = true;   // the sandboxed run_command on, in memory only
         else if (a == "--dump-tools") {
             Util::JsonValue::ObjectType o;
             o["system"] = Util::ToUtf8(Engine::Ai::Tools::SystemPrompt());
@@ -777,6 +778,7 @@ int main(int argc, char** argv) {
         cfg.enableAiActions = true;
         cfg.aiPermission = L"auto";
         cfg.aiProvider = provider.empty() ? L"ollama" : Util::ToWide(provider);   // in memory only, never saved
+        if (commandLine) { cfg.aiCommandLine = true; Engine::Ai::Tools::SetCommandLineEnabled(true); }
         cfg.cloudBaseUrl = Util::ToWide(baseUrl);
         cfg.cloudModel = Util::ToWide(cloudModel);
         if (cfg.ollamaNumCtx < 8192) cfg.ollamaNumCtx = 8192;

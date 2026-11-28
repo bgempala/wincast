@@ -51,6 +51,12 @@ void RunChat(const Settings& s, const std::vector<ChatMessage>& history, const C
 // Model ids the provider offers (GET /models). Empty with `error` set on failure.
 std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Util::CancelToken* token = nullptr);
 
+// Requests sent today to a provider (counted on this PC, by the provider's own day), and its free tier's daily
+// limit for the chosen model (0 = no free limit known). Settings > AI shows what is left.
+void NoteRequest(const std::wstring& provider);
+int RequestsToday(const std::wstring& provider);
+int FreeDailyLimit(const std::wstring& provider);
+
 // ---- Pure helpers (unit tested) ------------------------------------------------------------------------------------
 Util::JsonValue BuildOpenAiBody(const std::wstring& model, const std::wstring& systemPrompt, const std::vector<ChatMessage>& history,
                                 const std::string& toolsJson, double temperature, int maxTokens);
@@ -58,6 +64,22 @@ Util::JsonValue BuildAnthropicBody(const std::wstring& model, const std::wstring
                                    const std::string& toolsJson, double temperature, int maxTokens);
 std::wstring Headers(const Settings& s);
 std::wstring ErrorMessage(const Settings& s, int status, const std::string& body);
+// The longest reply asked of OpenRouter (it reserves credit for it up front)
+constexpr int kOpenRouterMaxTokens = 8192;
+// OpenRouter's 402 "You requested up to 8192 tokens, but can only afford 1500": 1500 (0 when the body says no such thing)
+int AffordableTokens(const std::string& body);
+// How long a 429 asks to wait, from the body (Google's "retryDelay":"33s", "Please retry in 33.6s"), rounded up; -1 if it doesn't say
+int RetryDelaySeconds(const std::string& body);
+// A quota that only resets tomorrow (retrying today won't help)
+bool IsDailyQuota(const std::string& body);
+// Gemini: another Flash-Lite to carry on with when `current` used up its daily free requests (each model has its own); "" if none
+std::wstring DailyStandIn(const std::wstring& current, const std::vector<std::wstring>& models);
+// OpenRouter's free models that take tools, from its /models list (ids ending in ":free" whose supported_parameters has "tools")
+std::vector<std::wstring> ParseFreeToolModels(const std::string& modelsJson);
+// The models a free request goes to, in order: [the model, then free fallbacks], never a paid one. "openrouter/free" (a random
+// free model per request, some of which ignore tools) becomes the strongest listed free tool model, kept for the whole task.
+// Empty for a paid model: the request is sent as it is.
+std::vector<std::wstring> FreeRoute(const std::wstring& model, const std::vector<std::wstring>& freeToolModels);
 std::wstring PickDefaultModel(const std::wstring& providerId, const std::vector<std::wstring>& models);
 
 // Server-sent events of one streamed answer, fed line by line.
@@ -69,6 +91,7 @@ public:
     // Text / reasoning that arrived since the last call.
     std::string TakeText() { std::string t; t.swap(m_text); return t; }
     bool TakeThinking() { bool t = m_thinking; m_thinking = false; return t; }
+    std::string TakeThinkingText() { std::string t; t.swap(m_thinkText); return t; }   // the reasoning words, when the provider sends them
     // The finished tool calls, Wincast format (empty array when there were none).
     std::string ToolCallsJson() const;
     bool Done() const { return m_done; }
@@ -81,6 +104,7 @@ private:
     Protocol m_protocol;
     std::string m_text;
     bool m_thinking = false;
+    std::string m_thinkText;
     bool m_done = false;
     std::wstring m_error;
     long long m_outputTokens = 0;

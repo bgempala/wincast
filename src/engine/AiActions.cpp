@@ -7,7 +7,11 @@
 #include "utils/ClipboardUtil.h"
 #include "utils/JsonUtil.h"
 #include "utils/StringUtil.h"
+#include "utils/PathUtil.h"
+#include "Config.h"
 #include <windows.h>
+#include <filesystem>
+#include <fstream>
 #include <algorithm>
 #include <set>
 
@@ -268,6 +272,50 @@ std::wstring Action::Arg(const std::wstring& name) const {
     return it == args.end() ? std::wstring() : it->second;
 }
 
+std::wstring MemoryFile() { return Util::GetDataDir() + L"\\memory.md"; }
+
+bool Remember(const std::wstring& factIn, std::wstring& error) {
+    std::wstring fact = Util::TrimW(factIn);
+    for (auto& c : fact) if (c == L'\r' || c == L'\n') c = L' ';
+    if (fact.empty()) { error = L"Nothing to remember"; return false; }
+    if (fact.size() > 500) fact.resize(500);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(std::filesystem::path(MemoryFile()), ec);
+    if (!ec && size > 20000) { error = L"The memory file is full (20 KB); remove old lines from it in Settings > AI > Personal"; return false; }
+    std::ofstream out(std::filesystem::path(MemoryFile()), std::ios::binary | std::ios::app);
+    if (!out) { error = L"Couldn't write the memory file"; return false; }
+    out << "- " << Util::ToUtf8(fact) << "\n";
+    return true;
+}
+
+std::wstring PersonalPromptFor(const std::wstring& aboutMe, const std::wstring& memory, const std::wstring& answerLength) {
+    std::wstring out;
+    if (!Util::TrimW(aboutMe).empty()) out += L"\nAbout the user (they wrote this themselves): " + Util::TrimW(aboutMe);
+    if (!Util::TrimW(memory).empty())
+        out += L"\nThings the user asked you to remember (use them when relevant; don't recite them):\n" + Util::TrimW(memory);
+    if (answerLength == L"short") out += L"\nKeep answers short: two or three sentences unless the user asks for more.";
+    else if (answerLength == L"detailed") out += L"\nGive thorough answers: explain the reasoning and add an example when it helps.";
+    return out;
+}
+
+std::wstring PersonalPrompt() {
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    std::wstring memory;
+    if (cfg.aiMemory) {
+        std::ifstream in(std::filesystem::path(MemoryFile()), std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.size() > 6000) bytes = bytes.substr(bytes.size() - 6000);   // the newest lines
+        memory = Util::ToWide(bytes);
+    }
+    return PersonalPromptFor(cfg.aiAboutMe, memory, cfg.aiAnswerLength);
+}
+
+double CreativityTemperature(const std::wstring& creativity) {
+    if (creativity == L"precise") return 0.15;
+    if (creativity == L"creative") return 0.9;
+    return -1.0;
+}
+
 std::wstring BuildSystemPrompt(bool actionsEnabled) {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -397,6 +445,21 @@ std::wstring StripThinking(const std::wstring& text) {
             break;
         }
         out.erase(open, close + 8 - open);
+    }
+    return out;
+}
+
+std::wstring ExtractThinking(const std::wstring& text) {
+    std::wstring out;
+    size_t from = 0;
+    for (;;) {
+        const size_t open = text.find(L"<think>", from);
+        if (open == std::wstring::npos) break;
+        const size_t close = text.find(L"</think>", open + 7);
+        const std::wstring part = Util::TrimW(text.substr(open + 7, close == std::wstring::npos ? std::wstring::npos : close - open - 7));
+        if (!part.empty()) out += (out.empty() ? L"" : L"\n\n") + part;
+        if (close == std::wstring::npos) break;
+        from = close + 8;
     }
     return out;
 }

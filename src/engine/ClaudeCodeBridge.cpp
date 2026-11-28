@@ -146,7 +146,9 @@ bool HandleStreamLine(const std::string& line, const Emit& emit, bool& sawText) 
                 }
                 emit(AiEvent::Kind::Step, L"• " + Util::ToWide(name) + args);
             } else if (bt == "thinking") {
-                emit(AiEvent::Kind::Thinking, L"");
+                // a whole block at a time: kept apart from the next one by a blank line
+                const std::string t = b["thinking"].as_string();
+                emit(AiEvent::Kind::Thinking, t.empty() ? std::wstring() : Util::ToWide(t) + L"\n\n");
             }
         }
         return false;

@@ -1,6 +1,9 @@
 #include "engine/AiTools.h"
+#include "engine/AiActions.h"
 #include "engine/AppScanner.h"
 #include "engine/Calculator.h"
+#include "engine/CodeTools.h"
+#include "engine/Workspace.h"
 #include "engine/CurrencyConverter.h"
 #include "engine/FileOps.h"
 #include "engine/FolderJump.h"
@@ -176,6 +179,8 @@ Json BuildDefinitions() {
                    { { "amount", Prop("number", "Amount") }, { "from", Prop("string", "ISO code, e.g. EUR") }, { "to", Prop("string", "ISO code, e.g. USD") } },
                    { "amount", "from", "to" }));
     t.push_back(Fn("calculate", "Calculate exactly, e.g. 15% of 2340 or (12*7)-3.", { { "expression", Prop("string", "Expression") } }, { "expression" }));
+    t.push_back(Fn("remember", "Keep a fact about the user for later chats, only when they ask you to remember something.",
+                   { { "text", Prop("string", "The fact, in one short sentence") } }, { "text" }));
     t.push_back(Fn("copy_to_clipboard", "Put text on the clipboard. Only when the user asks to copy.", { { "text", Prop("string", "Text") } }, { "text" }));
     t.push_back(Fn("run_skill", "Run one of the user's saved Skills by name.",
                    { { "name", Prop("string", "Skill name or trigger") }, { "input", Prop("string", "Optional input") } }, { "name" }));
@@ -650,7 +655,13 @@ const std::string& BuiltInDefinitionsJson() {
             if (!IsCommandLineTool(Util::ToWide((*parsed)[i]["function"]["name"].as_string()))) kept.push_back((*parsed)[i]);
         return Json(kept).serialize(false);
     }();
-    return g_commandLine ? all : withoutCommandLine;
+    // the project tools join when the user has added a project folder (Settings > AI > Projects)
+    const std::string code = Code::DefinitionsFragment();
+    const std::string& base = g_commandLine ? all : withoutCommandLine;
+    if (code.empty()) return base;
+    static const std::string allWithCode = all.substr(0, all.size() - 1) + "," + Code::DefinitionsFragment() + "]";
+    static const std::string withoutWithCode = withoutCommandLine.substr(0, withoutCommandLine.size() - 1) + "," + Code::DefinitionsFragment() + "]";
+    return g_commandLine ? allWithCode : withoutWithCode;
 }
 
 std::string DefinitionsJson() {
@@ -674,7 +685,7 @@ bool IsBuiltIn(const std::wstring& name) {
         for (const auto& n : Names()) s.insert(n);
         return s;
     }();
-    return known.count(name) > 0;
+    return known.count(name) > 0 || Code::IsCodeTool(name);
 }
 
 const std::wstring& BasePrompt();
@@ -690,10 +701,15 @@ std::wstring OpenedUrlForModel(const std::wstring& url) {
 
 std::wstring SystemPrompt() {
     std::wstring prompt = BasePrompt();
+    prompt += Code::PromptSection();
     if (g_commandLine)
         prompt += L"\n- run_command runs PowerShell in a sandboxed work folder: read the user's files by full path, use ffmpeg, python or curl, and "
                   L"write results into the current folder; then save_work_files moves them to Videos, Pictures, Documents... It cannot change "
-                  L"anything outside its folder, so don't try.";
+                  L"anything outside its folder, so don't try. For any command (ffmpeg, a script, a conversion) call run_command: never open "
+                  L"cmd, PowerShell or Terminal to type it in, unless the user asks for that window.";
+    else
+        prompt += L"\n- The command line is off: you can't run commands (ffmpeg, scripts, conversions). Don't open cmd, PowerShell or Terminal "
+                  L"to type them instead; say the user can turn on the command line in Wincast's Settings › AI.";
     const auto tools = McpClient::Tools();
     if (!tools.empty()) {
         std::set<std::wstring> names;
@@ -750,6 +766,8 @@ const std::wstring& BasePrompt() {
         L"- Some steps wait for the user's OK. If the user declines, don't retry; say what was and wasn't done.\n"
         L"- You can't delete files (offer to move them into a folder instead), shut down, restart or change security settings. "
         L"Say so if asked.\n"
+        L"- Tasks of several steps: alongside each round of tool calls, write one short sentence saying what you're doing next and "
+        L"why (\"The build failed on a missing header; adding the include.\"). The user sees it as you work. None for a single step.\n"
         L"- When the task is done, reply with one short sentence saying what you did, or with the answer.";
     return prompt;
 }
@@ -770,11 +788,53 @@ HWND WorkWindow(const Context& ctx) {
     return nullptr;
 }
 
+std::wstring BlockedReason(const Call& call, const std::wstring& workApp, const std::vector<std::wstring>& blocked) {
+    if (blocked.empty()) return {};
+    const std::wstring app = Util::ToLowerW(Util::TrimW(call.Arg(L"app")));
+    for (const auto& raw : blocked) {
+        std::wstring rule = Util::ToLowerW(Util::TrimW(raw));
+        if (rule.size() > 4 && rule.compare(rule.size() - 4, 4, L".exe") == 0) rule.resize(rule.size() - 4);
+        if (rule.empty()) continue;
+        if (rule.find(L'.') != std::wstring::npos) {   // a site: any address or search in the call
+            for (const auto& [key, value] : call.args) {
+                if (Util::ToLowerW(value).find(rule) != std::wstring::npos) return L"you told it never to use " + rule + L" (Settings > AI > Safety)";
+            }
+            continue;
+        }
+        if (rule == workApp || (!app.empty() && (app == rule || app.find(rule) != std::wstring::npos)))
+            return L"you told it never to use " + rule + L" (Settings > AI > Safety)";
+    }
+    return {};
+}
+
+namespace {
+// The tools that use or read the window the AI works in (the app it came from or opened)
+bool UsesWorkWindow(const std::wstring& n) {
+    static const std::set<std::wstring> s = { L"click_control", L"type_text", L"press_keys", L"inspect_app", L"read_screen_text", L"look_at_screen",
+                                              L"get_selected_text", L"get_active_window", L"click_at", L"click_text", L"scroll", L"drag", L"window_control" };
+    return s.count(n) > 0;
+}
+} // namespace
+
 Decision Classify(const Call& call, const Context& ctx, Mode mode) {
     auto block = [](std::wstring why) { return Decision{ Verdict::Block, std::move(why) }; };
     auto ask = [](std::wstring why) { return Decision{ Verdict::Ask, std::move(why) }; };
     const std::wstring& n = call.name;
 
+    // Settings > AI > Safety: apps and sites it never uses, and the steps it never asks before
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    if (!cfg.aiBlocked.empty()) {
+        HWND w = UsesWorkWindow(n) && call.Arg(L"app").empty() ? WorkWindow(ctx) : nullptr;
+        if (std::wstring why = BlockedReason(call, w ? Automation::AppOfWindow(w) : std::wstring(), cfg.aiBlocked); !why.empty()) return block(why);
+    }
+    const bool allowed = std::any_of(cfg.aiAlwaysAllow.begin(), cfg.aiAlwaysAllow.end(),
+                                     [&](const std::wstring& a) { return Util::ToLowerW(Util::TrimW(a)) == Util::ToLowerW(n); });
+    if (n == L"remember") return cfg.aiMemory ? Decision{ Verdict::Run, {} } : block(L"memory is off (Settings > AI > Personal)");
+
+    if (Code::IsCodeTool(n)) {
+        if (!Workspace::Any()) return block(L"the user hasn't added a project folder (Settings > AI > Projects)");
+        return Code::Classify(call, ctx, mode);
+    }
     if (!IsBuiltIn(n)) {
         if (auto tool = McpClient::Find(n)) return ClassifyConnector(*tool, call, mode);
         return block(L"there's no such tool");
@@ -801,7 +861,7 @@ Decision Classify(const Call& call, const Context& ctx, Mode mode) {
             return block(why);
         }
         if (!plan.error.empty()) return { Verdict::Run, {} };   // nothing would change; the tool explains why
-        if (mode == Mode::AlwaysAsk) return ask(plan.summary);
+        if (mode == Mode::AlwaysAsk && !allowed) return ask(plan.summary);
         if (ctx.readUntrusted) return ask(plan.summary + L", after reading text you didn't write");
         if (plan.Items() > FileOps::kAutoRunMaxItems) return ask(L"it would " + Util::ToLowerW(plan.summary.substr(0, 1)) + plan.summary.substr(1));
         if (plan.MovesFolders()) return ask(L"it would move whole folders: " + plan.summary);
@@ -881,7 +941,7 @@ Decision Classify(const Call& call, const Context& ctx, Mode mode) {
     }
 
     // ---- The user's choice ----
-    if (mode == Mode::AlwaysAsk) return ask(L"you asked to approve every step");
+    if (mode == Mode::AlwaysAsk && !allowed) return ask(L"you asked to approve every step");
 
     // ---- Auto: ask only before serious steps ----
     if (ctx.readUntrusted && kOpensSomething.count(n))
@@ -908,8 +968,8 @@ Decision Classify(const Call& call, const Context& ctx, Mode mode) {
             if (KeyIs(k, { L"delete", L"del" })) return ask(L"Delete removes things");
         }
     }
-    if (n == L"window_control" && Util::ToLowerW(call.Arg(L"action")) == L"close") return ask(L"closing a window can lose unsaved work");
-    if (n == L"run_skill") {
+    if (n == L"window_control" && Util::ToLowerW(call.Arg(L"action")) == L"close" && !allowed) return ask(L"closing a window can lose unsaved work");
+    if (n == L"run_skill" && !allowed) {
         const std::wstring want = Util::ToLowerW(Util::TrimW(call.Arg(L"name")));
         for (const auto& s : Skills::All()) {
             if ((Util::ToLowerW(s.name) == want || s.trigger == want) && (s.type == L"run" || s.type == L"open"))
@@ -921,6 +981,7 @@ Decision Classify(const Call& call, const Context& ctx, Mode mode) {
 
 std::wstring Describe(const Call& call, const Context& ctx) {
     const std::wstring& n = call.name;
+    if (Code::IsCodeTool(n)) return Code::Describe(call);
     if (n == L"controller_explain") return L"Read the controller's buttons";
     if (n == L"controller_set_binding") {
         Pad::Binding b;
@@ -940,6 +1001,7 @@ std::wstring Describe(const Call& call, const Context& ctx) {
     if (n == L"open_file") return L"Open " + Clip(std::filesystem::path(call.Arg(L"path")).filename().wstring(), 50);
     if (n == L"window_control") return L"Window: " + call.Arg(L"action") + (call.Arg(L"app").empty() ? L"" : L" (" + Clip(call.Arg(L"app"), 30) + L")");
     if (n == L"media_control") return L"Media: " + call.Arg(L"action") + (call.Arg(L"level").empty() ? L"" : L" " + call.Arg(L"level"));
+    if (n == L"remember") return L"Remember " + Quote(call.Arg(L"text"), 60);
     if (n == L"set_timer") return L"Timer " + call.Arg(L"minutes") + L" min" + (call.Arg(L"label").empty() ? L"" : L" " + Quote(call.Arg(L"label")));
     if (n == L"set_reminder") return L"Reminder " + Clip(call.Arg(L"time"), 30) + L": " + Clip(call.Arg(L"text"), 40);
     if (n == L"cancel_timer") return L"Cancel " + Clip(call.Arg(L"label"), 30);
@@ -1040,6 +1102,12 @@ Result ExecuteOne(const Call& call, Context& ctx) {
     const std::wstring& n = call.name;
     auto& scanner = AppScanner::Instance();
 
+    // ---- Project work ----
+    if (Code::IsCodeTool(n)) {
+        if (!Workspace::Any()) return Fail(L"No project folder is set up: the user adds one in Settings > AI > Projects.");
+        return Code::Execute(call, ctx);
+    }
+
     // ---- Connectors ----
     if (!IsBuiltIn(n)) {
         auto tool = McpClient::Find(n);
@@ -1079,7 +1147,7 @@ Result ExecuteOne(const Call& call, Context& ctx) {
         }
         Pad::Map map;
         map.SetOverrides(Pad::ParseOverrides(cfg.controllerBindingsJson));
-        map.SetCustomProfiles(Pad::ParseCustomProfiles(cfg.controllerProfilesJson));
+        map.Configure(Pad::ParseCustomProfiles(cfg.controllerProfilesJson), { cfg.controllerFullMap, cfg.controllerVideoRemote, cfg.controllerSlideClicker });
         std::wstring profile = L"global", title = L"everywhere";
         if (const Pad::Profile* p = Pad::ProfileForApp(map.Profiles(), app)) { profile = p->id; title = p->title; }
         std::wstring text = L"Controller buttons in " + (app.empty() ? std::wstring(L"Windows") : app) + L" (profile: " + title + L"). " +
@@ -1415,6 +1483,11 @@ Result ExecuteOne(const Call& call, Context& ctx) {
         const bool ok = Media::Control(call.Arg(L"action"), level.empty() ? -1 : static_cast<int>(_wtof(level.c_str()) + 0.5), message);
         return ok ? Ok(message, message + L".") : Fail(message);
     }
+    if (n == L"remember") {
+        std::wstring error;
+        if (!Remember(call.Arg(L"text"), error)) return Fail(error);
+        return Ok(L"Remembered: " + Clip(Util::TrimW(call.Arg(L"text")), 80), L"Saved to the user's memory file; later chats will see it.");
+    }
     if (n == L"set_timer") {
         std::wstring m = Util::TrimW(call.Arg(L"minutes"));
         std::optional<long long> secs;
@@ -1738,8 +1811,24 @@ Result ExecuteOne(const Call& call, Context& ctx) {
     if (n == L"save_work_files") {
         const FileOps::Plan plan = FileOps::PlanImport(FileOps::ParsePathList(call.Arg(L"files")), ctx.workFolder, DestinationArg(call));
         if (!plan.error.empty()) return Fail(plan.error);
+        // What each saved video or picture really is, so the model can check it made what was asked (not just that a file exists)
+        std::wstring facts;
+        for (const auto& op : plan.ops) {
+            if (op.type != FileOps::Op::Type::Import || op.folder) continue;
+            const std::wstring ext = Util::ToLowerW(std::filesystem::path(op.from).extension().wstring());
+            if (!MediaProbe::IsVideoExtension(ext) && !MediaProbe::IsImageExtension(ext)) continue;
+            const MediaProbe::Info info = MediaProbe::ProbeFile(op.from);
+            if (!info.ok) continue;
+            wchar_t line[200];
+            swprintf_s(line, L"\n%ls: %d×%d (%ls)", std::filesystem::path(op.from).filename().c_str(), info.width, info.height,
+                       MediaProbe::Orientation(info).c_str());
+            facts += line;
+            if (info.seconds > 0) { swprintf_s(line, L", %.1f s", info.seconds); facts += line; }
+            if (facts.size() > 1500) break;
+        }
         const FileOps::Applied done = FileOps::Apply(plan, Describe(call, ctx));
         std::wstring forModel = done.message;
+        if (!facts.empty()) forModel += L"\nWhat was saved (check it matches the request):" + facts;
         for (const auto& note : plan.notes) forModel += L"\nNote: " + note + L".";
         if (!done.ok && done.done == 0) return Fail(done.message);
         Result r = Ok(done.message, forModel);

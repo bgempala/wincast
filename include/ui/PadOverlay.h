@@ -23,8 +23,12 @@ void ShowToast(const std::wstring& text);
 void ShowHints(const std::wstring& title, const std::vector<PadVisuals::HintItem>& items);
 void HideHints();
 
-void ShowWheel(const std::array<std::wstring, 8>& labels, int selected);
+// The wheel (4-12 labels, slice 0 at the top). `centre` replaces the controller's hint in the middle; `anchor`
+// (screen pixels) centres it there and keeps it there while the pointer moves (the keyboard & mouse wheel),
+// otherwise it sits in the middle of the screen under the pointer.
+void ShowWheel(const std::vector<std::wstring>& labels, int selected, const std::wstring& centre = L"", const POINT* anchor = nullptr);
 void HideWheel();
+bool WheelShowing();
 
 // The window switcher (hold LB, D-pad left / right): one tile per window; icons may be null
 struct SwitcherEntry { std::wstring title; std::wstring app; HICON icon = nullptr; };

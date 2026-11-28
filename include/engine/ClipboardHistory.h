@@ -18,7 +18,7 @@ struct Entry {
     long long timeMs = 0;       // Unix ms of the last copy
 };
 
-constexpr size_t kMaxEntries = 300;
+constexpr size_t kMaxEntries = 1000;   // the most Settings > Clipboard > Keep at most allows
 constexpr size_t kMaxEntryChars = 100000;
 
 // Starts or stops listening (WM_CLIPBOARDUPDATE goes to `hwnd`).
@@ -40,6 +40,10 @@ int Clear();               // keeps pinned entries; returns how many were remove
 void Save();               // writes now if something changed
 
 void SetFileForTests(const std::wstring& path);
+// Pure helpers (unit tested): the configured limits, and whether a copy from this app is recorded
+size_t Limit();
+bool Expired(const Entry& e, long long nowMs, int keepDays);
+bool IgnoredApp(const std::wstring& exePath, const std::vector<std::wstring>& ignore);
 std::wstring Preview(const std::wstring& text, size_t max = 90);   // one line, whitespace squeezed
 
 } // namespace Wincast::Engine::ClipboardHistory

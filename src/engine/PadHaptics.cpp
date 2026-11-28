@@ -6,45 +6,44 @@ namespace Wincast::Engine::Pad::Haptics {
 
 namespace {
 
-// strengths as fractions of the motors' range: "faint", "light", "medium"...
-constexpr uint16_t Faint = 6000, Light = 12000, Medium = 22000, Firm = 32000, Full = 65535;
+// strengths as fractions of the motors' range. A tap is ~40 ms on the light (right) motor with some of the heavy
+// one under it: the motors in most pads (and in Xbox 360-style pads behind a dongle, where the light motor is weak or
+// missing) need 30-50 ms just to spin up, so the 14-24 ms taps of 0.9.0 were sent but never felt.
+constexpr uint16_t Light = 16000, Medium = 22000, Tap = 30000, Firm = 38000, Full = 65535;
+constexpr uint16_t Body = 14000;   // the heavy motor's share of a tap: felt, but not a rumble
 
 std::array<std::vector<Step>, static_cast<size_t>(Cue::Count)> BuildTable() {
     std::array<std::vector<Step>, static_cast<size_t>(Cue::Count)> t;
     auto set = [&](Cue c, std::vector<Step> s) { t[static_cast<size_t>(c)] = std::move(s); };
-    set(Cue::ControlOn,    { { Full / 3, Full / 3, 90 } });
-    set(Cue::ControlOff,   { { Full / 3, Full / 3, 70 }, { 0, 0, 60 }, { Medium, Medium, 50 } });
-    set(Cue::Card,         { { Light, 0, 80 } });
-    set(Cue::LayerGo,      { { 0, Light, 18 } });
-    set(Cue::LayerEdit,    { { 0, Light, 30 } });
-    set(Cue::LayerControl, { { 0, Light, 18 }, { 0, 0, 30 }, { 0, Light, 18 } });
-    set(Cue::LayerWheel,   { { 0, Faint, 40 } });
-    set(Cue::LayerPaddle,  { { Faint, Light, 26 } });
-    set(Cue::Detent,       { { 0, Light, 14 } });
-    set(Cue::Choose,       { { Light, Medium, 30 } });
-    set(Cue::Cancel,       { { Light, 0, 60 } });
-    set(Cue::HopLand,      { { 0, Light, 16 } });
-    set(Cue::HopNone,      { { Medium, 0, 35 }, { 0, 0, 45 }, { Medium, 0, 35 } });
-    set(Cue::Edge,         { { Light, 0, 40 } });
-    set(Cue::Precision,    { { 0, Faint, 20 } });
-    set(Cue::Jog,          { { 0, Faint, 10 } });
-    set(Cue::JogSpeed,     { { 0, Light, 24 } });
-    set(Cue::Step,         { { 0, Faint, 10 } });
-    set(Cue::StepLimit,    { { Light, 0, 30 }, { 0, 0, 40 }, { Light, 0, 30 } });
-    set(Cue::MacroStart,   { { 0, Light, 20 } });
-    set(Cue::MacroEnd,     { { 0, Light, 16 }, { 0, 0, 40 }, { 0, Light, 16 } });
-    set(Cue::Captured,     { { Light, Light, 40 } });
-    set(Cue::Refused,      { { Medium, 0, 35 }, { 0, 0, 45 }, { Medium, 0, 35 } });
-    set(Cue::ConfirmRamp,  { { 0, Faint, 80 }, { 0, Light, 80 }, { 0, Medium, 80 } });
-    set(Cue::Confirmed,    { { Medium, Medium, 40 } });
-    set(Cue::VoiceStart,   { { 0, Faint, 25 }, { 0, Light, 25 } });
-    set(Cue::VoiceStop,    { { 0, Light, 25 }, { 0, Faint, 25 } });
-    set(Cue::AnswerReady,  { { Light, 0, 60 } });
-    set(Cue::KeyType,      { { 0, Faint, 8 } });
-    set(Cue::KeyAccept,    { { 0, Medium, 25 } });
-    set(Cue::SteppedAside, { { Light, 0, 400 } });
-    set(Cue::Battery,      { { Light, 0, 150 }, { 0, 0, 250 }, { Light, 0, 150 }, { 0, 0, 250 }, { Light, 0, 150 } });
-    set(Cue::PracticeStep, { { Light, Medium, 35 } });
+    const std::vector<Step> tap = { { Body, Tap, 40 } };
+    const std::vector<Step> twoTaps = { { Body, Light, 32 }, { 0, 0, 70 }, { Body, Light, 32 } };   // "no" / "nothing there"
+    // taking / handing back control (you held View + Menu): one firm bump on, two taps off
+    set(Cue::ControlOn,    { { Medium, Firm, 45 } });
+    set(Cue::ControlOff,   { { Medium, Firm, 40 }, { 0, 0, 80 }, { Medium, Firm, 40 } });
+    // what you pick: one tap each
+    set(Cue::Detent,       { { Body, Tap, 34 } });   // every wheel slice, switcher step
+    set(Cue::HopLand,      { { Body, Tap, 34 } });   // LB + right stick landed on a button
+    set(Cue::Shortcut,     tap);
+    set(Cue::Choose,       { { Medium, Firm, 45 } });
+    set(Cue::Cancel,       { { Body, Light, 32 } });
+    set(Cue::HopNone,      twoTaps);
+    set(Cue::Refused,      twoTaps);
+    set(Cue::StepLimit,    twoTaps);
+    set(Cue::Jog,          { { Body, Tap, 30 } });
+    set(Cue::JogSpeed,     tap);
+    set(Cue::Step,         { { Body, Tap, 30 } });
+    set(Cue::Captured,     { { Medium, Firm, 45 } });
+    set(Cue::ConfirmRamp,  { { 0, Light, 70 }, { 0, Medium, 70 }, { 0, Tap, 70 } });
+    set(Cue::Confirmed,    { { Medium, Firm, 50 } });
+    set(Cue::VoiceStart,   tap);
+    set(Cue::VoiceStop,    { { Body, Light, 32 } });
+    set(Cue::AnswerReady,  tap);
+    set(Cue::KeyType,      { { Body, Light, 26 } });
+    set(Cue::KeyAccept,    { { Medium, Firm, 40 } });
+    set(Cue::PracticeStep, { { Medium, Firm, 45 } });
+    set(Cue::Battery,      { { 0, Medium, 60 }, { 0, 0, 200 }, { 0, Medium, 60 }, { 0, 0, 200 }, { 0, Medium, 60 } });
+    // silent: they happen without a press of yours, so a buzz there feels random
+    // (Card, LayerGo/Edit/Control/Wheel/Paddle, Edge, Precision, MacroStart/End, SteppedAside)
     return t;
 }
 
@@ -63,7 +62,7 @@ const std::vector<Step>& Pattern(Cue cue) {
 
 std::vector<Step> Scaled(Cue cue, int strength) {
     if (strength <= 0) return {};
-    static const double kScale[] = { 0.0, 0.5, 1.0, 1.35 };
+    static const double kScale[] = { 0.0, 0.65, 1.0, 1.35 };   // a short tap below ~0.6 isn't felt at all
     const double k = kScale[std::clamp(strength, 0, 3)];
     const bool control = cue == Cue::ControlOn || cue == Cue::ControlOff;
     const double cap = control ? 65535.0 : 52000.0;   // only taking / handing back control may use full power
@@ -86,6 +85,17 @@ void Player::Play(Cue cue, int strength, uint64_t nowMs) {
     if (steps.empty()) return;
     m_steps = std::move(steps);
     m_start = nowMs;
+}
+
+uint32_t Player::MsToNextChange(uint64_t nowMs) const {
+    if (m_steps.empty()) return 0;
+    const uint64_t t = nowMs - m_start;
+    uint64_t at = 0;
+    for (const auto& s : m_steps) {
+        at += s.ms;
+        if (t < at) return static_cast<uint32_t>(std::max<uint64_t>(1, at - t));
+    }
+    return 1;   // finished: the next tick stops the motors
 }
 
 bool Player::Tick(uint64_t nowMs, uint16_t& low, uint16_t& high) {

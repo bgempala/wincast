@@ -9,7 +9,8 @@
 
 namespace Wincast::Engine::ChatStore {
 
-// AI chats kept on this PC so they can be reopened and continued: one JSON file per chat in
+// AI conversations kept on this PC so they can be reopened and continued: chats (and project work), writing tools
+// sessions and screen text sessions. One JSON file per conversation in
 // %APPDATA%\Wincast\chats, plus index.json with the list (title, dates) so listing never reads every chat.
 // Runs on the caller's thread: files are small and written only when an answer finishes or a chat is closed.
 
@@ -20,12 +21,21 @@ struct Summary {
     long long createdMs = 0;   // UTC milliseconds since 1970
     long long updatedMs = 0;
     int messages = 0;          // questions and answers the chat view shows
+    std::wstring kind = L"chat";   // "chat" (chats and projects), "writing" (writing tools), "screen" (text read from the screen)
 };
 
 struct Chat {
     Summary info;
     std::vector<ChatMessage> messages;
+    std::wstring source;       // writing / screen: the text the session started from (what "Replace" compares against)
 };
+
+// The kinds, in the order the history lists them, and their section headings
+const std::vector<std::wstring>& Kinds();
+std::wstring NormalizeKind(const std::wstring& kind);   // unknown -> "chat"
+std::wstring SectionName(const std::wstring& kind);     // "Chats & projects", "Screen text", "Writing tools"
+// The history list: up to `perKind` of each kind matching `query`, grouped by kind (Kinds() order), newest first in each
+std::vector<Summary> Grouped(const std::vector<Summary>& chats, const std::wstring& query, size_t perKind);
 
 // ---- Pure helpers (unit tested) ----------------------------------------------------------------------------
 bool WorthSaving(const std::vector<ChatMessage>& messages);       // holds a question the user typed
@@ -50,11 +60,14 @@ std::wstring FormatWhen(long long utcMs);   // against the current local time
 
 // ---- Storage --------------------------------------------------------------------------------------------------
 // Saves the chat under `id` (a new id when empty or unknown) and returns the id it was saved under; empty on failure.
-std::wstring Save(const std::wstring& id, const std::vector<ChatMessage>& messages);
+std::wstring Save(const std::wstring& id, const std::vector<ChatMessage>& messages, const std::wstring& kind = L"chat",
+                  const std::wstring& source = L"");
 std::optional<Chat> Load(const std::wstring& id);   // also forgets a chat whose file is gone
 std::vector<Summary> List();                         // newest first; read once, then kept in memory
 bool Remove(const std::wstring& id);
 int RemoveAll();                                     // returns how many chats were deleted
+// Settings > AI > Delete saved chats: chats last changed more than `days` ago (0 = keep all). Returns how many went.
+int RemoveOlderThan(int days, long long nowMs);
 int Count();
 std::wstring Folder();
 void SetFolderForTests(const std::wstring& dir);     // another folder (and forget the cached list)

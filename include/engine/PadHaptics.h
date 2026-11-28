@@ -2,6 +2,8 @@
 
 // The controller's vibration vocabulary: one short pattern per meaning, so a buzz always says the same thing
 // (Apple's and Meta's guidance: a clear cause and effect, small events get small buzzes, adjustable strength).
+// Only what you just did is felt: a crisp tap on the light motor when a slice, a button or a shortcut is picked.
+// Things that happen on their own (an edge, a layer opening, the card, a game taking over) are silent.
 // Xbox-style pads have two motors: a heavy low-frequency one (left grip) and a light high-frequency one (right).
 // The table and the scaling are pure (tested); the Player turns a pattern into motor values over time.
 
@@ -32,6 +34,7 @@ enum class Cue {
     SteppedAside,               // a game in front: then silence
     Battery,                    // the battery is nearly empty
     PracticeStep,               // a practice step done
+    Shortcut,                   // a button ran a shortcut / action
     Count
 };
 
@@ -54,6 +57,8 @@ public:
     // true when the motor values changed since the last call (then send them)
     bool Tick(uint64_t nowMs, uint16_t& low, uint16_t& high);
     bool Busy() const { return !m_steps.empty(); }
+    // ms until the motors change next (the loop wakes then, so a 16 ms tap really lasts 16 ms); 0 when idle
+    uint32_t MsToNextChange(uint64_t nowMs) const;
 private:
     std::vector<Step> m_steps;
     uint64_t m_start = 0;

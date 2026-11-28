@@ -1,5 +1,6 @@
 #include "engine/OllamaClient.h"
 #include "ui/Renderer.h"
+#include "ui/PadVisuals.h"
 #include "Config.h"
 #include "engine/IconCache.h"
 #include "engine/AiActions.h"
@@ -40,6 +41,9 @@ constexpr wchar_t kGlyphGlobe = 0xE774;
 constexpr wchar_t kGlyphSettings = 0xE713;
 constexpr wchar_t kGlyphChevronLeft = 0xE76B;
 constexpr wchar_t kGlyphChevronRight = 0xE76C;
+constexpr wchar_t kGlyphChevronDownSmall = 0xE70D;
+constexpr wchar_t kGlyphVolume = 0xE767;
+constexpr wchar_t kGlyphStopSquare = 0xE71A;
 constexpr wchar_t kGlyphCheck = 0xE73E;
 constexpr wchar_t kGlyphCancel = 0xE711;
 constexpr wchar_t kGlyphAdd = 0xE710;
@@ -184,10 +188,17 @@ wchar_t GlyphForAction(ActionType t) {
 
 wchar_t GlyphForTab(const std::wstring& tab) {
     if (tab == L"General") return kGlyphSettings;
+    if (tab == L"Appearance") return static_cast<wchar_t>(0xE790);   // Color
     if (tab == L"Search") return kGlyphSearch;
     if (tab == L"AI") return kGlyphSparkle;
+    if (tab == L"Clipboard") return static_cast<wchar_t>(0xE77F);    // Paste
+    if (tab == L"Snippets") return static_cast<wchar_t>(0xE943);     // Code
+    if (tab == L"Writing tools") return kGlyphPen;
+    if (tab == L"Windows") return kGlyphWindow;
+    if (tab == L"Screen text") return static_cast<wchar_t>(0xE8B3);  // SelectAll
     if (tab == L"Shortcuts") return kGlyphKeyboard;
     if (tab == L"Controller") return static_cast<wchar_t>(0xE7FC);   // Game
+    if (tab == L"Wheel") return static_cast<wchar_t>(0xEB05);        // PieSingle
     if (tab == L"About") return kGlyphInfo;
     // First-run welcome steps
     if (tab == L"Open") return kGlyphKeyboard;
@@ -267,6 +278,26 @@ IDWriteTextFormat* Renderer::MakeFormat(const wchar_t* family, DWRITE_FONT_WEIGH
     return fmt;
 }
 
+void Renderer::SetChatTextScale(float scale) {
+    scale = std::clamp(scale, 0.8f, 1.4f);
+    if (std::fabs(scale - m_chatScale) < 0.001f) return;
+    m_chatScale = scale;
+    if (!m_pDWriteFactory || !m_fmtAiText || !m_fmtCode) return;   // made with this scale when they are created
+    IDWriteTextFormat* text = MakeFormat(m_textFamily, DWRITE_FONT_WEIGHT_REGULAR, 14.0f * scale, true);
+    IDWriteTextFormat* code = MakeFormat(m_monoFamily, DWRITE_FONT_WEIGHT_REGULAR, 12.5f * scale, true);
+    if (!text || !code) {
+        if (text) text->Release();
+        if (code) code->Release();
+        return;
+    }
+    text->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0f * scale, 16.0f * scale);
+    code->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19.0f * scale, 14.5f * scale);
+    m_fmtAiText->Release();
+    m_fmtCode->Release();
+    m_fmtAiText = text;
+    m_fmtCode = code;
+}
+
 bool Renderer::CreateDeviceIndependentResources() {
     if (m_pD2DFactory && m_pDWriteFactory && m_fmtSearch) return true;
 
@@ -310,32 +341,41 @@ bool Renderer::CreateDeviceIndependentResources() {
     m_fmtGlyphTiny  = MakeFormat(icons, DWRITE_FONT_WEIGHT_REGULAR, 9.0f, false);
     m_fmtGlyphKey   = MakeFormat(icons, DWRITE_FONT_WEIGHT_REGULAR, 12.0f, false);
     m_fmtGlyphLarge = MakeFormat(icons, DWRITE_FONT_WEIGHT_REGULAR, 26.0f, false);
-    m_fmtAiText     = MakeFormat(family, DWRITE_FONT_WEIGHT_REGULAR, 14.0f, true);
+    m_textFamily = family;
+    m_monoFamily = mono;
+    m_fmtAiText     = MakeFormat(family, DWRITE_FONT_WEIGHT_REGULAR, 14.0f * m_chatScale, true);
     m_fmtAiHeader   = MakeFormat(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, false, true);
     m_fmtAiLabel    = MakeFormat(family, DWRITE_FONT_WEIGHT_REGULAR, 11.5f, false, true);
     m_fmtPage       = MakeFormat(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0f, false, true);
-    m_fmtCode       = MakeFormat(mono, DWRITE_FONT_WEIGHT_REGULAR, 12.5f, true);
+    m_fmtCode       = MakeFormat(mono, DWRITE_FONT_WEIGHT_REGULAR, 12.5f * m_chatScale, true);
     m_fmtInput      = MakeFormat(family, DWRITE_FONT_WEIGHT_REGULAR, 14.0f, false);
+    m_fmtSubWrap    = MakeFormat(family, DWRITE_FONT_WEIGHT_REGULAR, 12.5f, true, true);
+    m_fmtHeroTitle  = MakeFormat(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0f, false, true);
+    m_fmtGlyphHero  = MakeFormat(icons, DWRITE_FONT_WEIGHT_REGULAR, 21.0f, false);
 
     IDWriteTextFormat* all[] = { m_fmtSearch, m_fmtTitle, m_fmtSub, m_fmtBadge, m_fmtFooter, m_fmtSection, m_fmtIcon, m_fmtGlyph,
                                  m_fmtGlyphSmall, m_fmtGlyphTiny, m_fmtGlyphKey, m_fmtGlyphLarge, m_fmtAiText, m_fmtAiHeader, m_fmtAiLabel,
-                                 m_fmtPage, m_fmtCode, m_fmtInput };
+                                 m_fmtPage, m_fmtCode, m_fmtInput, m_fmtSubWrap, m_fmtHeroTitle, m_fmtGlyphHero };
     for (IDWriteTextFormat* f : all) {
         if (!f) return false;
     }
 
     // Single-line text sits vertically centred in its layout box
     for (IDWriteTextFormat* f : { m_fmtSearch, m_fmtTitle, m_fmtSub, m_fmtBadge, m_fmtFooter, m_fmtSection, m_fmtInput,
-                                  m_fmtAiHeader, m_fmtAiLabel, m_fmtPage }) {
+                                  m_fmtAiHeader, m_fmtAiLabel, m_fmtPage, m_fmtHeroTitle }) {
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
-    for (IDWriteTextFormat* f : { m_fmtIcon, m_fmtGlyph, m_fmtGlyphSmall, m_fmtGlyphTiny, m_fmtGlyphKey, m_fmtGlyphLarge, m_fmtBadge }) {
+    for (IDWriteTextFormat* f : { m_fmtIcon, m_fmtGlyph, m_fmtGlyphSmall, m_fmtGlyphTiny, m_fmtGlyphKey, m_fmtGlyphLarge, m_fmtBadge, m_fmtGlyphHero }) {
         f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
     // Comfortable line height for reading answers and code
-    m_fmtAiText->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0f, 16.0f);
-    m_fmtCode->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19.0f, 14.5f);
+    m_fmtAiText->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21.0f * m_chatScale, 16.0f * m_chatScale);
+    m_fmtCode->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 19.0f * m_chatScale, 14.5f * m_chatScale);
+    // Settings hints wrap onto fixed-height lines, so a row's height follows its line count exactly
+    m_fmtSubWrap->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, SettingsLayout::kHintLineH, 13.0f);
+    m_fmtSubWrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    RegisterSettingsMeasure();
     return true;
 }
 
@@ -408,9 +448,12 @@ void Renderer::Cleanup() {
     m_externalTarget = false;
     for (IDWriteTextFormat** f : { &m_fmtSearch, &m_fmtTitle, &m_fmtSub, &m_fmtBadge, &m_fmtFooter, &m_fmtSection, &m_fmtIcon,
                                    &m_fmtGlyph, &m_fmtGlyphSmall, &m_fmtGlyphTiny, &m_fmtGlyphKey, &m_fmtGlyphLarge, &m_fmtAiText, &m_fmtAiHeader,
-                                   &m_fmtAiLabel, &m_fmtPage, &m_fmtCode, &m_fmtInput }) {
+                                   &m_fmtAiLabel, &m_fmtPage, &m_fmtCode, &m_fmtInput, &m_fmtSubWrap, &m_fmtHeroTitle, &m_fmtGlyphHero }) {
         SafeRelease(f);
     }
+    if (SettingsLayout::Measure().ctx == this) SettingsLayout::Measure() = {};
+    if (SettingsLayout::ControlWidth().ctx == this) SettingsLayout::ControlWidth() = {};
+    m_hintLines.clear();
     SafeRelease(&m_pDWriteFactory);
     SafeRelease(&m_pD2DFactory);
 }
@@ -776,8 +819,28 @@ void Renderer::DrawSearchView(const SearchViewModel& vm, float width, float layo
 
 // ---- AI view --------------------------------------------------------------------------------
 
+bool Renderer::AiToggleAt(float x, float y, size_t& message, int& item) const {
+    if (y < m_aiViewTop || y > m_aiViewBottom) return false;
+    const float cy = y - m_aiDy;
+    for (const auto& t : m_aiToggles) {
+        if (x >= t.rect.left && x <= t.rect.right && cy >= t.rect.top && cy <= t.rect.bottom) {
+            message = t.message;
+            item = t.item;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<size_t, int>> Renderer::AiToggles() const {
+    std::vector<std::pair<size_t, int>> out;
+    for (const auto& t : m_aiToggles) if (t.item >= -1) out.push_back({ t.message, t.item });   // folds only, not buttons
+    return out;
+}
+
 void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, float& scrollY, bool stickToBottom) {
     if (!m_pRenderTarget || !vm.messages || !vm.input) return;
+    m_aiToggles.clear();
 
     // Header: icon tile, title, model chip
     {
@@ -846,8 +909,8 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         Op op; op.kind = Op::Fill; op.rect = r; op.color = c; op.hasBorder = border; op.border = bc; op.radius = radius;
         ops.push_back(std::move(op));
     };
-    auto addLayout = [&](IDWriteTextLayout* l, float x, float yy, D2D1_COLOR_F c) {
-        Op op; op.kind = Op::Layout; op.layout = l; op.rect = D2D1::RectF(x, yy, x, yy); op.color = c;
+    auto addLayout = [&](IDWriteTextLayout* l, float x, float yy, D2D1_COLOR_F c, float h) {
+        Op op; op.kind = Op::Layout; op.layout = l; op.rect = D2D1::RectF(x, yy, x, yy + h); op.color = c;
         ops.push_back(std::move(op));
     };
     auto addLabel = [&](const std::wstring& t, IDWriteTextFormat* fmt, D2D1_RECT_F r, D2D1_COLOR_F c) {
@@ -857,6 +920,18 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
     auto addGlyph = [&](wchar_t g, D2D1_RECT_F r, D2D1_COLOR_F c) {
         Op op; op.kind = Op::GlyphOp; op.glyph = g; op.rect = r; op.color = c;
         ops.push_back(std::move(op));
+    };
+    auto isOpen = [&](size_t message, int item) { return vm.expanded && vm.expanded->count({ message, item }) > 0; };
+    // A foldable row: its label, then a chevron (right: folded, down: open); the whole row is the click target
+    auto addToggleRow = [&](wchar_t lead, D2D1_COLOR_F leadTone, const std::wstring& text, size_t message, int item, bool open, float x0) -> float {
+        const float textW = std::min(TextWidth(text, m_fmtTitle) + 2.0f, width - padX - x0 - 60.0f);
+        if (lead) addGlyph(lead, D2D1::RectF(padX, y, padX + 16.0f, y + 22.0f), leadTone);
+        addLabel(text, m_fmtTitle, D2D1::RectF(x0, y, x0 + textW, y + 22.0f), m_theme.textDim);
+        Op chev; chev.kind = Op::GlyphOp; chev.glyph = open ? kGlyphChevronDownSmall : kGlyphChevronRight;
+        chev.rect = D2D1::RectF(x0 + textW + 4.0f, y + 1.0f, x0 + textW + 18.0f, y + 21.0f); chev.color = m_theme.textFaint; chev.radius = -1.0f;
+        ops.push_back(std::move(chev));
+        m_aiToggles.push_back({ D2D1::RectF(padX - 6.0f, y - 2.0f, x0 + textW + 24.0f, y + 24.0f), message, item });
+        return x0 + textW + 24.0f;
     };
 
     const auto& messages = *vm.messages;
@@ -874,7 +949,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
             const float bubbleH = textH + 20.0f;
             const float bx = width - padX - bubbleW;
             addFill(D2D1::RectF(bx, y, bx + bubbleW, y + bubbleH), m_theme.bubbleBg, false, {}, 11.0f);
-            addLayout(layout, bx + 14.0f, y + 10.0f, m_theme.text);
+            addLayout(layout, bx + 14.0f, y + 10.0f, m_theme.text, textH);
             y += bubbleH + 16.0f;
             continue;
         }
@@ -883,7 +958,42 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         std::wstring visible = Engine::Ai::StripThinking(msg.content);
         const bool waiting = isLast && vm.generating && (visible.empty() || msg.isAction);
 
-        if (waiting) {
+        // Its reasoning: a folded "Thinking" row; while it is still thinking, the latest of it shows faintly underneath
+        std::wstring thinking = msg.thinking;
+        if (const std::wstring inl = Engine::Ai::ExtractThinking(msg.content); !inl.empty()) thinking += (thinking.empty() ? L"" : L"\n\n") + inl;
+        thinking = Util::TrimW(thinking);
+        const bool thinkingNow = waiting && !msg.isAction && !thinking.empty() && msg.actionLog.empty();
+        if (!thinking.empty()) {
+            const bool open = isOpen(i, -1);
+            const float after = addToggleRow(0, {}, thinkingNow ? L"Thinking" : L"Thought process", i, -1, open, padX);
+            if (thinkingNow) {
+                for (int d = 0; d < 3; ++d) {
+                    const float phase = static_cast<float>((vm.tick + 3 - d) % 3) / 2.0f;
+                    addFill(D2D1::RectF(after + 4.0f + d * 9.0f, y + 8.0f, after + 9.0f + d * 9.0f, y + 13.0f),
+                            WithAlpha(m_theme.accent, 0.35f + 0.65f * (1.0f - phase)), false, {}, 2.5f);
+                }
+            }
+            y += 26.0f;
+            std::wstring shown;
+            if (open) shown = thinking;
+            else if (thinkingNow) {   // the last couple of sentences, as it writes them
+                shown = thinking.size() > 240 ? thinking.substr(thinking.size() - 240) : thinking;
+                if (thinking.size() > 240) {
+                    const size_t sp = shown.find(L' ');
+                    shown = L"\u2026" + (sp != std::wstring::npos && sp < 40 ? shown.substr(sp + 1) : shown);
+                }
+                for (auto& c : shown) if (c == L'\n' || c == L'\r') c = L' ';
+            }
+            if (!shown.empty()) {
+                float h = 0;
+                auto* layout = makeLayout(shown, m_fmtSubWrap, contentW - 18.0f, h);
+                addFill(D2D1::RectF(padX + 3.0f, y, padX + 5.0f, y + h), WithAlpha(m_theme.textFaint, 0.5f), false, {}, 0.0f);
+                addLayout(layout, padX + 16.0f, y, open ? m_theme.textDim : m_theme.textFaint, h);
+                y += h + 12.0f;
+            }
+        }
+
+        if (waiting && !thinkingNow) {
             const float cy = y + 10.0f;
             for (int d = 0; d < 3; ++d) {
                 const float phase = static_cast<float>((vm.tick + 3 - d) % 3) / 2.0f;
@@ -899,7 +1009,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
                 auto* layout = makeLayout(visible, m_fmtAiText, contentW - 24.0f, h);
                 addFill(D2D1::RectF(padX - 4.0f, y - 2.0f, width - padX + 4.0f, y + h + 18.0f), WithAlpha(m_theme.danger, 0.10f), true,
                         WithAlpha(m_theme.danger, 0.30f));
-                addLayout(layout, padX + 8.0f, y + 8.0f, m_theme.danger);
+                addLayout(layout, padX + 8.0f, y + 8.0f, m_theme.danger, h);
                 y += h + 28.0f;
             } else if (!msg.diff.empty() && !(isLast && vm.generating)) {
                 // Writing tools: the result with what changed marked (added: green highlight, removed: struck-through red)
@@ -912,7 +1022,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
                 }
                 float h = 0;
                 auto* layout = makeLayout(merged, m_fmtAiText, contentW, h);
-                Op op; op.kind = Op::Layout; op.layout = layout; op.rect = D2D1::RectF(padX, y, padX, y); op.color = m_theme.text;
+                Op op; op.kind = Op::Layout; op.layout = layout; op.rect = D2D1::RectF(padX, y, padX, y + h); op.color = m_theme.text;
                 if (layout) {
                     ID2D1SolidColorBrush* addBrush = nullptr;
                     ID2D1SolidColorBrush* delBrush = nullptr;
@@ -953,20 +1063,74 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
                         addLabel(block.lang.empty() ? std::wstring(L"code") : block.lang, m_fmtAiLabel,
                                  D2D1::RectF(padX + 12.0f, top, width - padX - 12.0f, top + 30.0f), m_theme.textFaint);
                         addFill(D2D1::RectF(padX + 1.0f, top + 30.0f, width - padX - 1.0f, top + 31.0f), m_theme.codeBorder, false, {}, 0.0f);
-                        addLayout(layout, padX + 14.0f, top + 42.0f, m_theme.text);
+                        addLayout(layout, padX + 14.0f, top + 42.0f, m_theme.text, h);
                         y += 30.0f + h + 24.0f + 12.0f;
                     } else {
                         auto* layout = makeLayout(block.text, m_fmtAiText, contentW, h);
-                        addLayout(layout, padX, y, m_theme.text);
+                        // a note written alongside steps ("Checking the build output..."): quieter than an answer
+                        addLayout(layout, padX, y, msg.toolCallsJson.empty() ? m_theme.text : m_theme.textDim, h);
                         y += h + 10.0f;
                     }
                 }
             }
         }
 
-        // Steps the AI carried out: a quiet checklist
-        for (const auto& line : msg.actionLog) {
+        // Steps the AI carried out: a quiet checklist. "A summary": the done steps as one line, problems and waiting steps kept.
+        // A step with output (a command's, an edit's diff) is a foldable row: the output opens under it on a click.
+        struct ShownLine { std::wstring text; int index; bool hasDetail; };
+        std::vector<ShownLine> lines;
+        if (vm.stepSummary && !(isLast && vm.generating)) {
+            int done = 0;
+            for (const auto& line : msg.actionLog) {
+                if (line.empty() || line[0] == Engine::kStepDetailMark) continue;
+                if (line[0] == L'\u2713') { ++done; continue; }
+                lines.push_back({ line, -1, false });
+            }
+            if (done > 0) lines.insert(lines.begin(), { std::wstring(L"\u2713 ") + (done == 1 ? L"1 step done" : std::to_wstring(done) + L" steps done"), -1, false });
+        } else {
+            for (size_t k = 0; k < msg.actionLog.size(); ++k) {
+                const auto& line = msg.actionLog[k];
+                const bool detail = !line.empty() && line[0] == Engine::kStepDetailMark;
+                if (detail && !lines.empty() && lines.back().index >= 0) { lines.back().hasDetail = true; continue; }
+                lines.push_back({ line, static_cast<int>(k), false });
+            }
+        }
+        for (const auto& shownLine : lines) {
+            const std::wstring& line = shownLine.text;
             const wchar_t mark = line.empty() ? L' ' : line[0];
+            if (mark == Engine::kStepDetailMark) {   // output with no step line above it: shown as it is
+                float h = 0;
+                auto* layout = makeLayout(line.substr(1), m_fmtCode, contentW - 48.0f, h);
+                const float top = y;
+                addFill(D2D1::RectF(padX + 24.0f, top, width - padX, top + h + 16.0f), m_theme.codeBg, true, m_theme.codeBorder);
+                addLayout(layout, padX + 34.0f, top + 8.0f, m_theme.textDim, h);
+                y += h + 16.0f + 8.0f;
+                continue;
+            }
+            if (shownLine.hasDetail) {
+                wchar_t g = kGlyphChevronRight;
+                D2D1_COLOR_F tone = m_theme.textDim;
+                if (mark == L'\u2713') { g = kGlyphCheck; tone = m_theme.success; }
+                else if (mark == L'\u2715') { g = kGlyphCancel; tone = m_theme.danger; }
+                const std::wstring text = (mark == L'\u2713' || mark == L'\u2715' || mark == L'\u25B6') ? Util::TrimW(line.substr(1)) : line;
+                const bool open = isOpen(i, shownLine.index);
+                addToggleRow(g, tone, text, i, shownLine.index, open, padX + 24.0f);
+                y += 26.0f;
+                if (open) {
+                    // every output line that belongs to this step
+                    for (size_t k = static_cast<size_t>(shownLine.index) + 1; k < msg.actionLog.size(); ++k) {
+                        const auto& d = msg.actionLog[k];
+                        if (d.empty() || d[0] != Engine::kStepDetailMark) break;
+                        float h = 0;
+                        auto* layout = makeLayout(d.substr(1), m_fmtCode, contentW - 48.0f, h);
+                        const float top = y;
+                        addFill(D2D1::RectF(padX + 24.0f, top, width - padX, top + h + 16.0f), m_theme.codeBg, true, m_theme.codeBorder);
+                        addLayout(layout, padX + 34.0f, top + 8.0f, m_theme.textDim, h);
+                        y += h + 16.0f + 8.0f;
+                    }
+                }
+                continue;
+            }
             wchar_t g = 0;
             D2D1_COLOR_F tone = m_theme.textDim;
             if (mark == L'✓') { g = kGlyphCheck; tone = m_theme.success; }
@@ -982,14 +1146,25 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
             y += 26.0f;
         }
 
-        // Model and speed under a finished answer
-        if (!waiting && !msg.isAction && !msg.isError && !(isLast && vm.generating) && !msg.content.empty()) {
+        // Under a finished answer (not under the notes written between steps): Copy, Read aloud, then model and speed
+        if (!waiting && !msg.isAction && !msg.isError && !(isLast && vm.generating) && !msg.content.empty() && msg.toolCallsJson.empty()) {
             std::wstring meta = vm.model.empty() ? std::wstring() : Engine::OllamaClient::DisplayName(vm.model);
             if (!msg.stats.empty()) meta += (meta.empty() ? L"" : L"  ·  ") + msg.stats;
-            if (!meta.empty()) {
-                addLabel(meta, m_fmtAiLabel, D2D1::RectF(padX, y, width - padX, y + 18.0f), m_theme.textFaint);
-                y += 22.0f;
-            }
+            float x = padX - 5.0f;
+            auto button = [&](wchar_t g, D2D1_COLOR_F tone, int item, bool on) {
+                const D2D1_RECT_F r = D2D1::RectF(x, y - 3.0f, x + 24.0f, y + 21.0f);
+                if (on) addFill(r, WithAlpha(m_theme.accent, 0.14f), false, {}, 6.0f);
+                addGlyph(g, D2D1::RectF(r.left + 4.0f, r.top + 3.0f, r.right - 4.0f, r.bottom - 3.0f), tone);
+                m_aiToggles.push_back({ r, i, item });
+                x += 27.0f;
+            };
+            const bool copied = vm.copied == i, speaking = vm.speaking == i;
+            button(copied ? kGlyphCheck : kGlyphCopy, copied ? m_theme.success : m_theme.textFaint, kAiCopy, false);
+            button(speaking ? kGlyphStopSquare : kGlyphVolume, speaking ? m_theme.accent : m_theme.textFaint, kAiSpeak, speaking);
+            const std::wstring label = copied ? L"Copied" : speaking ? L"Reading aloud" : meta;
+            if (!label.empty()) addLabel(label, m_fmtAiLabel, D2D1::RectF(x + 6.0f, y, width - padX, y + 18.0f),
+                                         copied ? m_theme.success : m_theme.textFaint);
+            y += 24.0f;
         }
         y += 10.0f;
     }
@@ -1025,6 +1200,9 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
     // ---- Pass 2: draw -------------------------------------------------------------------------------
     m_pRenderTarget->PushAxisAlignedClip(D2D1::RectF(1.0f, viewTop, width - 1.0f, viewBottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     const float dy = viewTop - scrollY;
+    m_aiDy = dy;
+    m_aiViewTop = viewTop;
+    m_aiViewBottom = viewBottom;
     for (auto& op : ops) {
         D2D1_RECT_F r = D2D1::RectF(op.rect.left, op.rect.top + dy, op.rect.right, op.rect.bottom + dy);
         if (r.bottom < viewTop - 600.0f || r.top > viewBottom + 600.0f) {
@@ -1051,7 +1229,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
                 Text(op.text, op.fmt, r, op.color);
                 break;
             case Op::GlyphOp:
-                Glyph(op.glyph, m_fmtGlyphSmall, r, op.color);
+                Glyph(op.glyph, op.radius < 0.0f ? m_fmtGlyphTiny : m_fmtGlyphSmall, r, op.color);   // radius < 0: a small chevron
                 break;
         }
         if (op.layout) op.layout->Release();
@@ -1083,8 +1261,141 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
 
 // ---- Settings view --------------------------------------------------------------------------
 
+// ---- Settings: measuring (the controller sizes rows with the same numbers the drawing uses) ----
+
+namespace {
+int MeasureTrampoline(void* ctx, const SettingsRow& row, float width) { return static_cast<Renderer*>(ctx)->SettingsHintLines(row, width); }
+float WidthTrampoline(void* ctx, const SettingsRow& row) { return static_cast<Renderer*>(ctx)->SettingsControlWidth(row); }
+}
+
+void Renderer::RegisterSettingsMeasure() {
+    SettingsLayout::Measure() = { &MeasureTrampoline, this };
+    SettingsLayout::ControlWidth() = { &WidthTrampoline, this };
+}
+
+float Renderer::ChordWidth(const std::wstring& chord) {
+    float w = 0;
+    for (const auto& part : SplitChord(chord)) w += std::max(20.0f, TextWidth(part, m_fmtBadge) + 12.0f) + 3.0f;
+    return w;
+}
+
+float Renderer::SettingsControlWidth(const SettingsRow& row) {
+    if (!m_fmtSub) return 0;
+    auto valueBox = [&]() {
+        const bool chord = LooksLikeChord(row.value);
+        const float inner = chord ? ChordWidth(row.value) : TextWidth(row.value, m_fmtSub);
+        float w = std::max(110.0f, inner + 56.0f);
+        if (!row.swatches.empty()) w += static_cast<float>(row.swatches.size()) * 13.0f + 8.0f;
+        return w;
+    };
+    switch (row.kind) {
+        case RowKind::Toggle: return 50.0f + TextWidth(row.on ? L"On" : L"Off", m_fmtSub);
+        case RowKind::Choice:
+            if (!row.options.empty()) return 4.0f + static_cast<float>(row.options.size()) * SettingsLayout::kSegmentW;
+            return valueBox();
+        case RowKind::Number: return valueBox();
+        case RowKind::Text: return 250.0f;
+        case RowKind::Button: return row.value.empty() ? 0.0f : TextWidth(row.value, m_fmtFooter) + 28.0f;
+        case RowKind::Capture:
+            if (row.tone == 4) return TextWidth(row.value, m_fmtFooter) + 28.0f;
+            if (row.value.empty()) return TextWidth(L"Not set", m_fmtFooter) + 28.0f;
+            return ChordWidth(row.value);
+        case RowKind::Link: return (row.value.empty() ? 0.0f : TextWidth(row.value, m_fmtSub) + 10.0f) + 16.0f;
+        case RowKind::Hero: return row.id != 0 ? 50.0f + TextWidth(row.on ? L"On" : L"Off", m_fmtSub) : 0.0f;
+        case RowKind::Hotkey: return ChordWidth(row.value);
+        default: return 0.0f;
+    }
+}
+
+int Renderer::SettingsHintLines(const SettingsRow& row, float contentWidth) {
+    if (!m_fmtSubWrap || !m_pDWriteFactory) return 1;
+    std::wstring text;
+    float w = 0;
+    const float reset = row.resettable ? 26.0f : 0.0f;
+    switch (row.kind) {
+        case RowKind::Header: case RowKind::Hotkey: case RowKind::Preview: case RowKind::AddHotkey: return 1;
+        case RowKind::Note: text = row.hint.empty() ? row.label : row.hint; w = contentWidth - 24.0f; break;
+        case RowKind::Hero: text = row.hint; w = contentWidth - 76.0f - (row.id != 0 ? SettingsControlWidth(row) + 14.0f : 14.0f); break;
+        case RowKind::Empty: text = row.hint; w = contentWidth - 80.0f; break;
+        case RowKind::Link: text = row.hint; w = contentWidth - 40.0f - SettingsControlWidth(row) - (row.glyph ? 30.0f : 0.0f); break;
+        default: text = row.hint; w = contentWidth - 40.0f - SettingsControlWidth(row) - reset; break;
+    }
+    if (text.empty() || w < 40.0f) return 1;
+    const std::wstring key = text + L'\x1f' + std::to_wstring(static_cast<int>(w));
+    if (auto it = m_hintLines.find(key); it != m_hintLines.end()) return it->second;
+    int lines = 1;
+    IDWriteTextLayout* layout = nullptr;
+    if (SUCCEEDED(m_pDWriteFactory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), m_fmtSubWrap, w, 1000.0f, &layout)) && layout) {
+        DWRITE_TEXT_METRICS m{};
+        if (SUCCEEDED(layout->GetMetrics(&m))) lines = std::clamp(static_cast<int>(m.lineCount), 1, 3);
+        layout->Release();
+    }
+    if (m_hintLines.size() > 2000) m_hintLines.clear();
+    m_hintLines[key] = lines;
+    return lines;
+}
+
+// The Wincast mark: a rounded square in the brand gradient with a chevron and a four-point star
+void Renderer::DrawLogo(const D2D1_RECT_F& r) {
+    if (!m_pRenderTarget || !m_pD2DFactory) return;
+    const float s = r.right - r.left;
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP g[2] = { { 0.0f, D2D1::ColorF(0x4F8BFF) }, { 1.0f, D2D1::ColorF(0x8B5CF6) } };
+    ID2D1LinearGradientBrush* grad = nullptr;
+    if (SUCCEEDED(m_pRenderTarget->CreateGradientStopCollection(g, 2, &stops)) && stops) {
+        m_pRenderTarget->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
+                                                   stops, &grad);
+        stops->Release();
+    }
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, s * 0.24f, s * 0.24f);
+    if (grad) { m_pRenderTarget->FillRoundedRectangle(rr, grad); grad->Release(); }
+    else m_pRenderTarget->FillRoundedRectangle(rr, Brush(m_theme.accent));
+    // chevron ">"
+    ID2D1PathGeometry* path = nullptr;
+    if (SUCCEEDED(m_pD2DFactory->CreatePathGeometry(&path)) && path) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(path->Open(&sink)) && sink) {
+            sink->BeginFigure(D2D1::Point2F(r.left + s * 0.27f, r.top + s * 0.30f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(r.left + s * 0.47f, r.top + s * 0.50f));
+            sink->AddLine(D2D1::Point2F(r.left + s * 0.27f, r.top + s * 0.70f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            sink->Release();
+        }
+        ID2D1StrokeStyle* round = nullptr;
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                                         D2D1_LINE_JOIN_ROUND);
+        m_pD2DFactory->CreateStrokeStyle(props, nullptr, 0, &round);
+        m_pRenderTarget->DrawGeometry(path, Brush(D2D1::ColorF(1, 1, 1, 1)), s * 0.085f, round);
+        if (round) round->Release();
+        path->Release();
+    }
+    // four-point star
+    ID2D1PathGeometry* star = nullptr;
+    if (SUCCEEDED(m_pD2DFactory->CreatePathGeometry(&star)) && star) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(star->Open(&sink)) && sink) {
+            const float cx = r.left + s * 0.68f, cy = r.top + s * 0.50f, R = s * 0.17f, k = s * 0.035f;
+            sink->BeginFigure(D2D1::Point2F(cx, cy - R), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(cx + k, cy - k));
+            sink->AddLine(D2D1::Point2F(cx + R, cy));
+            sink->AddLine(D2D1::Point2F(cx + k, cy + k));
+            sink->AddLine(D2D1::Point2F(cx, cy + R));
+            sink->AddLine(D2D1::Point2F(cx - k, cy + k));
+            sink->AddLine(D2D1::Point2F(cx - R, cy));
+            sink->AddLine(D2D1::Point2F(cx - k, cy - k));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            sink->Release();
+        }
+        m_pRenderTarget->FillGeometry(star, Brush(D2D1::ColorF(1, 1, 1, 1)));
+        star->Release();
+    }
+}
+
 void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float height) {
     if (!m_pRenderTarget) return;
+    RegisterSettingsMeasure();   // the controller sizes rows with this renderer's fonts
 
     auto toneColor = [&](int tone) {
         switch (tone) {
@@ -1095,6 +1406,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
             default: return m_theme.textDim;
         }
     };
+    auto glyphOk = [&](wchar_t g) { return (!m_hasFluent && g >= 0xF000) ? kGlyphBolt : g; };
 
     // Header
     Text(vm.title.rfind(L"Welcome", 0) == 0 ? vm.title : std::wstring(L"Settings"), m_fmtAiHeader,
@@ -1107,21 +1419,45 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
     m_pRenderTarget->DrawLine(D2D1::Point2F(0, SettingsLayout::kHeaderH - 0.5f), D2D1::Point2F(width, SettingsLayout::kHeaderH - 0.5f),
                               Brush(m_theme.hairline), 1.0f);
 
+    if (vm.tour.active) { DrawTour(vm.tour, width, height); return; }
+
     const float bodyBottom = height - Layout::kFooterHeight;
 
-    // Sidebar
+    // Sidebar: the search box, then the pages under their group labels
     if (vm.showTabs) {
         m_pRenderTarget->FillRectangle(D2D1::RectF(0, SettingsLayout::kHeaderH, SettingsLayout::kSidebarW, bodyBottom), Brush(m_theme.sidebarBg));
+        m_pRenderTarget->PushAxisAlignedClip(D2D1::RectF(0, SettingsLayout::kHeaderH, SettingsLayout::kSidebarW, bodyBottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        if (vm.showSearch) {
+            const float top = SettingsLayout::SearchTop();
+            D2D1_RECT_F box = D2D1::RectF(10.0f, top, SettingsLayout::kSidebarW - 10.0f, top + SettingsLayout::kSearchH);
+            FillRound(box, 7.0f, m_theme.controlBg);
+            StrokeRound(box, 7.0f, vm.searching ? WithAlpha(m_theme.accent, 0.7f) : m_theme.controlBorder);
+            Glyph(kGlyphSearch, m_fmtGlyphTiny, D2D1::RectF(box.left + 6.0f, box.top, box.left + 24.0f, box.bottom), m_theme.textDim);
+            const D2D1_RECT_F textRect = D2D1::RectF(box.left + 28.0f, box.top, box.right - 8.0f, box.bottom);
+            if (vm.searching && !vm.searchText.empty()) {
+                Text(vm.searchText, m_fmtSub, textRect, m_theme.text);
+            } else {
+                Text(L"Search settings", m_fmtSub, textRect, m_theme.placeholder);
+            }
+            if (vm.searching && vm.showCursor) {
+                const float x = std::min(textRect.right - 1.0f, textRect.left + (vm.searchText.empty() ? 0.0f : TextWidth(vm.searchText, m_fmtSub)) + 1.0f);
+                m_pRenderTarget->DrawLine(D2D1::Point2F(x, box.top + 9.0f), D2D1::Point2F(x, box.bottom - 9.0f), Brush(m_theme.accent), 1.2f);
+            }
+        }
         for (size_t i = 0; i < vm.tabs.size(); ++i) {
-            float top = SettingsLayout::kHeaderH + 10.0f + static_cast<float>(i) * SettingsLayout::kTabH;
+            const float top = SettingsLayout::TabTop(static_cast<int>(i), vm.showSearch, vm.tabGroups);
+            if (i < vm.tabGroups.size() && !vm.tabGroups[i].empty()) {
+                Text(vm.tabGroups[i], m_fmtSection, D2D1::RectF(18.0f, top - SettingsLayout::kGroupH + 4.0f, SettingsLayout::kSidebarW - 10.0f, top - 2.0f),
+                     m_theme.textFaint);
+            }
             D2D1_RECT_F rect = D2D1::RectF(8.0f, top, SettingsLayout::kSidebarW - 8.0f, top + SettingsLayout::kTabH - 2.0f);
             const bool active = static_cast<int>(i) == vm.tab;
             if (active) FillRound(rect, 6.0f, m_theme.rowSelected);
-            wchar_t g = GlyphForTab(vm.tabs[i]);
-            if (!m_hasFluent && g >= 0xF000) g = kGlyphBolt;
-            Glyph(g, m_fmtGlyphSmall, D2D1::RectF(rect.left + 8.0f, rect.top, rect.left + 28.0f, rect.bottom), active ? m_theme.text : m_theme.textDim);
+            const wchar_t g = glyphOk(GlyphForTab(vm.tabs[i]));
+            Glyph(g, m_fmtGlyphSmall, D2D1::RectF(rect.left + 8.0f, rect.top, rect.left + 28.0f, rect.bottom), active ? m_theme.accent : m_theme.textDim);
             Text(vm.tabs[i], m_fmtTitle, D2D1::RectF(rect.left + 36.0f, rect.top, rect.right - 6.0f, rect.bottom), active ? m_theme.text : m_theme.textDim);
         }
+        m_pRenderTarget->PopAxisAlignedClip();
     }
 
     const float left = vm.showTabs ? SettingsLayout::kSidebarW + 16.0f : 20.0f;
@@ -1129,17 +1465,28 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
     const float viewTop = SettingsLayout::ViewTop();
     const float viewBottom = height - Layout::kFooterHeight - 8.0f;
 
-    // Page title
-    Text(vm.page, m_fmtPage, D2D1::RectF(left + 2.0f, SettingsLayout::kHeaderH + 10.0f, right, SettingsLayout::kHeaderH + 10.0f + SettingsLayout::kPageTitleH - 6.0f),
-         m_theme.text);
+    // Page title; a sub-page shows where it belongs: "‹ AI › Provider"
+    {
+        const D2D1_RECT_F band = D2D1::RectF(left + 2.0f, SettingsLayout::kHeaderH + 10.0f, right, SettingsLayout::kHeaderH + 10.0f + SettingsLayout::kPageTitleH - 6.0f);
+        if (!vm.parent.empty()) {
+            float x = band.left - 4.0f;
+            Glyph(kGlyphChevronLeft, m_fmtGlyphSmall, D2D1::RectF(x, band.top, x + 22.0f, band.bottom), m_theme.textDim);
+            x += 24.0f;
+            const float pw = TextWidth(vm.parent, m_fmtPage);
+            Text(vm.parent, m_fmtPage, D2D1::RectF(x, band.top, x + pw + 2.0f, band.bottom), m_theme.textDim);
+            x += pw + 6.0f;
+            Glyph(kGlyphChevronRight, m_fmtGlyphTiny, D2D1::RectF(x, band.top, x + 16.0f, band.bottom), m_theme.textFaint);
+            x += 20.0f;
+            Text(vm.page, m_fmtPage, D2D1::RectF(x, band.top, band.right, band.bottom), m_theme.text);
+        } else {
+            Text(vm.page, m_fmtPage, band, m_theme.text);
+        }
+    }
 
     // Right-aligned controls; each returns the x where it starts
     auto valueBox = [&](const SettingsRow& row, float rightX, float cy, bool selected) -> float {
         const bool chord = LooksLikeChord(row.value);
-        float inner = chord ? 0.0f : TextWidth(row.value, m_fmtSub);
-        if (chord) {
-            for (const auto& part : SplitChord(row.value)) inner += std::max(20.0f, TextWidth(part, m_fmtBadge) + 12.0f) + 3.0f;
-        }
+        float inner = chord ? ChordWidth(row.value) : TextWidth(row.value, m_fmtSub);
         const float w = std::max(110.0f, inner + 56.0f);
         D2D1_RECT_F box = D2D1::RectF(rightX - w, cy - 15.0f, rightX, cy + 15.0f);
         FillRound(box, 6.0f, m_theme.controlBg);
@@ -1154,7 +1501,17 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
             Text(row.value, m_fmtSub, D2D1::RectF(box.left + 22.0f, box.top, box.right - 22.0f, box.bottom), row.enabled ? m_theme.text : m_theme.placeholder);
             m_fmtSub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
-        return box.left;
+        float startX = box.left;
+        // theme previews: background, surface, text and accent as small dots before the box
+        for (size_t k = row.swatches.size(); k-- > 0;) {
+            const uint32_t c = row.swatches[k];
+            const float x = startX - 8.0f - 5.0f;
+            const D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(x, cy), 5.5f, 5.5f);
+            m_pRenderTarget->FillEllipse(dot, Brush(D2D1::ColorF(c)));
+            m_pRenderTarget->DrawEllipse(dot, Brush(m_theme.controlBorder), 1.0f);
+            startX = x - 7.5f + 2.0f;
+        }
+        return startX;
     };
     auto segmented = [&](const SettingsRow& row, float rightX, float cy) -> float {
         const int n = static_cast<int>(row.options.size());
@@ -1200,6 +1557,11 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         Text(state, m_fmtSub, D2D1::RectF(track.left - 10.0f - w, cy - 10.0f, track.left - 9.0f, cy + 10.0f), m_theme.textDim);
         return track.left - 10.0f - w;
     };
+    // a hint that wraps onto the lines the row was sized for
+    auto hintText = [&](const SettingsRow& row, const std::wstring& text, float x0, float top, float x1, D2D1_COLOR_F color) {
+        const float lines = static_cast<float>(std::clamp(row.lines, 1, 3));
+        Text(text, m_fmtSubWrap, D2D1::RectF(x0, top, std::max(x0 + 10.0f, x1), top + lines * SettingsLayout::kHintLineH + 1.0f), color);
+    };
 
     m_pRenderTarget->PushAxisAlignedClip(D2D1::RectF(left - 4.0f, viewTop, width - 1.0f, viewBottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1241,6 +1603,10 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         const bool selected = static_cast<int>(i) == vm.selected && row.selectable();
         const D2D1_COLOR_F labelColor = row.enabled ? m_theme.text : m_theme.placeholder;
 
+        if (row.kind == RowKind::Hero) {
+            FillRound(rect, 10.0f, m_theme.cardBg);
+            StrokeRound(rect, 10.0f, m_theme.cardBorder);
+        }
         if (selected) FillRound(D2D1::RectF(rect.left + 3.0f, rect.top + 3.0f, rect.right - 3.0f, rect.bottom - 3.0f), 6.0f, m_theme.rowSelected);
         if (inCard[i] && !lastInCard[i]) {
             const float ly = top + h + 1.0f;
@@ -1250,13 +1616,67 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         const float ctrlRight = rect.right - SettingsLayout::kControlInset;
         switch (row.kind) {
             case RowKind::Header:
-                Text(row.label, m_fmtSection, D2D1::RectF(rect.left + 2.0f, rect.top + 12.0f, rect.right, rect.bottom - 4.0f), m_theme.textDim);
+                if (row.label.empty()) break;
+                Text(row.label, m_fmtSection, D2D1::RectF(rect.left + 2.0f, rect.top + 12.0f, rect.right - 70.0f, rect.bottom - 4.0f), m_theme.textDim);
+                if (row.id != 0) {   // "+ Add" for a list
+                    const float w = TextWidth(L"Add", m_fmtFooter);
+                    const D2D1_RECT_F r = D2D1::RectF(rect.right - 14.0f - w - 18.0f, rect.top + 12.0f, rect.right - 6.0f, rect.bottom - 4.0f);
+                    Glyph(kGlyphAdd, m_fmtGlyphTiny, D2D1::RectF(r.left, r.top, r.left + 14.0f, r.bottom), m_theme.accent);
+                    Text(L"Add", m_fmtFooter, D2D1::RectF(r.left + 18.0f, r.top, r.right, r.bottom), m_theme.accent);
+                }
                 break;
 
+            case RowKind::Hero: {
+                const float tile = 46.0f;
+                const D2D1_RECT_F t = D2D1::RectF(rect.left + 16.0f, top + 18.0f, rect.left + 16.0f + tile, top + 18.0f + tile);
+                if (row.glyph == 0) {
+                    DrawLogo(t);
+                } else {
+                    FillRound(t, 11.0f, WithAlpha(m_theme.accent, m_theme.dark ? 0.16f : 0.12f));
+                    Glyph(glyphOk(row.glyph), m_fmtGlyphHero, t, m_theme.accent);
+                }
+                float controlLeft = ctrlRight;
+                if (row.id != 0) controlLeft = toggle(row, ctrlRight, top + 18.0f + tile / 2.0f);
+                const float tx = t.right + 14.0f;
+                Text(row.label, m_fmtHeroTitle, D2D1::RectF(tx, top + 16.0f, controlLeft - 12.0f, top + 40.0f), m_theme.text);
+                if (!row.value.empty()) {   // a small tag after the name (About: the version)
+                    const float lw = TextWidth(row.label, m_fmtHeroTitle);
+                    Text(row.value, m_fmtFooter, D2D1::RectF(tx + lw + 10.0f, top + 16.0f, controlLeft - 12.0f, top + 40.0f), m_theme.textFaint);
+                }
+                hintText(row, row.hint, tx, top + 42.0f, controlLeft - 12.0f, toneColor(row.tone));
+                break;
+            }
+
+            case RowKind::Empty: {
+                Glyph(glyphOk(row.glyph ? row.glyph : kGlyphInfo), m_fmtGlyphLarge, D2D1::RectF(rect.left, top + 10.0f, rect.right, top + 42.0f), m_theme.textFaint);
+                m_fmtTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(row.label, m_fmtTitle, D2D1::RectF(rect.left + 20.0f, top + 44.0f, rect.right - 20.0f, top + 64.0f), m_theme.text);
+                m_fmtTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                m_fmtSubWrap->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                hintText(row, row.hint, rect.left + 40.0f, top + 66.0f, rect.right - 40.0f, m_theme.textDim);
+                m_fmtSubWrap->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                break;
+            }
+
+            case RowKind::Preview: {
+                // the wheel as it will look, scaled to the row
+                const float size = PadVisuals::WheelSize(row.options.size());
+                const float s = (h - 8.0f) / size;
+                D2D1_MATRIX_3X2_F old;
+                m_pRenderTarget->GetTransform(&old);
+                const float ox = (rect.left + rect.right) / 2.0f - size * s / 2.0f;
+                m_pRenderTarget->SetTransform(D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation(ox, rect.top + 4.0f) * old);
+                PadVisuals::DrawWheel(m_pRenderTarget, m_pDWriteFactory, m_theme, row.options, row.optionIndex, 1.0f, row.value);
+                m_pRenderTarget->SetTransform(old);
+                break;
+            }
+
             case RowKind::Note:
-                Text(row.label, m_fmtSub, D2D1::RectF(rect.left + 14.0f, rect.top + 6.0f, rect.right - 10.0f, rect.top + 24.0f), m_theme.textDim);
-                if (!row.hint.empty()) {
-                    Text(row.hint, m_fmtSub, D2D1::RectF(rect.left + 14.0f, rect.top + 24.0f, rect.right - 10.0f, rect.bottom - 4.0f), toneColor(row.tone));
+                if (row.hint.empty()) {
+                    hintText(row, row.label, rect.left + 14.0f, rect.top + 8.0f, rect.right - 10.0f, m_theme.textDim);
+                } else {
+                    Text(row.label, m_fmtSub, D2D1::RectF(rect.left + 14.0f, rect.top + 6.0f, rect.right - 10.0f, rect.top + 24.0f), m_theme.textDim);
+                    hintText(row, row.hint, rect.left + 14.0f, rect.top + 26.0f, rect.right - 10.0f, toneColor(row.tone));
                 }
                 break;
 
@@ -1298,6 +1718,8 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
                     } else {
                         Text(row.value, m_fmtSub, D2D1::RectF(box.left + 10.0f, box.top, box.right - 10.0f, box.bottom), m_theme.text);
                     }
+                } else if (row.kind == RowKind::Button && row.value.empty()) {
+                    // a captionless button (an action picker row without a shortcut): the row itself is the target
                 } else if (row.kind == RowKind::Button) {
                     D2D1_COLOR_F fg = row.tone == 3 ? m_theme.danger : m_theme.hintText;
                     if (!row.enabled) fg = WithAlpha(fg, 0.45f);
@@ -1310,13 +1732,30 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
                     } else {
                         controlLeft = DrawKeycaps(row.value, ctrlRight, cy);
                     }
+                } else if (row.kind == RowKind::Link) {
+                    Glyph(kGlyphChevronRight, m_fmtGlyphTiny, D2D1::RectF(ctrlRight - 14.0f, cy - 10.0f, ctrlRight, cy + 10.0f), m_theme.textFaint);
+                    controlLeft = ctrlRight - 16.0f;
+                    if (!row.value.empty()) {
+                        const float w = TextWidth(row.value, m_fmtSub);
+                        Text(row.value, m_fmtSub, D2D1::RectF(controlLeft - w - 2.0f, cy - 10.0f, controlLeft, cy + 10.0f), toneColor(row.tone == 4 ? 4 : 0));
+                        controlLeft -= w + 10.0f;
+                    }
+                }
+                if (row.resettable) {   // changed from its default: Backspace (or this arrow) puts it back
+                    Glyph(static_cast<wchar_t>(0xE7A7), m_fmtGlyphTiny, D2D1::RectF(controlLeft - 24.0f, cy - 10.0f, controlLeft - 6.0f, cy + 10.0f), m_theme.textFaint);
+                    controlLeft -= 26.0f;
                 }
 
-                // Label (+ optional hint) on the left
+                // Label (+ optional hint) on the left; a link may lead with its icon
+                float textLeft = rect.left + 14.0f;
+                if (row.kind == RowKind::Link && row.glyph) {
+                    Glyph(glyphOk(row.glyph), m_fmtGlyphSmall, D2D1::RectF(rect.left + 12.0f, cy - 11.0f, rect.left + 34.0f, cy + 11.0f), m_theme.accent);
+                    textLeft = rect.left + 44.0f;
+                }
                 float textTop = row.hint.empty() ? rect.top + (h - 20.0f) / 2.0f : rect.top + 11.0f;
-                Text(row.label, m_fmtTitle, D2D1::RectF(rect.left + 14.0f, textTop, std::min(rect.left + (right - left) * 0.62f, controlLeft - 12.0f), textTop + 20.0f), labelColor);
+                Text(row.label, m_fmtTitle, D2D1::RectF(textLeft, textTop, std::min(rect.left + (right - left) * 0.62f, controlLeft - 12.0f), textTop + 20.0f), labelColor);
                 if (!row.hint.empty()) {
-                    Text(row.hint, m_fmtSub, D2D1::RectF(rect.left + 14.0f, rect.top + 32.0f, controlLeft - 12.0f, rect.bottom - 6.0f), toneColor(row.tone));
+                    hintText(row, row.hint, textLeft, rect.top + 33.0f, controlLeft - 12.0f, toneColor(row.tone));
                 }
                 break;
             }

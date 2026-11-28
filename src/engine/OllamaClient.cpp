@@ -3,6 +3,7 @@
 #include "engine/CloudAi.h"
 #include "engine/ClaudeCodeBridge.h"
 #include "engine/McpClient.h"
+#include "engine/Workspace.h"
 #include "Config.h"
 #include "utils/JsonUtil.h"
 #include "utils/StringUtil.h"
@@ -35,7 +36,8 @@ namespace {
 // and prewarm both use at least 16K (the same value for both, so Ollama doesn't reload the model in between).
 int EffectiveNumCtx(int configured) {
     constexpr int kWithConnectors = 16384;
-    if (configured < kWithConnectors && !McpClient::Tools().empty()) return kWithConnectors;
+    // connectors and project work bring long tool lists and long results: never less than 16K
+    if (configured < kWithConnectors && (!McpClient::Tools().empty() || Workspace::Any())) return kWithConnectors;
     return configured;
 }
 
@@ -587,6 +589,12 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& history, EventCallba
         s.gpuOnly = cfg.ollamaGpuOnly;
         s.numCtx = EffectiveNumCtx(cfg.ollamaNumCtx);
         s.keepAliveMinutes = cfg.ollamaKeepAliveMinutes;
+        if (!options.model.empty()) s.preferredModel = options.model;
+        // Settings > AI > Personal / Answers: for the chat, not the writing tools (they set their own prompt)
+        if (options.systemPrompt.empty()) {
+            if (options.temperature < 0) options.temperature = Ai::CreativityTemperature(cfg.aiCreativity);
+            options.personal = Ai::PersonalPrompt();
+        }
     }
 
     auto token = std::make_shared<Util::CancelToken>();
@@ -617,6 +625,7 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& history, EventCallba
     CloudAi::Settings cloud;
     if (CloudAi::CurrentSettings(cloud)) {
         if (!s.toolsAllowed) options.toolsJson.clear();
+        if (!options.model.empty()) cloud.model = options.model;
         std::thread([this, id, token, history, cloud, options = std::move(options), onEvent]() {
             auto emit = [&](AiEvent::Kind k, std::wstring text) {
                 if (k == AiEvent::Kind::ModelChanged) { std::lock_guard lock(m_mutex); m_cloudModel = text; }
@@ -658,7 +667,7 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
         std::lock_guard lock(m_mutex);
         std::wstring name = PickModel(m_models, s.preferredModel, m_activeModel, &fellBack);
         if (!name.empty()) {
-            m_activeModel = name;
+            if (opts.model.empty()) m_activeModel = name;   // a one-request model doesn't become the chat's
             for (const auto& m : m_models) {
                 if (m.name == name) { chosen = m; break; }
             }
@@ -696,8 +705,8 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
     }
     if (s.actions) req["format"] = Ai::BuildReplySchema(); // {"reply": ..., "actions": [...]}
 
-    const std::wstring systemPrompt = toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
-                                    : opts.systemPrompt.empty() ? Ai::BuildSystemPrompt(s.actions) : opts.systemPrompt;
+    const std::wstring systemPrompt = (toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
+                                    : opts.systemPrompt.empty() ? Ai::BuildSystemPrompt(s.actions) : opts.systemPrompt) + opts.personal;
     {
         // Keep the instructions plus the newest messages inside the context window; the oldest turns drop out first
         const size_t reserve = 600; // room for the answer

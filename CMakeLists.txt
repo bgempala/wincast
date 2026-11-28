@@ -32,6 +32,8 @@ configure_file(src/res/Wincast.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/Wincast.m
 
 set(COMMON_SOURCES
     src/Config.cpp
+    src/SettingsSchema.cpp
+    src/ui/Themes.cpp
     src/engine/Calculator.cpp
     src/engine/ResultGroups.cpp
     src/engine/CurrencyConverter.cpp
@@ -43,6 +45,7 @@ set(COMMON_SOURCES
     src/engine/OllamaClient.cpp
     src/engine/AiActions.cpp
     src/engine/UsageStore.cpp
+    src/engine/SearchHistory.cpp
     src/engine/Automation.cpp
     src/engine/IconCache.cpp
     src/engine/AiAgent.cpp
@@ -56,6 +59,11 @@ set(COMMON_SOURCES
     src/engine/ClipboardHistory.cpp
     src/engine/McpClient.cpp
     src/engine/Sandbox.cpp
+    src/engine/Workspace.cpp
+    src/engine/ProjectRun.cpp
+    src/engine/Checkpoints.cpp
+    src/engine/Guardian.cpp
+    src/engine/CodeTools.cpp
     src/engine/ChatStore.cpp
     src/engine/SystemInfo.cpp
     src/engine/Media.cpp
@@ -69,10 +77,13 @@ set(COMMON_SOURCES
     src/engine/SystemCommands.cpp
     src/engine/WindowsSearch.cpp
     src/engine/TextTools.cpp
+    src/engine/Speech.cpp
     src/engine/TextAccess.cpp
     src/engine/Feedback.cpp
     src/engine/PadInput.cpp
     src/engine/PadProfiles.cpp
+    src/engine/Wheel.cpp
+    src/engine/ActionRunner.cpp
     src/engine/PadSession.cpp
     src/engine/GameDetect.cpp
     src/engine/Actions.cpp
@@ -80,12 +91,14 @@ set(COMMON_SOURCES
     src/engine/PadMacros.cpp
     src/engine/PadHop.cpp
     src/engine/PadLayoutAi.cpp
+    src/engine/AppShortcuts.cpp
     src/engine/PadHaptics.cpp
     src/engine/PadKeyboard.cpp
     src/engine/PadHid.cpp
     src/hotkey/KeyboardHook.cpp
     src/hotkey/HotkeyManager.cpp
     src/hotkey/HotkeyRules.cpp
+    src/hotkey/WheelHold.cpp
     src/utils/StringUtil.cpp
     src/utils/JsonUtil.cpp
     src/utils/HttpUtil.cpp
@@ -101,14 +114,19 @@ set(UI_SOURCES
     src/App.cpp
     src/ui/SnipOverlay.cpp
     src/ui/Renderer.cpp
+    src/ui/RendererTour.cpp
+    src/ui/Tour.cpp
     src/ui/MainWindow.cpp
     src/ui/SettingsController.cpp
+    src/ui/SettingsPages.cpp
     src/ui/PadVisuals.cpp
     src/ui/PadOverlay.cpp
+    src/ui/DesktopWheel.cpp
     src/ui/Accessibility.cpp
 )
 
 set(WIN32_LIBS
+    sapi
     d2d1
     dwrite
     dwmapi
@@ -137,7 +155,7 @@ add_executable(WincastStart WIN32 src/helpers/start_stub.cpp src/res/WincastStar
 target_link_libraries(WincastOcr PRIVATE windowsapp)
 
 # Unit and Regression Test Suite (Console)
-add_executable(wincast_tests tests/test_main.cpp ${COMMON_SOURCES})
+add_executable(wincast_tests tests/test_main.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/Tour.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_tests PRIVATE ${WIN32_LIBS})
 
 # AI evaluation: runs sample requests against the installed Ollama model (needs Ollama running)
@@ -149,7 +167,7 @@ add_executable(wincast_bench tests/ai_bench.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_bench PRIVATE ${WIN32_LIBS})
 
 # Offscreen screenshots of every screen in both themes (checks the look without opening the window)
-add_executable(wincast_snap tests/snap_main.cpp src/ui/Renderer.cpp src/ui/SettingsController.cpp src/ui/PadVisuals.cpp src/ui/PadOverlay.cpp ${COMMON_SOURCES})
+add_executable(wincast_snap tests/snap_main.cpp src/ui/Renderer.cpp src/ui/RendererTour.cpp src/ui/Tour.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/PadVisuals.cpp src/ui/PadOverlay.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_snap PRIVATE ${WIN32_LIBS} windowscodecs)
 
 enable_testing()

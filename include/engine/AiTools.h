@@ -3,8 +3,11 @@
 #include "engine/Automation.h"
 #include <atomic>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace Wincast::Engine::Code { struct Session; }
 
 namespace Wincast::Engine::Ai::Tools {
 
@@ -20,6 +23,10 @@ struct Call {
 
 // Ollama's message.tool_calls array -> calls ({"function":{"name":..., "arguments":{...}}}).
 std::vector<Call> ParseCalls(const std::string& toolCallsJson);
+
+// Settings > AI > Safety > Never touch: why this call is blocked (an app it would use or read, a site it would open),
+// or empty. `workApp` is the program of the window it acts on ("chrome"). Pure, unit tested.
+std::wstring BlockedReason(const Call& call, const std::wstring& workApp, const std::vector<std::wstring>& blocked);
 
 // The "tools" array sent with every request: Wincast's own tools, then the connectors' (it only changes when the
 // connectors do, so prompt caches stay valid).
@@ -53,6 +60,7 @@ struct Context {
     std::wstring lastTyped;                   // shown when Enter needs the user's OK
     const std::atomic<bool>* cancel = nullptr;   // set while a round runs (long commands stop when the user cancels)
     bool approved = false;                    // the user OK'd the steps being run now
+    std::shared_ptr<Code::Session> code;      // project work: the active project, todos, checkpoints (whole chat)
 };
 
 enum class Mode { Auto, AlwaysAsk };
@@ -79,6 +87,7 @@ struct Result {
     // Set when the step turned out to need the user's OK only once it could look (what is under the mouse point once
     // the app is in front): nothing was done; ask with this reason and run it again with Context::approved.
     std::wstring askReason;
+    std::wstring detail;                      // shown under the chat line: an edit's diff, a command's output
 };
 
 // Runs one tool. Blocks (launching apps, OCR, timers of a few hundred ms): call from a worker thread with COM set up.

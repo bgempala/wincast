@@ -18,6 +18,11 @@ struct Target {
 // seconds (waiting for a freshly launched app to show its window): call from a worker thread.
 bool FocusApp(const std::wstring& name, Target& out, std::wstring& error);
 
+// The app's window is the one in front (fg = the foreground window when the shortcut was pressed): its top-level
+// window is that app's best match, or it belongs to the same program (Store apps, which share one host process,
+// only match their own window). Returns that top-level window, or nullptr.
+HWND AppWindowInFront(const std::wstring& name, HWND fg);
+
 // Gives the window keyboard focus (works around Windows' foreground-lock rules).
 bool BringToForeground(HWND hwnd);
 
@@ -34,6 +39,10 @@ std::vector<RECT> ClickableRects(HWND hwnd, int maxItems, int timeoutMs);
 // Keyboard shortcuts the window shows: (name, accelerator) for elements with an AcceleratorKey, and (name, tooltip /
 // help text) where those mention a key combination ("Bold (Ctrl+B)"). Menus are never opened. COM thread.
 std::vector<std::pair<std::wstring, std::wstring>> HarvestShortcuts(HWND hwnd, int maxScan);
+// The shortcuts in a window's classic menu bar, every submenu included without opening anything ("Save<Tab>Ctrl+S"
+// -> { "File", "Save", "Ctrl+S" }). Empty for apps that draw their own menus. Fast; any thread.
+struct MenuShortcut { std::wstring group, name, accel; };
+std::vector<MenuShortcut> MenuShortcuts(HWND hwnd, size_t max = 400);
 
 // Clicks / activates / focuses a control: by its number from the list above ("3", "#3", "[3]"), or the
 // control whose name best matches `name`.

@@ -6,6 +6,10 @@ It finds apps, files, settings pages and system actions. It also does maths and 
 
 ## Install
 
+**[Get Wincast Launcher from the Microsoft Store](https://apps.microsoft.com/detail/9N3SW138BSC0)** (free, updates itself). The [changelog](CHANGELOG.md) lists what each version changed.
+
+To build it from source instead:
+
 1. Install the Visual Studio 2026 Build Tools (C++ workload) and CMake.
 2. Run `build.bat`, then `install.bat`.
 

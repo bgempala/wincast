@@ -36,9 +36,13 @@ D2D1_SIZE_F HintsSize(size_t items);
 void DrawHints(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const std::wstring& title,
                const std::vector<HintItem>& items, float alpha);
 
-// ---- Wheel: eight wedges picked with the right stick ----
+// ---- Wheel: 4-12 slices, picked with the right stick, the mouse or the arrow keys ----
 constexpr float kWheelSize = 380.0f;
-void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const std::wstring labels[8], int selected, float alpha);
+// The square the wheel needs: bigger from 10 slices, so the labels still fit
+inline float WheelSize(size_t slices) { return slices > 8 ? 460.0f : kWheelSize; }
+// `centre`: the hint in the middle (empty = the controller's "Push the right stick" / "Let go of View")
+void DrawWheel(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const std::vector<std::wstring>& labels, int selected,
+               float alpha, const std::wstring& centre = L"");
 
 // ---- Toast ----
 D2D1_SIZE_F ToastSize(IDWriteFactory* dw, const std::wstring& text);

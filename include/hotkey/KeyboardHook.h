@@ -2,6 +2,7 @@
 
 #include "engine/Snippets.h"
 #include "utils/InputTag.h"
+#include "hotkey/WheelHold.h"
 #include <windows.h>
 #include <functional>
 
@@ -12,6 +13,8 @@ constexpr UINT WM_WINCAST_TOGGLE = WM_USER + 101;
 constexpr UINT WM_WINCAST_SNAP   = WM_USER + 102;
 // A snippet trigger was typed: wParam = new Engine::Snippets::Snippet (the receiver deletes it), lParam = the window typed into
 constexpr UINT WM_WINCAST_EXPAND = WM_USER + 111;
+// The keyboard & mouse wheel's hold shortcut: wParam = WheelHold::Msg (Open, Release, Key, Cancel), lParam = the key
+constexpr UINT WM_WINCAST_WHEEL = WM_USER + 117;
 
 class KeyboardHook {
 public:
@@ -24,8 +27,11 @@ public:
     // in progress, or Windows refused. `reason` goes to the log ("unlock", "resume", "display", "timer").
     bool Reinstall(const char* reason);
 
-    // Re-reads the snippet list (after settings or config.json changed). Call on the thread that installed the hook.
+    // Re-reads the snippet list and the wheel's hold shortcut (after settings or config.json changed). Call on the
+    // thread that installed the hook.
     void ReloadSnippets();
+    // The wheel window gave up on the hold (a missed key-up, a timeout)
+    void ResetWheel() { s_wheel.Reset(); }
 
 private:
     KeyboardHook();
@@ -44,6 +50,7 @@ private:
     static bool s_winDown;
     static bool s_otherKeyPressed;
     static ULONGLONG s_winDownTimestamp;
+    static WheelHold s_wheel;
 };
 
 } // namespace Wincast::Hotkey

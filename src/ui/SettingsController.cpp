@@ -1,4 +1,5 @@
 #include "ui/SettingsController.h"
+#include "ui/SettingsIds.h"
 #include "Version.h"
 #include "Config.h"
 #include "engine/AiTools.h"
@@ -8,9 +9,15 @@
 #include "engine/CloudAi.h"
 #include "engine/Feedback.h"
 #include "engine/FileOps.h"
+#include "engine/FolderJump.h"
+#include "engine/Workspace.h"
 #include "engine/McpClient.h"
 #include "engine/Actions.h"
+#include "engine/Wheel.h"
+#include "hotkey/WheelHold.h"
 #include "engine/PadEngine.h"
+#include "engine/AppShortcuts.h"
+#include "engine/Automation.h"
 #include "engine/OllamaClient.h"
 #include "engine/SecretStore.h"
 #include "engine/ShellIntegration.h"
@@ -28,51 +35,15 @@
 #include <atomic>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 
 namespace Wincast::UI {
 
+using namespace SettingsIds;
+
 namespace {
-
-enum RowId {
-    // General
-    kTheme = 1, kActivation, kWidth, kHeight, kSnapKeys, kGpuRender, kWritingKey, kGameMode, kFolderJumpKey, kSnippets, kOcrKey, kGlass,
-    // Search
-    kMaxResults = 20, kDepth, kEverything, kDefaultEngine, kRebuild, kForget, kWinSearch,
-    // AI
-    kAiActions = 40, kAiConfirm, kModel, kGpu, kThink, kAutoStart, kEndpoint, kRefreshModels, kNumCtx, kKeepAlive, kShellMenu,
-    kSaveChats, kClearChats, kCommandLine,
-    kProvider = 140, kApiKey, kForgetKey, kCloudModel, kCloudModelText, kCloudBaseUrl, kFetchModels, kAiFolders, kUndoFiles, kClaudeCode,
-    kClipboard, kMcpCopy, kMcpImport, kMcpAdd, kMcpRefresh,
-    kMcpBase = 500,   // one row per connector (up to 100)
-    // About
-    kOpenConfig = 60, kOpenData, kReload, kSendFeedback, kWebsite, kPrivacy, kLicenses, kOpenLogs, kTrayIcon,
-    // Controller
-    kPadMode = 200, kPadGameAside, kPadNever, kPadPointer, kPadAccel, kPadScroll, kPadDeadzone, kPadHold, kPadHints, kPadRumble,
-    kPadWake, kPadProfile, kPadLayer, kPadReset, kPadDpadLockout, kPadDeadzoneAuto, kPadKinetic, kPadBigScreen, kPadProfileDelete, kPadMakeLayout, kPadHaptics, kPadPractice, kPadIdle, kPadAlways,
-    kPadBindBase = 300,   // one row per button binding (up to 60)
-    kPadWedgeBase = 380,  // the 8 wheel wedges
-    // First-run welcome
-    kWelcomeKey = 400, kWelcomeOllama, kWelcomeStartup, kWelcomeNext,
-    // Controller: paddles and macros
-    kPadPaddleLeft = 410, kPadPaddleRight, kPadMacroNew,
-    kPadMacroBase = 420,  // one row per macro (up to 30)
-    kMacName = 460, kMacAddKeys, kMacAddText, kMacWaitLen, kMacAddWait, kMacAction, kMacAddAction, kMacSave, kMacDelete, kMacCancel,
-    kMacStepBase = 600,   // one row per step (up to 40)
-    kLayoutRowBase = 700, // the AI layout preview: one row per proposal (up to 24)
-    kLayoutSave = 760, kLayoutCancel,
-    // Shortcut editor
-    kEdType = 80, kEdTarget, kEdCapture, kEdSave, kEdDelete, kEdCancel,
-    // Hotkey list
-    kAddHotkey = 99, kHotkeyBase = 1000
-};
-
-const wchar_t* const kTabNames[] = { L"General", L"Search", L"AI", L"Shortcuts", L"Controller", L"About" };
-constexpr int kTabCount = 6;
-constexpr int kTabController = 4;
-constexpr int kTabAi = 2;
-constexpr int kTabHotkeys = 3;
 
 const wchar_t* const kWelcomeSteps[] = { L"Open", L"AI", L"Privacy", L"Finish" };
 const wchar_t* const kWelcomePages[] = { L"How to open Wincast", L"AI, if you want it", L"What stays on this PC", L"Start with Windows" };
@@ -97,6 +68,13 @@ const wchar_t* const kFolderJumpPresets[] = { L"Ctrl+Alt+J", L"Alt+Shift+J", L"C
 const wchar_t* const kOcrPresets[] = { L"Alt+Shift+T", L"Ctrl+Alt+T", L"Alt+Shift+O", L"Ctrl+Alt+X", L"" };
 const wchar_t* const kThemes[] = { L"system", L"dark", L"light" };
 const wchar_t* const kAiPermissionNames[] = { L"Auto", L"Always ask" };
+const wchar_t* const kProjectModeIds[] = { L"careful", L"balanced", L"hands_off" };
+const wchar_t* const kProjectModeNames[] = { L"Careful", L"Balanced", L"Hands-off" };
+const wchar_t* const kProjectModeHints[] = {
+    L"Asks before anything beyond its own edits and builds: installs, deletes, commits, scripts it doesn't know",
+    L"A safety check asks the AI whether each risky step fits your request, and asks you when it doesn't. Pushing, publishing and destroying work always ask",
+    L"Runs everything except high-risk steps (pushing, publishing, destroying work), which still ask. Every change can still be undone",
+};
 const wchar_t* const kProviderIds[] = { L"ollama", L"openai", L"anthropic", L"gemini", L"openrouter", L"custom", L"claude_code" };
 
 // The cloud provider's model list, fetched in the background when the AI page opens
@@ -139,6 +117,29 @@ void RefreshConnectorsInBackground(std::vector<std::wstring> names, HWND hwnd) {
 std::wstring ConnectorState(const Wincast::Engine::McpClient::ServerConfig& s) {
     if (!s.enabled) return L"Off";
     return s.trust == L"trusted" ? L"On, trusted" : L"On";
+}
+
+// Why a folder can't be a project ("" when it can): not a drive root, the user folder itself, Windows, programs or AppData
+std::wstring ProjectFolderProblem(const std::wstring& path) {
+    const DWORD a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return L"That folder doesn't exist";
+    if (path.size() <= 3) return L"A whole drive can't be a project: pick its folder";
+    auto lower = [](std::wstring x) { x = Wincast::Util::ToLowerW(x); while (!x.empty() && x.back() == L'\\') x.pop_back(); return x; };
+    const std::wstring p = lower(path);
+    auto env = [](const wchar_t* name) {
+        wchar_t buf[MAX_PATH] = {};
+        return GetEnvironmentVariableW(name, buf, MAX_PATH) ? std::wstring(buf) : std::wstring();
+    };
+    auto inside = [&](const std::wstring& root) {
+        const std::wstring r = lower(root);
+        return !r.empty() && (p == r || (p.size() > r.size() && p.compare(0, r.size(), r) == 0 && p[r.size()] == L'\\'));
+    };
+    const std::wstring profile = lower(env(L"USERPROFILE"));
+    if (!profile.empty() && (p == profile || (profile.size() > p.size() && profile.compare(0, p.size(), p) == 0 && profile[p.size()] == L'\\')))
+        return L"Your whole user folder is too much: pick the project's own folder";
+    for (const wchar_t* v : { L"WINDIR", L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramData", L"APPDATA", L"LOCALAPPDATA" })
+        if (inside(env(v))) return L"Windows, program and app-data folders can't be projects";
+    return {};
 }
 
 std::wstring JoinFolders(const std::vector<std::wstring>& folders) {
@@ -184,29 +185,17 @@ std::wstring DescribeBinding(const HotkeyBinding& b) {
     return b.type + L" " + b.target;
 }
 
-SettingsRow Row(RowKind kind, int id, std::wstring label, std::wstring value = L"", std::wstring hint = L"") {
-    SettingsRow r;
-    r.kind = kind;
-    r.id = id;
-    r.label = std::move(label);
-    r.value = std::move(value);
-    r.hint = std::move(hint);
-    return r;
-}
-
-SettingsRow ToggleRow(int id, std::wstring label, bool on, std::wstring hint = L"", bool enabled = true) {
-    SettingsRow r = Row(RowKind::Toggle, id, std::move(label), L"", std::move(hint));
-    r.on = on;
-    r.enabled = enabled;
-    return r;
-}
-
 std::wstring Capitalised(std::wstring s) {
     if (!s.empty()) s[0] = static_cast<wchar_t>(towupper(s[0]));
     return s;
 }
 
 } // namespace
+
+std::vector<std::wstring> CloudModelListImpl() {
+    std::lock_guard lock(g_cloudMutex);
+    return g_cloudModels;
+}
 
 // ---- Lifecycle --------------------------------------------------------------------------------
 
@@ -216,6 +205,72 @@ void SettingsController::OpenWelcome(Services services) {
     m_autostart = -1;
     m_rows = BuildRows();
     NormalizeSelection(1);
+    StartTour(false);   // first what Wincast does, then the four choices
+}
+
+// ---- The tour ---------------------------------------------------------------------------------
+
+void SettingsController::OpenTour() {
+    if (m_capturing) EndCapture(true);
+    if (m_editingText) CancelTextEdit();
+    EndSearch();
+    StartTour(true);
+}
+
+void SettingsController::StartTour(bool replay) {
+    m_tourReplay = replay;
+    m_tourPages = Tour::Pages(ConfigManager::Instance().GetConfig(), replay);
+    m_spokenPage.clear();
+    TourGoTo(0);
+}
+
+void SettingsController::TourGoTo(int page) {
+    if (m_tourPages.empty()) return;
+    m_tour = std::clamp(page, 0, static_cast<int>(m_tourPages.size()) - 1);
+    m_tourStart = GetTickCount64();
+}
+
+void SettingsController::EndTour() {
+    m_tour = -1;
+    m_tourPages.clear();
+    m_spokenPage.clear();
+}
+
+double SettingsController::TourSeconds() const {
+    if (m_tourTime >= 0.0) return m_tourTime;
+    return static_cast<double>(GetTickCount64() - m_tourStart) / 1000.0;
+}
+
+bool SettingsController::TourStill() const {
+    const std::wstring& mode = ConfigManager::Instance().GetConfig().reduceMotion;   // system / on / off
+    if (mode == L"on") return true;
+    if (mode == L"off") return false;
+    BOOL animations = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations) return true;   // "Animation effects" off
+    return false;
+}
+
+bool SettingsController::Animating() const {
+    if (m_tour < 0 || m_tourTime >= 0.0 || TourStill()) return false;
+    return TourSeconds() < 30.0;   // then it rests on the finished picture
+}
+
+SettingsController::Result SettingsController::OnTourKey(UINT vk, bool shift) {
+    const int last = static_cast<int>(m_tourPages.size()) - 1;
+    auto next = [&]() {
+        if (m_tour < last) TourGoTo(m_tour + 1);
+        else EndTour();   // on to the welcome's steps, or back to Settings
+    };
+    switch (vk) {
+        case VK_RETURN: case VK_SPACE: case VK_RIGHT: case VK_NEXT: case VK_DOWN: next(); break;
+        case VK_TAB: if (shift) TourGoTo(m_tour - 1); else next(); break;
+        case VK_LEFT: case VK_BACK: case VK_PRIOR: case VK_UP: TourGoTo(m_tour - 1); break;
+        case VK_HOME: TourGoTo(0); break;
+        case VK_END: TourGoTo(last); break;
+        case VK_ESCAPE: EndTour(); break;   // skipping the tour never skips the welcome's choices
+        default: break;
+    }
+    return Result::Handled;
 }
 
 namespace {
@@ -248,6 +303,7 @@ int SettingsController::TabCount() const { return m_welcome ? kWelcomeCount : kT
 
 void SettingsController::Open(Services services) {
     m_services = std::move(services);
+    m_tour = -1;
     m_welcome = false;
     m_tab = 0;
     m_selected = 0;
@@ -255,6 +311,8 @@ void SettingsController::Open(Services services) {
     m_inEditor = false;
     m_editingText = false;
     m_capturing = false;
+    m_aiSub = -1;
+    EndSearch();
     m_toast.clear();
     m_rows = BuildRows();
     NormalizeSelection(1);
@@ -266,6 +324,8 @@ void SettingsController::Close() {
     m_paddleCapture = 0;
     m_macroEditing = false;
     m_layoutPreview = false;
+    m_picking = false;
+    m_pickApply = nullptr;
     Engine::PadEngine::SetLiveUpdates(false);
     m_padLive = 0;
     m_editingText = false;
@@ -294,6 +354,9 @@ void SettingsController::SetTab(int tab) {
         return;
     }
     m_tab = Wrap(tab, 0, kTabCount);
+    m_aiSub = -1;
+    m_resetPageUntil = 0;
+    m_clearClipUntil = 0;
     Engine::PadEngine::SetLiveUpdates(m_tab == kTabController);   // the button test row follows the controller
     if (m_tab != kTabController) m_padLive = 0;
     m_selected = 0;
@@ -334,8 +397,11 @@ void SettingsController::NormalizeSelection(int direction) {
 void SettingsController::EnsureVisible(float layoutHeight) {
     m_lastLayoutHeight = layoutHeight;
     float viewH = SettingsLayout::ViewHeight(layoutHeight);
+    // Follow the selection only when it changed, or when something else (a tab switch, a rebuild) reset the scroll.
+    // Otherwise this runs on every redraw and would undo the mouse wheel as soon as the selected row left the view.
+    const bool follow = m_selected != m_ensuredSelected || m_scroll != m_ensuredScroll;
     float top = 0;
-    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
+    for (int i = 0; follow && i < static_cast<int>(m_rows.size()); ++i) {
         float h = SettingsLayout::RowHeight(m_rows[i]);
         if (i == m_selected) {
             if (top < m_scroll) m_scroll = top - 6.0f;
@@ -346,21 +412,32 @@ void SettingsController::EnsureVisible(float layoutHeight) {
     }
     float maxScroll = std::max(0.0f, SettingsLayout::ContentHeight(m_rows) - viewH);
     m_scroll = std::clamp(m_scroll, 0.0f, maxScroll);
+    m_ensuredSelected = m_selected;
+    m_ensuredScroll = m_scroll;
 }
 
 // ---- Rows -------------------------------------------------------------------------------------
 
 std::vector<SettingsRow> SettingsController::BuildRows() {
+    if (m_picking) return BuildPicker();
     if (m_inEditor) return BuildEditor();
     if (m_macroEditing) return BuildMacroEditor();
     if (m_layoutPreview) return BuildLayoutPreview();
     if (m_welcome) return BuildWelcome();
+    if (m_searching) return BuildSearchResults();
     switch (m_tab) {
-        case 0: return BuildGeneral();
-        case 1: return BuildSearch();
-        case 2: return BuildAi();
-        case 3: return BuildHotkeys();
+        case kTabGeneral: return BuildGeneral();
+        case kTabAppearance: return BuildAppearance();
+        case kTabSearch: return BuildSearch();
+        case kTabHotkeys: return BuildHotkeys();
+        case kTabAi: return BuildAi();
+        case kTabClipboard: return BuildClipboard();
+        case kTabSnippets: return BuildSnippets();
+        case kTabWriting: return BuildWriting();
+        case kTabWindows: return BuildWindows();
+        case kTabScreen: return BuildScreen();
         case kTabController: return BuildController();
+        case kTabWheel: return BuildWheel();
         default: return BuildAbout();
     }
 }
@@ -368,93 +445,90 @@ std::vector<SettingsRow> SettingsController::BuildRows() {
 std::vector<SettingsRow> SettingsController::BuildGeneral() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
     std::vector<SettingsRow> rows;
-    rows.push_back(Row(RowKind::Header, 0, L"Appearance"));
-    SettingsRow theme = Row(RowKind::Choice, kTheme, L"Theme", Capitalised(kThemes[std::max(0, IndexOf(kThemes, cfg.theme))]),
-                            L"System follows your Windows light / dark setting");
-    for (const wchar_t* t : kThemes) theme.options.push_back(Capitalised(t));
-    theme.optionIndex = std::max(0, IndexOf(kThemes, cfg.theme));
-    rows.push_back(std::move(theme));
-    rows.push_back(ToggleRow(kGlass, L"Frosted glass", cfg.glassBackground,
-                             L"Windows blurs what is behind the window"));
-    rows.push_back(Row(RowKind::Number, kWidth, L"Window width", std::to_wstring(cfg.windowWidth)));
-    rows.push_back(Row(RowKind::Number, kHeight, L"Largest window height", std::to_wstring(cfg.windowHeight), L"How tall the results list may grow"));
-
-    rows.push_back(ToggleRow(kGpuRender, L"Draw with the GPU", cfg.gpuRendering,
-                             L"Looks identical. Off keeps Wincast at about 12 MB; on adds ~45 MB for the graphics driver"));
-
-    rows.push_back(Row(RowKind::Header, 0, L"Opening Wincast"));
-    rows.push_back(Row(RowKind::Choice, kActivation, L"Open with", cfg.activationKey,
-                       L"Win = tap the Windows key; the others are normal shortcuts"));
+    rows.push_back(HeaderRow(L"Opening Wincast"));
+    {
+        SettingsRow open = Row(RowKind::Choice, kActivation, L"Open with", cfg.activationKey,
+                               L"Win = tap the Windows key; the others are normal shortcuts");
+        open.resettable = cfg.activationKey != AppConfig{}.activationKey;
+        rows.push_back(std::move(open));
+    }
     if (!Util::IsPortable()) {
         if (m_autostart < 0) m_autostart = AutostartCode();   // asked once per session, in a helper process
         rows.push_back(ToggleRow(kWelcomeStartup, L"Start with Windows", m_autostart == 1,
                                  AutostartHint(m_autostart, L"Waits quietly in the background from when you sign in")));
     }
-    rows.push_back(ToggleRow(kSnapKeys, L"Window snapping shortcuts", cfg.enableWindowHotkeys, L"Alt+Win+←  →  ↑  ↓ and Alt+Win+C"));
-    rows.push_back(ToggleRow(kGameMode, L"Game mode", cfg.gameMode, L"Leaves the Windows key alone while a full-screen game or presentation is running"));
-    rows.push_back(ToggleRow(kTrayIcon, L"Icon in the notification area", cfg.trayIcon,
-                             L"Open Wincast, pause its shortcuts, send feedback or quit from the taskbar corner"));
-    rows.push_back(ToggleRow(kSnippets, L"Text snippets", cfg.snippetsEnabled,
-                             L"Type :date, :time or :now anywhere to expand it (add your own in the settings file). While on, Wincast watches for triggers: never stored, never in terminals or password boxes"));
+    rows.push_back(SchemaRowFor("open_on_screen"));
+    rows.push_back(SchemaRowFor("fresh_after_seconds"));
+    rows.push_back(SchemaRowFor("escape_behavior"));
 
-    const auto& clipStatus = Hotkey::HotkeyManager::Instance().ClipboardStatus();
-    rows.push_back(ToggleRow(kClipboard, L"Clipboard history", cfg.clipboardHistory,
-                             !clipStatus.message.empty() ? clipStatus.message
-                             : L"Type “clip” or press " + (cfg.clipboardHotkey.empty() ? std::wstring(L"your shortcut") : cfg.clipboardHotkey) +
-                                   L". Text and files you copy, encrypted on this PC; password managers' copies are skipped"));
-
-    rows.push_back(Row(RowKind::Header, 0, L"Writing tools"));
-    const auto& writingStatus = Hotkey::HotkeyManager::Instance().WritingStatus();
-    SettingsRow writing = Row(RowKind::Choice, kWritingKey, L"Writing tools shortcut", cfg.writingHotkey.empty() ? std::wstring(L"Off") : cfg.writingHotkey,
-                              !writingStatus.message.empty() ? writingStatus.message
-                                                             : std::wstring(L"Select text in any app, press it, then rewrite, summarize or translate it"));
-    if (!writingStatus.message.empty()) writing.tone = writingStatus.registered ? 2 : 3;
-    rows.push_back(std::move(writing));
-
-    const auto& jumpStatus = Hotkey::HotkeyManager::Instance().FolderJumpStatus();
-    SettingsRow jump = Row(RowKind::Choice, kFolderJumpKey, L"Folder jump shortcut", cfg.folderJumpHotkey.empty() ? std::wstring(L"Off") : cfg.folderJumpHotkey,
-                           !jumpStatus.message.empty() ? jumpStatus.message
-                                                       : std::wstring(L"In an Open or Save dialog: jump to a folder you have open in File Explorer"));
-    if (!jumpStatus.message.empty()) jump.tone = jumpStatus.registered ? 2 : 3;
-    rows.push_back(std::move(jump));
-
-    const auto& ocrStatus = Hotkey::HotkeyManager::Instance().OcrStatus();
-    SettingsRow ocr = Row(RowKind::Choice, kOcrKey, L"Read text on screen", cfg.ocrHotkey.empty() ? std::wstring(L"Off") : cfg.ocrHotkey,
-                          !ocrStatus.message.empty() ? ocrStatus.message
-                                                     : std::wstring(L"Drag a rectangle over any text (an image, a video, an app) and copy, translate or explain it"));
-    if (!ocrStatus.message.empty()) ocr.tone = ocrStatus.registered ? 2 : 3;
-    rows.push_back(std::move(ocr));
+    rows.push_back(HeaderRow(L"In the background"));
+    rows.push_back(SchemaRowFor("tray_icon"));
+    rows.push_back(SchemaRowFor("game_mode"));
+    for (auto& r : ResetPageRows()) rows.push_back(std::move(r));
     return rows;
 }
 
 std::vector<SettingsRow> SettingsController::BuildSearch() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
+    auto join = [](const std::vector<std::wstring>& v) { std::wstring j; for (const auto& x : v) j += (j.empty() ? L"" : L", ") + x; return j; };
     std::vector<SettingsRow> rows;
-    rows.push_back(Row(RowKind::Header, 0, L"Results"));
+    rows.push_back(HeaderRow(L"Results"));
     rows.push_back(Row(RowKind::Number, kMaxResults, L"Maximum results", std::to_wstring(cfg.maxResults)));
-
+    rows.push_back(SchemaRowFor("files_first"));
     std::wstring engineName = L"Custom";
     for (const auto& [prefix, e] : ConfigManager::Instance().GetWebEngines()) {
         if (e.urlTemplate == cfg.defaultSearchEngine) { engineName = e.name; break; }
     }
-    rows.push_back(Row(RowKind::Choice, kDefaultEngine, L"Web search engine", engineName, L"Used by “Search the web” at the bottom of the results"));
+    rows.push_back(Row(RowKind::Choice, kDefaultEngine, L"Web search engine", engineName, L"Used by \u201CSearch the web\u201D at the bottom of the results"));
 
-    rows.push_back(Row(RowKind::Header, 0, L"File index"));
+    rows.push_back(HeaderRow(L"Show in results"));
+    for (const char* k : { "search_apps", "search_files", "search_calculator", "search_currency", "search_settings_pages", "search_system_commands" })
+        rows.push_back(SchemaRowFor(k));
+
+    rows.push_back(HeaderRow(L"When nothing matches"));
+    {
+        std::vector<std::wstring> names;
+        for (const auto& f : cfg.fallbackActions) names.push_back(f == L"web" ? L"Search the web" : f == L"ai" ? L"Ask the AI" : L"Find files");
+        rows.push_back(Row(RowKind::Text, kFallbacks, L"Offer", names.empty() ? std::wstring(L"Nothing") : join(names),
+                           L"In this order. Type any of: web, ai, files (separated by commas)"));
+    }
+
+    rows.push_back(HeaderRow(L"Calculator and currency"));
+    rows.push_back(SchemaRowFor("calc_decimals"));
+    rows.push_back(SchemaRowFor("home_currency"));
+
+    rows.push_back(HeaderRow(L"Web prefixes", kWebEngineAdd));
+    {
+        int i = 0;
+        for (const auto& [prefix, e] : ConfigManager::Instance().GetWebEngines()) {
+            if (i >= 100) break;
+            rows.push_back(Row(RowKind::Text, kWebEngineBase + i, prefix, e.name, L"\u201C" + prefix + L" words\u201D searches " + e.name + L" \u00B7 Del removes"));
+            ++i;
+        }
+    }
+    rows.push_back(Row(RowKind::Text, kWebEngineAdd, L"Add a prefix", L"", L"The prefix, a space, then the address with {query}:  yt https://youtube.com/results?search_query={query}"));
+
+    rows.push_back(HeaderRow(L"File index"));
     rows.push_back(Row(RowKind::Number, kDepth, L"Folder depth", std::to_wstring(cfg.indexDepth), L"How deep to look inside Documents, Downloads, Desktop..."));
+    rows.push_back(Row(RowKind::Text, kIndexExcludes, L"Leave out", cfg.indexExcludes.empty() ? std::wstring(L"Nothing") : join(cfg.indexExcludes),
+                       L"Folder names and patterns never indexed, separated by commas: node_modules, .git, *.tmp"));
     rows.push_back(ToggleRow(kEverything, L"Search the whole drive with Everything", cfg.enableEverythingIPC,
                              L"Uses Everything (voidtools) when it is running; nothing else to install"));
     rows.push_back(ToggleRow(kWinSearch, L"Use Windows Search for files", cfg.enableWindowsSearch,
-                             L"Whole-PC file names without Everything, plus “find <words>” to search inside documents"));
+                             L"Whole-PC file names without Everything, plus \u201Cfind <words>\u201D to search inside documents"));
     rows.push_back(Row(RowKind::Button, kRebuild, L"Rebuild the index now", L"Rebuild"));
 
-    rows.push_back(Row(RowKind::Header, 0, L"Learning"));
+    rows.push_back(HeaderRow(L"History and learning"));
+    rows.push_back(SchemaRowFor("search_history"));
+    rows.push_back(Row(RowKind::Button, kClearHistory, L"Clear search history", L"Clear", L"What \u2191 brings back in an empty box"));
     SettingsRow forget = Row(RowKind::Button, kForget, L"Forget learned searches", L"Clear", L"Resets which results Wincast puts first for you");
     forget.tone = 3;
     rows.push_back(forget);
+    for (auto& r : ResetPageRows()) rows.push_back(std::move(r));
     return rows;
 }
 
-std::vector<SettingsRow> SettingsController::BuildAi() {
+std::vector<SettingsRow> SettingsController::BuildAiAll() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
     auto& ollama = Engine::OllamaClient::Instance();
     std::vector<SettingsRow> rows;
@@ -532,6 +606,21 @@ std::vector<SettingsRow> SettingsController::BuildAi() {
     rows.push_back(Row(RowKind::Button, kMcpCopy, L"Use Wincast's tools in other AI apps", L"Copy setup",
                        L"Copies the MCP server entry for Claude Code, Claude Desktop, Codex, Gemini CLI, Cursor, Goose… The same safety rules apply"));
 
+    rows.push_back(HeaderRow(L"Safety"));
+    {
+        auto list = [](const std::vector<std::wstring>& v) { std::wstring j; for (const auto& x : v) j += (j.empty() ? L"" : L", ") + x; return j; };
+        SettingsRow allow = Row(RowKind::Text, kAiAlwaysAllow, L"Never ask before", cfg.aiAlwaysAllow.empty() ? std::wstring(L"Nothing extra") : list(cfg.aiAlwaysAllow),
+                                L"Tool names, separated by commas (e.g. type_text, press_keys). Deleting, sending and the hard limits still apply");
+        allow.enabled = cfg.enableAiActions;
+        rows.push_back(std::move(allow));
+        SettingsRow blocked = Row(RowKind::Text, kAiBlocked, L"Never touch", cfg.aiBlocked.empty() ? std::wstring(L"Nothing") : list(cfg.aiBlocked),
+                                  L"Apps (exe names) and sites (domains) the AI never uses or reads, separated by commas: keepass, mybank.com");
+        blocked.enabled = cfg.enableAiActions;
+        rows.push_back(std::move(blocked));
+    }
+    rows.push_back(SchemaRowFor("ai_step_detail"));
+    rows.push_back(SchemaRowFor("ai_notify_done"));
+
     // ---- Connectors: other apps' tools for Wincast's AI
     rows.push_back(Row(RowKind::Header, 0, L"Connectors"));
     const auto servers = Engine::McpClient::Servers();
@@ -580,9 +669,54 @@ std::vector<SettingsRow> SettingsController::BuildAi() {
     cmd.enabled = cfg.enableAiActions;
     rows.push_back(std::move(cmd));
 
+    // ---- Projects: folders the AI works in like a developer
+    rows.push_back(Row(RowKind::Header, 0, L"Projects"));
+    if (cfg.aiProjects.empty())
+        rows.push_back(Row(RowKind::Note, 0, L"Add a folder and the AI works in it like a developer: reads and searches it, edits files, builds and "
+                                             L"tests. Every change is saved first, so \u201Cundo\u201D puts a whole task back."));
+    for (size_t i = 0; i < cfg.aiProjects.size() && i < 50; ++i) {
+        const auto& pr = cfg.aiProjects[i];
+        const bool exists = GetFileAttributesW(pr.path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        SettingsRow r = Row(RowKind::Choice, kProjectBase + static_cast<int>(i), std::filesystem::path(pr.path).filename().wstring(),
+                            pr.commands ? L"Commands" : L"Edit only",
+                            (exists ? pr.path : L"Not found: " + pr.path) + L" \u00B7 Del removes it");
+        if (!exists) r.tone = 3;
+        r.options = { L"Commands", L"Edit only" };
+        r.optionIndex = pr.commands ? 0 : 1;
+        r.enabled = cfg.enableAiActions;
+        rows.push_back(std::move(r));
+    }
+    SettingsRow addProject = Row(RowKind::Text, kProjectAdd, L"Add a project folder", L"",
+                                 L"Paste the folder's path, e.g. C:\\Users\\you\\code\\my-site");
+    addProject.enabled = cfg.enableAiActions;
+    rows.push_back(std::move(addProject));
+    {
+        std::wstring open;
+        if (m_services.previousWindow) open = Engine::FolderJump::FolderOfWindow(m_services.previousWindow());
+        SettingsRow fromExplorer = Row(RowKind::Button, kProjectExplorer, L"Add the folder open in File Explorer", L"Add",
+                                       open.empty() ? std::wstring(L"Open the folder in File Explorer, then open Wincast from there") : open);
+        fromExplorer.enabled = cfg.enableAiActions && !open.empty();
+        rows.push_back(std::move(fromExplorer));
+    }
+    const int modeIndex = std::max(0, IndexOf(kProjectModeIds, cfg.aiProjectMode));
+    SettingsRow mode = Row(RowKind::Choice, kProjectMode, L"When the AI works in a project", kProjectModeNames[modeIndex], kProjectModeHints[modeIndex]);
+    for (const wchar_t* n : kProjectModeNames) mode.options.push_back(n);
+    mode.optionIndex = modeIndex;
+    mode.enabled = cfg.enableAiActions;
+    rows.push_back(std::move(mode));
+
+    rows.push_back(HeaderRow(L"About you"));
+    rows.push_back(Row(RowKind::Text, kAiAboutMe, L"About you", cfg.aiAboutMe.empty() ? std::wstring(L"Not set") : cfg.aiAboutMe,
+                       L"Told to the AI in every chat: your name, work, the language you prefer. Kept in the settings file on this PC"));
+    rows.push_back(SchemaRowFor("ai_memory"));
+    rows.push_back(Row(RowKind::Button, kOpenMemory, L"What it remembers", L"Open", L"A text file on this PC: edit or empty it any time"));
+    rows.push_back(HeaderRow(L"Answers"));
+    rows.push_back(SchemaRowFor("ai_answer_length"));
+    rows.push_back(SchemaRowFor("ai_creativity"));
+
     rows.push_back(Row(RowKind::Header, 0, L"Chats"));
-    rows.push_back(ToggleRow(kSaveChats, L"Save chats", cfg.aiSaveChats,
-                             L"Kept on this PC so you can continue them later. Type /ai to see them"));
+    rows.push_back(SchemaRowFor("ai_save_chats"));
+    for (const char* k : { "ai_chat_retention_days", "ai_fresh_chat_minutes", "chat_text_size" }) rows.push_back(SchemaRowFor(k));
     const int saved = Engine::ChatStore::Count();
     const bool confirming = saved > 0 && GetTickCount64() < m_clearChatsUntil;
     SettingsRow clear = Row(RowKind::Button, kClearChats, L"Delete all saved chats", L"Delete",
@@ -630,12 +764,29 @@ std::vector<SettingsRow> SettingsController::BuildAi() {
 std::vector<SettingsRow> SettingsController::BuildHotkeys() {
     const auto& cfg = ConfigManager::Instance().GetConfig();
     const auto& statuses = Hotkey::HotkeyManager::Instance().Statuses();
+    const AppConfig defaults{};
     std::vector<SettingsRow> rows;
 
     rows.push_back(Row(RowKind::Note, 0, L"Your shortcuts work anywhere in Windows while Wincast is running - no need to open the bar first.",
-                       L"Del removes the selected shortcut."));
-    rows.push_back(Row(RowKind::Header, 0, L"Your shortcuts"));
-    for (size_t i = 0; i < cfg.hotkeys.size(); ++i) {
+                       L"Del removes the selected shortcut. Backspace puts a built-in one back."));
+    rows.push_back(HeaderRow(L"Built-in shortcuts"));
+    {
+        auto& hk = Hotkey::HotkeyManager::Instance();
+        auto chord = [&](int id, const wchar_t* label, const std::wstring& value, const std::wstring& def, const Hotkey::BindingStatus& st, const wchar_t* about) {
+            SettingsRow r = Row(RowKind::Choice, id, label, value.empty() ? std::wstring(L"Off") : value, !st.message.empty() ? st.message : std::wstring(about));
+            if (!st.message.empty()) r.tone = st.registered ? 2 : 3;
+            r.resettable = value != def;
+            rows.push_back(std::move(r));
+        };
+        chord(kWritingKey, L"Writing tools", cfg.writingHotkey, defaults.writingHotkey, hk.WritingStatus(), L"Select text in any app, then rewrite, fix or translate it");
+        chord(kOcrKey, L"Read text on screen", cfg.ocrHotkey, defaults.ocrHotkey, hk.OcrStatus(), L"Drag over any text and copy, translate or explain it");
+        chord(kClipKey, L"Clipboard history", cfg.clipboardHotkey, defaults.clipboardHotkey, hk.ClipboardStatus(), L"Everything you copied, from any app");
+        chord(kFolderJumpKey, L"Folder jump", cfg.folderJumpHotkey, defaults.folderJumpHotkey, hk.FolderJumpStatus(),
+              L"In an Open or Save dialog: jump to a folder you have open in File Explorer");
+    }
+
+    rows.push_back(HeaderRow(L"Your shortcuts", kAddHotkey));
+    for (size_t i = 0; i < cfg.hotkeys.size() && i < 999; ++i) {
         const HotkeyBinding& b = cfg.hotkeys[i];
         SettingsRow r = Row(RowKind::Hotkey, kHotkeyBase + static_cast<int>(i), DescribeBinding(b), b.keys);
         if (i < statuses.size()) {
@@ -647,26 +798,55 @@ std::vector<SettingsRow> SettingsController::BuildHotkeys() {
         }
         rows.push_back(std::move(r));
     }
-    if (cfg.hotkeys.empty()) rows.push_back(Row(RowKind::Note, 0, L"No shortcuts yet. Add one, for example Ctrl+Shift+W to open WhatsApp."));
+    if (cfg.hotkeys.empty())
+        rows.push_back(EmptyRow(static_cast<wchar_t>(0xE765), L"No shortcuts of your own yet", L"Add one, for example Ctrl+Shift+W to open WhatsApp from anywhere"));
     rows.push_back(Row(RowKind::AddHotkey, kAddHotkey, L"+  Add a shortcut"));
+
+    rows.push_back(HeaderRow(L"Aliases", kAliasAdd));
+    if (cfg.aliases.empty())
+        rows.push_back(EmptyRow(static_cast<wchar_t>(0xE8AC), L"No aliases yet", L"A short word that finds something first: type ps and Photoshop is the top result"));
+    for (size_t i = 0; i < cfg.aliases.size() && i < 200; ++i)
+        rows.push_back(Row(RowKind::Text, kAliasBase + static_cast<int>(i), cfg.aliases[i].alias, cfg.aliases[i].target, L"Enter edits \u00B7 Del removes"));
+    rows.push_back(Row(RowKind::Text, kAliasAdd, L"Add an alias", L"", L"The alias, a space, then what it finds:  ps photoshop"));
     return rows;
 }
 
 std::vector<SettingsRow> SettingsController::BuildAbout() {
     std::vector<SettingsRow> rows;
-    rows.push_back(Row(RowKind::Header, 0, L"Wincast " WINCAST_VERSION_STRING));
-    rows.push_back(Row(RowKind::Note, 0, L"A fast keyboard launcher: apps, files, maths, currency, web, window snapping and an AI assistant (on this PC with Ollama, or a cloud provider you choose)."));
-    rows.push_back(Row(RowKind::Header, 0, L"Help and feedback"));
+    SettingsRow hero = HeroRow(0, L"Wincast", L"A fast keyboard launcher for Windows: apps, files, maths, currency, web, window snapping and an AI that can use your PC");
+    hero.value = L"Version " WINCAST_VERSION_STRING;
+    rows.push_back(std::move(hero));
+
+    rows.push_back(HeaderRow(L"Health"));
+    {
+        const auto problems = SettingsHealthProblems();
+        std::wstring text;
+        for (const auto& p : problems) text += (text.empty() ? L"" : L" \u00B7 ") + p;
+        SettingsRow health = Row(RowKind::Button, kHealth, problems.empty() ? L"All checks passed" : L"Needs a look", L"Check again",
+                                 problems.empty() ? std::wstring(L"Shortcuts, screen text, the AI's key and your themes are all fine") : text);
+        health.tone = problems.empty() ? 1 : 2;
+        rows.push_back(std::move(health));
+    }
+    rows.push_back(Row(RowKind::Button, kUpdates, L"Updates", L"Check",
+                       Util::IsPackaged() ? L"The Microsoft Store keeps Wincast up to date" : L"Opens the download page with the newest version"));
+    rows.push_back(Row(RowKind::Button, kWhatsNew, L"What's new", L"Open", L"Everything that changed in each version"));
+    rows.push_back(Row(RowKind::Button, kTour, L"Take the tour", L"Start", L"A short animated look at what Wincast does, with your shortcuts"));
+
+    rows.push_back(HeaderRow(L"Your settings"));
+    rows.push_back(Row(RowKind::Button, kExport, L"Export settings", L"Export", L"Saves them to a file in Documents for another PC. API keys are never in it"));
+    rows.push_back(Row(RowKind::Button, kImport, L"Import settings", L"Import", L"Replaces these settings with a file you exported"));
+    rows.push_back(Row(RowKind::Button, kOpenConfig, L"Settings file", L"Open", ConfigManager::Instance().GetConfigFilePath()));
+    rows.push_back(Row(RowKind::Button, kReload, L"Reload settings file", L"Reload", L"Use this after editing config.json by hand"));
+
+    rows.push_back(HeaderRow(L"Help and feedback"));
     rows.push_back(Row(RowKind::Button, kSendFeedback, L"Send feedback or report a bug", L"Write",
                        Engine::Feedback::Available() ? L"You see exactly what's included before anything is sent"
                                                      : L"Opens the support page on the Wincast website"));
     rows.push_back(Row(RowKind::Button, kWebsite, L"Website and help", L"Open", WINCAST_WEBSITE_URL));
     rows.push_back(Row(RowKind::Button, kPrivacy, L"Privacy policy", L"Open", L"Wincast collects nothing; what leaves your PC and when"));
     rows.push_back(Row(RowKind::Button, kLicenses, L"License and notices", L"Open", L"Free software under the GNU GPL version 3"));
-    rows.push_back(Row(RowKind::Header, 0, L"Files"));
-    rows.push_back(Row(RowKind::Button, kOpenConfig, L"Settings file", L"Open", ConfigManager::Instance().GetConfigFilePath()));
+    rows.push_back(HeaderRow(L"Files"));
     rows.push_back(Row(RowKind::Button, kOpenData, L"Learned history and rates", L"Open folder", Util::GetDataDir()));
-    rows.push_back(Row(RowKind::Button, kReload, L"Reload settings file", L"Reload", L"Use this after editing config.json by hand"));
     rows.push_back(Row(RowKind::Button, kOpenLogs, L"Wincast's own log", L"Open folder",
                        L"Events and error codes for bug reports; never what you type, copy or ask"));
     return rows;
@@ -730,14 +910,49 @@ std::vector<SettingsRow> SettingsController::BuildEditor() {
 
 // ---- Model for drawing ------------------------------------------------------------------------
 
-SettingsViewModel SettingsController::BuildModel(bool showCursor, float layoutHeight) {
+void SettingsController::MeasureRows(float width, bool tabs) {
+    const auto& measure = SettingsLayout::Measure();
+    if (width <= 0.0f || !measure.fn) return;
+    m_contentWidth = width - 16.0f - (tabs ? SettingsLayout::kSidebarW + 16.0f : 20.0f);
+    for (auto& r : m_rows) r.lines = measure.fn(measure.ctx, r, m_contentWidth);
+}
+
+SettingsViewModel SettingsController::BuildModel(bool showCursor, float layoutHeight, float width) {
     SettingsViewModel vm;
+    if (m_tour >= 0 && m_tour < static_cast<int>(m_tourPages.size())) {
+        const Tour::Page& page = m_tourPages[static_cast<size_t>(m_tour)];
+        vm.title = L"Welcome to Wincast";
+        vm.showTabs = false;
+        vm.tour.active = true;
+        vm.tour.scene = static_cast<int>(page.scene);
+        vm.tour.page = m_tour;
+        vm.tour.count = static_cast<int>(m_tourPages.size());
+        vm.tour.t = TourSeconds();
+        vm.tour.still = TourStill() || (m_tourTime < 0.0 && vm.tour.t >= 30.0);
+        vm.tour.title = page.title;
+        vm.tour.body = page.body;
+        vm.tour.keys = page.keys;
+        return vm;
+    }
+    MeasureRows(width, m_welcome || !(m_picking || m_layoutPreview || m_macroEditing || m_inEditor));
     if (m_welcome) {
         vm.title = L"Welcome to Wincast";
         vm.page = kWelcomePages[std::clamp(m_tab, 0, kWelcomeCount - 1)];
         for (const wchar_t* t : kWelcomeSteps) vm.tabs.push_back(t);
         vm.tab = m_tab;
         vm.showTabs = true;
+        vm.rows = m_rows;
+        vm.selected = m_selected;
+        EnsureVisible(layoutHeight);
+        vm.scroll = m_scroll;
+        vm.input = &m_text;
+        vm.showCursor = showCursor;
+        return vm;
+    }
+    if (m_picking) {
+        vm.title = L"Choose an action";
+        vm.page = m_pickTitle;
+        vm.showTabs = false;
         vm.rows = m_rows;
         vm.selected = m_selected;
         EnsureVisible(layoutHeight);
@@ -774,11 +989,31 @@ SettingsViewModel SettingsController::BuildModel(bool showCursor, float layoutHe
     vm.title = m_inEditor ? L"Shortcut" : L"Wincast Settings";
     vm.page = m_inEditor ? std::wstring(L"Shortcut") : std::wstring(kTabNames[std::clamp(m_tab, 0, kTabCount - 1)]);
     for (const wchar_t* t : kTabNames) vm.tabs.push_back(t);
+    for (const wchar_t* g : kTabGroups) vm.tabGroups.push_back(g);
     vm.tab = m_tab;
     vm.showTabs = !m_inEditor;
+    vm.showSearch = !m_inEditor;
+    vm.searching = m_searching;
+    vm.searchText = m_search;
+    if (m_searching) {
+        vm.page = m_search.empty() ? std::wstring(L"Search") : L"Results for \u201C" + m_search + L"\u201D";
+        vm.tab = -1;
+    } else if (!m_inEditor && m_tab == kTabAi && m_aiSub >= 0) {
+        vm.parent = L"AI";
+        vm.page = AiSectionTitle(m_aiSub);
+    }
     const bool listChanged = g_cloudModelsChanged.exchange(false) | g_connectorsChanged.exchange(false);
-    if (listChanged && !m_inEditor && m_tab == kTabAi && !m_editingText) m_rows = BuildRows();
+    if (listChanged && !m_inEditor && !m_searching && m_tab == kTabAi && !m_editingText) {
+        m_rows = BuildRows();
+        MeasureRows(width, true);
+    }
     vm.rows = m_rows;
+    if (m_tab == kTabWheel && !m_inEditor) {
+        // the preview lights up the slice whose row is selected
+        const int sel = m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) ? m_rows[static_cast<size_t>(m_selected)].id - kWheelSliceBase : -1;
+        for (auto& r : vm.rows)
+            if (r.kind == RowKind::Preview) r.optionIndex = sel >= 0 && sel < static_cast<int>(r.options.size()) ? sel : -1;
+    }
     vm.selected = m_selected;
     EnsureVisible(layoutHeight);
     vm.scroll = m_scroll;
@@ -798,22 +1033,51 @@ SettingsViewModel SettingsController::BuildModel(bool showCursor, float layoutHe
 std::vector<FooterPill> SettingsController::Pills() const {
     if (m_capturing) return { { L"Esc", L"Cancel" } };
     if (m_editingText) return { { L"↵", L"Done" }, { L"Esc", L"Cancel" } };
+    if (m_tour >= 0) {
+        const bool last = m_tour + 1 >= static_cast<int>(m_tourPages.size());
+        std::vector<FooterPill> pills;
+        if (m_tour > 0) pills.push_back({ L"←", L"Back" });
+        pills.push_back({ L"↵", !last ? L"Next" : m_tourReplay ? L"Done" : L"Set up" });
+        pills.push_back({ L"Esc", m_tourReplay ? L"Close tour" : L"Skip tour" });
+        return pills;
+    }
     if (m_welcome) return { { L"↵", L"Choose" }, { L"Tab", m_tab < kWelcomeCount - 1 ? L"Next step" : L"Back to start" }, { L"Esc", L"Skip" } };
+    if (m_picking) return { { L"Type", L"Search" }, { L"↵", L"Choose" }, { L"Esc", m_pickFilter.empty() ? L"Back" : L"Clear" } };
+    if (m_searching) return { { L"Type", L"Search" }, { L"↵", L"Go to" }, { L"Esc", L"Close search" } };
     std::vector<FooterPill> pills;
-    pills.push_back({ L"←→", L"Change" });
+    const SettingsRow* sel = m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) ? &m_rows[static_cast<size_t>(m_selected)] : nullptr;
+    if (sel && sel->kind == RowKind::Link) pills.push_back({ L"↵", L"Open" });
+    else pills.push_back({ L"←→", L"Change" });
+    if (sel && sel->resettable) pills.push_back({ L"⌫", L"Reset" });
+    const bool onListItem = sel && ((sel->id >= kSnippetBase && sel->id < kSnippetBase + 200) || (sel->id >= kWritingCmdBase && sel->id < kWritingCmdBase + 100) ||
+                                    (sel->id >= kAliasBase && sel->id < kAliasBase + 200) || (sel->id >= kWebEngineBase && sel->id < kWebEngineBase + 100));
+    if (onListItem) pills.push_back({ L"Del", L"Remove" });
     const bool onConnector = !m_inEditor && m_tab == kTabAi && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
                              m_rows[m_selected].id >= kMcpBase && m_rows[m_selected].id < kMcpBase + 100;
-    if (onConnector) pills.push_back({ L"Del", L"Remove" });
-    if (!m_inEditor && !m_macroEditing && !m_layoutPreview) pills.push_back({ L"Tab", L"Section" });
-    pills.push_back({ L"Esc", m_inEditor || m_macroEditing || m_layoutPreview ? L"Back" : L"Close" });
+    const bool onProject = !m_inEditor && m_tab == kTabAi && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
+                           m_rows[m_selected].id >= kProjectBase && m_rows[m_selected].id < kProjectBase + 50;
+    if (onConnector || onProject) pills.push_back({ L"Del", L"Remove" });
+    if (!m_inEditor && !m_macroEditing && !m_layoutPreview && pills.size() < 3) pills.push_back({ L"Tab", L"Section" });
+    const bool sub = !m_inEditor && m_tab == kTabAi && m_aiSub >= 0;
+    pills.push_back({ L"Esc", m_inEditor || m_macroEditing || m_layoutPreview || sub ? L"Back" : L"Close" });
     return pills;
 }
 
 std::wstring SettingsController::AccessibleText() {
+    if (m_tour >= 0 && m_tour < static_cast<int>(m_tourPages.size())) {
+        const Tour::Page& page = m_tourPages[static_cast<size_t>(m_tour)];
+        const std::wstring key = L"tour" + std::to_wstring(m_tour);
+        if (key == m_spokenPage) return {};
+        m_spokenPage = key;
+        return L"Wincast tour, page " + std::to_wstring(m_tour + 1) + L" of " + std::to_wstring(m_tourPages.size()) + L". " + page.title +
+               L". " + page.body;
+    }
     if (m_selected < 0 || m_selected >= static_cast<int>(m_rows.size())) return {};
     const SettingsRow& r = m_rows[m_selected];
     std::wstring page = m_inEditor ? std::wstring(L"Shortcut")
                       : m_welcome  ? std::wstring(kWelcomePages[std::clamp(m_tab, 0, kWelcomeCount - 1)])
+                      : m_searching ? std::wstring(L"Search results")
+                      : (m_tab == kTabAi && m_aiSub >= 0) ? std::wstring(L"AI, ") + AiSectionTitle(m_aiSub)
                                    : std::wstring(kTabNames[std::clamp(m_tab, 0, kTabCount - 1)]);
     std::wstring text;
     if (page != m_spokenPage) {
@@ -832,7 +1096,13 @@ std::wstring SettingsController::AccessibleText() {
 std::wstring SettingsController::StatusText() const {
     if (!m_toast.empty() && GetTickCount64() < m_toastUntil) return m_toast;
     if (m_capturing) return L"Recording…";
+    if (m_tour >= 0) return L"Tour · " + std::to_wstring(m_tour + 1) + L" of " + std::to_wstring(m_tourPages.size()) +
+                            (m_tourReplay ? L"" : L" · then four quick choices");
     if (m_welcome) return L"Step " + std::to_wstring(m_tab + 1) + L" of " + std::to_wstring(kWelcomeCount) + L" · you can change all of this later in Settings";
+    if (m_searching) {
+        if (Util::TrimW(m_search).empty()) return L"Type to search every setting";
+        return m_searchHits.empty() ? std::wstring(L"No matches") : std::to_wstring(m_searchHits.size()) + (m_searchHits.size() == 1 ? L" setting" : L" settings");
+    }
     return L"Changes are saved as you go";
 }
 
@@ -840,6 +1110,7 @@ std::wstring SettingsController::StatusText() const {
 
 SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, bool shift) {
     if (m_capturing) return OnCaptureKey(vk);
+    if (m_tour >= 0) return OnTourKey(vk, shift);
 
     if (m_editingText) {
         switch (vk) {
@@ -868,6 +1139,60 @@ SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, boo
         return Result::Handled;
     }
 
+    if (m_searching) {
+        switch (vk) {
+            case VK_ESCAPE: {
+                const int back = m_searchReturnTab;
+                EndSearch();
+                SetTab(back);
+                return Result::Handled;
+            }
+            case VK_BACK:
+                if (ctrl) m_search.clear();
+                else if (!m_search.empty()) m_search.pop_back();
+                SearchChanged();
+                return Result::Handled;
+            case VK_SPACE:              // typed into the search (OnChar), never a choice
+            case VK_TAB:
+            case VK_LEFT:
+            case VK_RIGHT:
+            case VK_DELETE:
+                return Result::Handled;
+            default: break;             // arrows, Page up/down, Home/End and Enter work as on any page
+        }
+    }
+    if (ctrl && vk == 'F' && !m_inEditor && !m_picking && !m_macroEditing && !m_layoutPreview && !m_welcome) {
+        if (!m_searching) {
+            m_searching = true;
+            m_searchReturnTab = m_tab;
+            BuildSearchIndex();
+            SearchChanged();
+        }
+        return Result::Handled;
+    }
+
+    if (m_picking) {
+        switch (vk) {
+            case VK_ESCAPE:
+                if (!m_pickFilter.empty()) { m_pickFilter.clear(); PickerFilterChanged(); }
+                else ClosePicker();
+                return Result::Handled;
+            case VK_BACK:
+                if (!m_pickFilter.empty()) {
+                    if (ctrl) m_pickFilter.clear();
+                    else m_pickFilter.pop_back();
+                    PickerFilterChanged();
+                }
+                return Result::Handled;
+            case VK_SPACE:              // typed into the search (OnChar), never a choice
+            case VK_TAB:
+            case VK_LEFT:
+            case VK_RIGHT:
+                return Result::Handled;
+            default: break;             // arrows, Page up/down, Home/End and Enter work as on any page
+        }
+    }
+
     switch (vk) {
         case VK_ESCAPE:
             if (m_inEditor) { CloseEditor(); return Result::Handled; }
@@ -880,6 +1205,17 @@ SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, boo
                 return Result::Handled;
             }
             if (m_welcome) { FinishWelcome(); return Result::Handled; }   // skipping keeps the safe choices made so far
+            if (m_tab == kTabAi && m_aiSub >= 0) {   // a sub-page: back to the overview, on the row that opened it
+                const int from = m_aiSub;
+                m_aiSub = -1;
+                m_scroll = 0.0f;
+                m_rows = BuildRows();
+                m_selected = 0;
+                for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
+                    if (m_rows[static_cast<size_t>(i)].id == kAiLinkBase + from) m_selected = i;
+                NormalizeSelection(1);
+                return Result::Handled;
+            }
             return Result::Exit;
 
         case VK_UP:
@@ -922,7 +1258,15 @@ SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, boo
             if (m_selected >= 0 && m_selected < static_cast<int>(m_rows.size())) Activate(m_selected, 1);
             return Result::Handled;
 
+        case VK_BACK:
+            if (!m_inEditor && !m_macroEditing && !m_layoutPreview && !m_welcome && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()))
+                ResetRow(m_rows[static_cast<size_t>(m_selected)]);
+            return Result::Handled;
+
         case VK_DELETE:
+            if (!m_inEditor && !m_macroEditing && !m_welcome && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
+                DeleteHubRow(m_rows[static_cast<size_t>(m_selected)]))
+                return Result::Handled;
             if (!m_inEditor && !m_macroEditing && m_tab == kTabController && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
                 (m_rows[m_selected].id == kPadPaddleLeft || m_rows[m_selected].id == kPadPaddleRight)) {
                 auto& cfg = ConfigManager::Instance().GetMutableConfig();
@@ -932,8 +1276,19 @@ SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, boo
                 return Result::Handled;
             }
             if (!m_inEditor && m_tab == kTabHotkeys && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
-                m_rows[m_selected].id >= kHotkeyBase) {
+                m_rows[m_selected].id >= kHotkeyBase && m_rows[m_selected].id < kHotkeyBase + 999) {
                 DeleteBinding(m_rows[m_selected].id - kHotkeyBase);
+            }
+            if (!m_inEditor && m_tab == kTabAi && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
+                m_rows[m_selected].id >= kProjectBase && m_rows[m_selected].id < kProjectBase + 50) {
+                auto& cfg = ConfigManager::Instance().GetMutableConfig();
+                const size_t i = static_cast<size_t>(m_rows[m_selected].id - kProjectBase);
+                if (i < cfg.aiProjects.size()) {
+                    const std::wstring name = std::filesystem::path(cfg.aiProjects[i].path).filename().wstring();
+                    cfg.aiProjects.erase(cfg.aiProjects.begin() + static_cast<std::ptrdiff_t>(i));
+                    Commit(Change::Other);
+                    Toast(L"Removed " + name + L" from the AI's projects (nothing in the folder changed)");
+                }
             }
             if (!m_inEditor && m_tab == kTabAi && m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
                 m_rows[m_selected].id >= kMcpBase && m_rows[m_selected].id < kMcpBase + 100) {
@@ -957,25 +1312,87 @@ SettingsController::Result SettingsController::OnKeyDown(UINT vk, bool ctrl, boo
 }
 
 bool SettingsController::OnChar(wchar_t ch) {
+    if (m_tour >= 0) return false;   // nothing to type into: keys turn the tour's pages
+    if (!m_editingText && !m_capturing && !m_picking && !m_inEditor && !m_macroEditing && !m_layoutPreview && !m_welcome && ch > 32 && ch != 127 &&
+        !m_searching && !m_paddleCapture) {
+        m_searching = true;            // the first letter opens the search
+        m_searchReturnTab = m_tab;
+        BuildSearchIndex();
+    }
+    if (m_searching && !m_editingText && !m_capturing && ch >= 32 && ch != 127) {
+        if (ch == L' ' && m_search.empty()) return false;
+        if (m_search.size() < 40) m_search += ch;
+        SearchChanged();
+        return true;
+    }
+    if (m_picking && !m_editingText && !m_capturing && ch >= 32 && ch != 127) {
+        if (ch == L' ' && m_pickFilter.empty()) return false;   // a leading space means nothing
+        if (m_pickFilter.size() < 40) m_pickFilter += ch;
+        PickerFilterChanged();
+        return true;
+    }
     if (!m_editingText || ch < 32 || ch == 127) return false;
     m_text.InsertChar(ch);
     return true;
 }
 
-void SettingsController::OnWheel(int notches, float layoutHeight) {
+void SettingsController::OnWheel(float notches, float layoutHeight) {
+    if (m_tour >= 0) return;
     float viewH = SettingsLayout::ViewHeight(layoutHeight);
     float maxScroll = std::max(0.0f, SettingsLayout::ContentHeight(m_rows) - viewH);
-    m_scroll = std::clamp(m_scroll - static_cast<float>(notches) * 54.0f, 0.0f, maxScroll);
+    m_scroll = std::clamp(m_scroll - notches * 54.0f, 0.0f, maxScroll);
+    m_ensuredScroll = m_scroll;   // the wheel moved the view on purpose: the next redraw keeps it there
 }
 
 void SettingsController::OnClick(float x, float y, float width, float layoutHeight) {
     if (m_capturing) return;
+    if (m_tour >= 0) {
+        // a page dot goes to that page (the sizes the renderer draws them with); anywhere else turns the page
+        const int count = static_cast<int>(m_tourPages.size());
+        const float dotsY = layoutHeight - Layout::kFooterHeight - 16.0f;
+        if (std::abs(y - dotsY) < 12.0f) {
+            float total = 0.0f;
+            for (int i = 0; i < count; ++i) total += (i == m_tour ? 20.0f : 7.0f) + (i + 1 < count ? 7.0f : 0.0f);
+            float dx = (width - total) / 2.0f;
+            for (int i = 0; i < count; ++i) {
+                const float w = i == m_tour ? 20.0f : 7.0f;
+                if (x >= dx - 4.0f && x <= dx + w + 4.0f) { TourGoTo(i); return; }
+                dx += w + 7.0f;
+            }
+        }
+        if (y > SettingsLayout::kHeaderH && y < layoutHeight - Layout::kFooterHeight) OnTourKey(VK_RETURN, false);
+        return;
+    }
     if (m_editingText) CommitTextEdit();
 
     // Sidebar
-    if (!m_inEditor && !m_macroEditing && !m_layoutPreview && x < SettingsLayout::kSidebarW) {
-        int tab = static_cast<int>((y - (SettingsLayout::kHeaderH + 10.0f)) / SettingsLayout::kTabH);
-        if (tab >= 0 && tab < TabCount() && y >= SettingsLayout::kHeaderH) SetTab(tab);
+    if (!m_inEditor && !m_macroEditing && !m_layoutPreview && !m_picking && x < SettingsLayout::kSidebarW) {
+        if (m_welcome) {
+            const int tab = SettingsLayout::TabAt(y, TabCount(), false, {});
+            if (tab >= 0) SetTab(tab);
+            return;
+        }
+        if (SettingsLayout::InSearchBox(x, y, true)) {
+            if (!m_searching) {
+                m_searching = true;
+                m_searchReturnTab = m_tab;
+                BuildSearchIndex();
+                SearchChanged();
+            }
+            return;
+        }
+        std::vector<std::wstring> groups(std::begin(kTabGroups), std::end(kTabGroups));
+        const int tab = SettingsLayout::TabAt(y, kTabCount, true, groups);
+        if (tab >= 0) {
+            if (m_searching) EndSearch();
+            SetTab(tab);
+        }
+        return;
+    }
+
+    // A sub-page's title ("< AI > Provider"): back to the overview
+    if (!m_inEditor && !m_searching && m_tab == kTabAi && m_aiSub >= 0 && y >= SettingsLayout::kHeaderH + 10.0f && y < SettingsLayout::ViewTop()) {
+        OnKeyDown(VK_ESCAPE, false, false);
         return;
     }
 
@@ -986,8 +1403,26 @@ void SettingsController::OnClick(float x, float y, float width, float layoutHeig
     for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
         float h = SettingsLayout::RowHeight(m_rows[i]);
         if (y >= rowY && y <= rowY + h) {
+            // A heading's "+ Add": select the list's add row and start it
+            if (m_rows[i].kind == RowKind::Header && m_rows[i].id != 0 && x > SettingsLayout::ControlRight(width) - 70.0f) {
+                const int target = m_rows[i].id;
+                for (int k = 0; k < static_cast<int>(m_rows.size()); ++k) {
+                    if (m_rows[static_cast<size_t>(k)].id == target && m_rows[static_cast<size_t>(k)].selectable()) {
+                        m_selected = k;
+                        Activate(k, 1);
+                        return;
+                    }
+                }
+                return;
+            }
             if (!m_rows[i].selectable()) return;
             m_selected = i;
+            // The reset arrow before a changed setting's control
+            if (m_rows[i].resettable && SettingsLayout::ControlWidth().fn) {
+                const float cw = SettingsLayout::ControlWidth().fn(SettingsLayout::ControlWidth().ctx, m_rows[i]);
+                const float arrowRight = SettingsLayout::ControlRight(width) - cw - 2.0f;
+                if (x >= arrowRight - 26.0f && x <= arrowRight) { ResetRow(m_rows[i]); return; }
+            }
             int dir = 1;
             RowKind k = m_rows[i].kind;
             const int segment = SettingsLayout::SegmentAt(m_rows[i], x, width);
@@ -1045,6 +1480,7 @@ void SettingsController::CommitTextEdit() {
     m_editingText = false;
     std::wstring value = Util::TrimW(m_text.Text());
     auto& cfg = ConfigManager::Instance().GetMutableConfig();
+    if (CommitHubText(m_textRowId, value, m_text.Text())) return;
 
     if (m_textRowId == kEndpoint) {
         while (!value.empty() && value.back() == L'/') value.pop_back();
@@ -1112,6 +1548,10 @@ void SettingsController::CommitTextEdit() {
         Commit(Change::Other);
         Toast(L"Added " + Engine::McpClient::ServerTitle(s.name) + L": reading its tools…");
         RefreshConnectorsInBackground({ s.name }, m_services.hwnd);
+    } else if (m_textRowId == kProjectAdd) {
+        std::wstring f = Util::TrimW(value);
+        if (f.size() >= 2 && f.front() == L'"' && f.back() == L'"') f = f.substr(1, f.size() - 2);   // "Copy as path" adds quotes
+        if (!f.empty()) AddProject(f);
     } else if (m_textRowId == kAiFolders) {
         cfg.aiFolders.clear();
         for (const auto& part : Util::SplitW(value, L';')) {
@@ -1163,10 +1603,28 @@ void SettingsController::Activate(int rowIndex, int dir) {
                 break;   // the ordinary rows (clipboard history, AI actions, privacy page) work as they do in Settings
         }
     }
+    if (m_picking) { ActivatePicker(row); return; }
     if (m_macroEditing && ActivateMacro(row, dir)) return;
     if (m_layoutPreview && ActivateLayout(row)) return;
     if (m_tab == kTabController && !m_inEditor && !m_macroEditing && ActivateController(row, dir)) return;
-    if (row.id >= kHotkeyBase) { OpenEditor(row.id - kHotkeyBase); return; }
+    if (m_tab == kTabWheel && !m_inEditor && ActivateWheel(row, dir)) return;
+    if (row.id >= kSearchBase && row.id < kSearchBase + 200) {
+        const size_t i = static_cast<size_t>(row.id - kSearchBase);
+        if (i < m_searchHits.size()) {
+            const SearchHit hit = m_searchHits[i];
+            GoTo(hit.tab, hit.aiSection, hit.id);
+        }
+        return;
+    }
+    if (ActivateHub(row, dir)) return;
+    if (row.id >= kHotkeyBase && row.id < kHotkeyBase + 999) { OpenEditor(row.id - kHotkeyBase); return; }
+    if (row.id >= kProjectBase && row.id < kProjectBase + 50) {   // Commands (edit and run) <-> Edit only
+        const size_t i = static_cast<size_t>(row.id - kProjectBase);
+        if (i >= cfg.aiProjects.size()) return;
+        cfg.aiProjects[i].commands = !cfg.aiProjects[i].commands;
+        Commit(Change::Other);
+        return;
+    }
     if (row.id >= kMcpBase && row.id < kMcpBase + 100) {   // Off -> On -> On, trusted
         auto servers = Engine::McpClient::Servers();
         const size_t i = static_cast<size_t>(row.id - kMcpBase);
@@ -1349,6 +1807,18 @@ void SettingsController::Activate(int rowIndex, int dir) {
             break;
         }
         case kSaveChats: cfg.aiSaveChats = !cfg.aiSaveChats; Commit(Change::Other); break;
+        case kProjectMode: {
+            const int idx = Wrap(std::max(0, IndexOf(kProjectModeIds, cfg.aiProjectMode)), dir, 3);
+            cfg.aiProjectMode = kProjectModeIds[idx];
+            Commit(Change::Other);
+            break;
+        }
+        case kProjectAdd: BeginTextEdit(kProjectAdd, L""); break;
+        case kProjectExplorer: {
+            const std::wstring open = m_services.previousWindow ? Engine::FolderJump::FolderOfWindow(m_services.previousWindow()) : std::wstring();
+            if (!open.empty()) AddProject(open);
+            break;
+        }
         case kCommandLine:
             cfg.aiCommandLine = !cfg.aiCommandLine;
             Engine::Ai::Tools::SetCommandLineEnabled(cfg.aiCommandLine);
@@ -1369,7 +1839,7 @@ void SettingsController::Activate(int rowIndex, int dir) {
         case kGpu: cfg.ollamaGpuOnly = !cfg.ollamaGpuOnly; Commit(Change::Other); break;
         case kThink: cfg.ollamaThink = !cfg.ollamaThink; Commit(Change::Other); break;
         case kNumCtx:
-            cfg.ollamaNumCtx = StepValue(cfg.ollamaNumCtx, dir, 2048, 16384, 1024);
+            cfg.ollamaNumCtx = StepValue(cfg.ollamaNumCtx, dir, 2048, 32768, 1024);
             Commit(Change::Other);
             Toast(L"The model reloads once with the new size");
             break;
@@ -1514,6 +1984,8 @@ void SettingsController::BeginCapture() {
 void SettingsController::EndCapture(bool resume) {
     m_capturing = false;
     m_captureForMacro = false;
+    m_captureForPick = false;
+    m_captureForWheel = false;
     m_liveMods = 0;
     if (resume && m_services.hwnd) Hotkey::HotkeyManager::Instance().ResumeBindings(m_services.hwnd);
     m_rows = BuildRows();
@@ -1535,6 +2007,39 @@ SettingsController::Result SettingsController::OnCaptureKey(UINT vk) {
         return Result::Handled;
     }
     if (vk == VK_ESCAPE && mods == 0) {
+        EndCapture(true);
+        return Result::Handled;
+    }
+
+    if (m_captureForPick) {
+        // the picker's "Press keys": the combination becomes a keys:<chord> action for the slot
+        const std::wstring chord = Util::ToLowerW(Hotkey::FormatChord(mods, vk));
+        if (Engine::Actions::ParseChord(chord).empty()) { Toast(L"That key can't be used here"); EndCapture(true); return Result::Handled; }
+        if (Engine::Actions::IsDestructive(L"keys:" + chord)) {
+            Toast(L"That combination can close or delete things, so Wincast never presses it for you");
+            EndCapture(true);
+            return Result::Handled;
+        }
+        auto apply = m_pickApply;
+        EndCapture(true);
+        ClosePicker();
+        if (apply) apply(L"keys:" + chord);
+        return Result::Handled;
+    }
+
+    if (m_captureForWheel) {
+        // the wheel's hold shortcut: must be safe as a global shortcut and not one of Wincast's own
+        auto& cfg = ConfigManager::Instance().GetMutableConfig();
+        const Hotkey::ChordCheck check = Hotkey::CheckChord(mods, vk);
+        const std::wstring chord = Util::ToLowerW(Hotkey::FormatChord(mods, vk));
+        const std::wstring clash = Hotkey::WheelShortcutClash(chord, cfg);
+        if (check.severity == Hotkey::Severity::Blocked) Toast(check.message.empty() ? std::wstring(L"That shortcut can't be used") : check.message);
+        else if (!clash.empty()) Toast(clash + L" already uses " + Hotkey::FormatChord(mods, vk));
+        else {
+            cfg.desktopWheelKeys = chord;
+            Commit(Change::Other);
+            Toast(L"Hold " + Hotkey::FormatChord(mods, vk) + L" for the wheel");
+        }
         EndCapture(true);
         return Result::Handled;
     }
@@ -1643,24 +2148,48 @@ const wchar_t* const kPadModes[] = { L"ask", L"on", L"off" };
 const wchar_t* const kPadModeLabels[] = { L"Ask", L"On", L"Off" };
 const int kPadHintSteps[] = { 0, 150, 300, 700 };
 const wchar_t* const kPadHintLabels[] = { L"Off", L"Fast", L"Normal", L"Slow" };
-const wchar_t* const kWedgeNames[] = { L"Up", L"Up-right", L"Right", L"Down-right", L"Down", L"Down-left", L"Left", L"Up-left" };
 
 Engine::Pad::Map PadMap() {
     Engine::Pad::Map m;
     m.SetOverrides(Engine::Pad::ParseOverrides(ConfigManager::Instance().GetConfig().controllerBindingsJson));
-    m.SetCustomProfiles(Engine::Pad::ParseCustomProfiles(ConfigManager::Instance().GetConfig().controllerProfilesJson));
+    const auto& c = ConfigManager::Instance().GetConfig();
+    m.Configure(Engine::Pad::ParseCustomProfiles(c.controllerProfilesJson), { c.controllerFullMap, c.controllerVideoRemote, c.controllerSlideClicker });
     return m;
 }
 
-// The profiles to pick from in Settings: Everywhere, the built-in app profiles, then the ones made by the AI
-struct ProfileChoice { std::wstring id, title; bool custom = false; };
+// The profiles to pick from in Settings: Everywhere, the apps the user added, then the screen-state ones turned on
+// (video full screen, slide show) and Wincast's own window
+struct ProfileChoice { std::wstring id, title, exe; bool custom = false; };
 std::vector<ProfileChoice> PadProfileList() {
     std::vector<ProfileChoice> out;
     const auto map = PadMap();
-    for (const auto& p : map.Profiles()) if (p.id == L"global") out.push_back({ p.id, p.title, false });
-    for (const auto& p : map.Profiles()) if (!p.custom && p.id != L"global") out.push_back({ p.id, p.title, false });
-    for (const auto& p : map.Profiles()) if (p.custom) out.push_back({ p.id, p.title + L" (made by AI)", true });
+    out.push_back({ L"global", L"Everywhere", L"", false });
+    for (const auto& p : map.Profiles()) if (p.custom) out.push_back({ p.id, p.title, p.exe, true });
+    for (const auto& p : map.Profiles())
+        if (!p.custom && p.id != L"global") out.push_back({ p.id, p.id == L"wincast" ? std::wstring(L"Wincast (its own window)") : p.title, p.exe, false });
     return out;
+}
+
+// A window of that program, for reading its menus: the one Wincast was opened over, else any visible one
+HWND WindowOfApp(const std::wstring& exe, HWND prefer) {
+    if (prefer && IsWindow(prefer) && Engine::Automation::AppOfWindow(prefer) == exe) return prefer;
+    struct Find { const std::wstring* exe; HWND found; } f{ &exe, nullptr };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* f = reinterpret_cast<Find*>(lp);
+        if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+        if (Engine::Automation::AppOfWindow(h) != *f->exe) return TRUE;
+        f->found = h;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&f));
+    return f.found;
+}
+
+std::wstring AppTitleFor(const std::wstring& exe) {
+    const auto known = Engine::AppShortcuts::KnownApp(exe);
+    if (!known.title.empty()) return known.title;
+    std::wstring t = exe;
+    if (!t.empty()) t[0] = static_cast<wchar_t>(towupper(t[0]));
+    return t;
 }
 
 std::wstring JoinList(const std::vector<std::wstring>& items) {
@@ -1679,16 +2208,187 @@ bool ProcessRunning(const wchar_t* exe) {
     return found;
 }
 
-// The next action in the pick list (wraps); a custom chord ("keys:...") steps to the list's start or end
-std::wstring StepAction(const std::wstring& current, int dir) {
-    const auto list = Engine::Actions::PickList();
-    auto it = std::find(list.begin(), list.end(), current);
-    if (it == list.end()) return dir > 0 ? list.front() : list.back();
-    const int idx = Wrap(static_cast<int>(it - list.begin()), dir, static_cast<int>(list.size()));
-    return list[static_cast<size_t>(idx)];
+} // namespace
+
+// ---- Action picker ----
+
+namespace {
+
+// "win+shift+s" -> "Win+Shift+S" for the picker's right-hand column
+std::wstring PrettyChord(const std::wstring& chord) {
+    std::wstring out;
+    bool start = true;
+    for (wchar_t c : chord) {
+        if (c == L'+') { out += L'+'; start = true; continue; }
+        out += start ? static_cast<wchar_t>(towupper(c)) : c;
+        start = false;
+    }
+    if (out == L"Lwin") return L"Win";
+    // the number pad: "Num4" -> "Num 4", "Numplus" -> "Num +"
+    static const std::pair<const wchar_t*, const wchar_t*> kNum[] = { { L"Numplus", L"Num +" }, { L"Numminus", L"Num -" }, { L"Numstar", L"Num *" },
+                                                                       { L"Numslash", L"Num /" }, { L"Numdot", L"Num ." } };
+    for (const auto& [from, to] : kNum) if (size_t at = out.find(from); at != std::wstring::npos) out.replace(at, wcslen(from), to);
+    for (size_t at = out.find(L"Num"); at != std::wstring::npos; at = out.find(L"Num", at + 3))
+        if (at + 3 < out.size() && iswdigit(out[at + 3])) out.insert(at + 3, L" ");
+    return out;
 }
 
 } // namespace
+
+void SettingsController::OpenPicker(const std::wstring& title, const std::wstring& current, bool forPad,
+                                    std::function<void(const std::wstring&)> apply, std::vector<PickExtra> extras, bool extrasOnly) {
+    m_pickExtras = std::move(extras);
+    m_pickExtrasOnly = extrasOnly;
+    m_pickReturnSelected = m_selected;
+    m_pickReturnScroll = m_scroll;
+    m_picking = true;
+    m_pickTitle = title;
+    m_pickCurrent = current;
+    m_pickForPad = forPad;
+    m_pickApply = std::move(apply);
+    m_pickFilter.clear();
+    m_rows = BuildRows();
+    // start on the current action, so Enter keeps it and arrows explore around it
+    m_selected = 0;
+    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
+        const int id = m_rows[i].id;
+        if (id >= kPickBase && static_cast<size_t>(id - kPickBase) < m_pickIds.size() && m_pickIds[id - kPickBase] == current) { m_selected = i; break; }
+        if (id >= kPickExtraBase && static_cast<size_t>(id - kPickExtraBase) < m_pickExtraIds.size() && m_pickExtraIds[id - kPickExtraBase] == current) { m_selected = i; break; }
+    }
+    NormalizeSelection(1);
+    m_scroll = 0.0f;
+    m_ensuredSelected = -1;   // scroll the current action into view
+}
+
+void SettingsController::ClosePicker() {
+    m_picking = false;
+    m_pickApply = nullptr;
+    m_pickExtras.clear();
+    m_pickExtraIds.clear();
+    m_pickExtrasOnly = false;
+    m_pickExtrasNote.clear();
+    m_pickFilter.clear();
+    m_rows = BuildRows();
+    m_selected = std::clamp(m_pickReturnSelected, 0, std::max(0, static_cast<int>(m_rows.size()) - 1));
+    m_scroll = m_pickReturnScroll;
+    m_ensuredSelected = m_selected;
+    m_ensuredScroll = m_scroll;
+}
+
+void SettingsController::PickerFilterChanged() {
+    m_rows = BuildRows();
+    // the first action that matches, so Enter picks the best hit right away
+    m_selected = 0;
+    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) if (m_rows[i].id >= kPickBase && m_rows[i].id != kPickKeys) { m_selected = i; break; }
+    NormalizeSelection(1);
+    m_scroll = 0.0f;
+    m_ensuredSelected = -1;
+}
+
+std::vector<SettingsRow> SettingsController::BuildPicker() {
+    namespace A = Engine::Actions;
+    std::vector<SettingsRow> rows;
+    const auto ids = m_pickExtrasOnly ? std::vector<std::wstring>{} : A::Filter(m_pickFilter, m_pickForPad);
+    // the extras that match the search (every word somewhere in the group, name or keys)
+    std::vector<size_t> extras;
+    {
+        std::vector<std::wstring> words;
+        std::wstring w;
+        for (wchar_t c : Util::ToLowerW(m_pickFilter) + L" ") { if (c == L' ') { if (!w.empty()) words.push_back(w); w.clear(); } else w += c; }
+        const size_t cap = words.empty() ? 250 : 300;   // all of an app's shortcuts are searchable; the unsearched list is shorter
+        for (size_t i = 0; i < m_pickExtras.size() && extras.size() < cap; ++i) {
+            const auto& e = m_pickExtras[i];
+            const std::wstring hay = Util::ToLowerW(e.group + L" " + e.title + L" " + e.value + L" " + e.hint);
+            bool all = true;
+            for (const auto& word : words) if (hay.find(word) == std::wstring::npos) { all = false; break; }
+            if (all) extras.push_back(i);
+        }
+    }
+    const size_t matches = ids.size() + extras.size();
+    std::wstring nowText = A::Title(m_pickCurrent);
+    for (const auto& e : m_pickExtras) if (e.id == m_pickCurrent) nowText = e.title;
+    SettingsRow search = Row(RowKind::Note, 0, m_pickFilter.empty() ? std::wstring(L"Type to search") : L"Search: " + m_pickFilter + L"▏",
+                             L"", m_pickFilter.empty() ? (m_pickExtrasOnly ? std::wstring(L"Or move with the arrows") : L"Or move with the arrows. Now: " + nowText)
+                                                       : matches == 0 ? std::wstring(L"Nothing matches. Backspace to change the search, Esc to clear it")
+                                                                      : std::to_wstring(matches) + (matches == 1 ? L" match" : L" matches"));
+    search.tone = m_pickFilter.empty() ? 0 : matches == 0 ? 2 : 4;
+    rows.push_back(std::move(search));
+    if (!m_pickExtrasNote.empty() && m_pickFilter.empty()) {
+        std::wstring note = m_pickExtrasNote;
+        if (extras.size() < m_pickExtras.size())
+            note += L". Showing " + std::to_wstring(extras.size()) + L" of " + std::to_wstring(m_pickExtras.size()) + L": type to search them all";
+        rows.push_back(Row(RowKind::Note, 0, L"", L"", note));
+    }
+    m_pickExtraIds.clear();
+    {
+        std::wstring group = L"\x01";
+        for (size_t i : extras) {
+            const auto& e = m_pickExtras[i];
+            if (e.group != group) {
+                group = e.group;
+                if (!group.empty()) rows.push_back(Row(RowKind::Header, 0, group));
+            }
+            const bool current = e.id == m_pickCurrent;
+            SettingsRow r = Row(RowKind::Button, kPickExtraBase + static_cast<int>(m_pickExtraIds.size()), e.title, current ? L"Current" : e.value, e.hint);
+            if (current) r.tone = 4;
+            rows.push_back(std::move(r));
+            m_pickExtraIds.push_back(e.id);
+        }
+    }
+    if (m_pickExtrasOnly) return rows;
+    if (m_pickFilter.empty() || std::wstring(L"keys combination shortcut press").find(Util::ToLowerW(m_pickFilter)) != std::wstring::npos) {
+        const bool recording = m_capturing && m_captureForPick;
+        SettingsRow keys = Row(RowKind::Button, kPickKeys, L"Press keys of your own", recording ? L"Press keys…" : L"Record",
+                               recording ? std::wstring(L"Press the combination now. Esc cancels")
+                               : m_pickCurrent.rfind(L"keys:", 0) == 0 ? L"Now: " + PrettyChord(m_pickCurrent.substr(5)) + L". Records a new combination"
+                                                                       : std::wstring(L"Any key combination, e.g. Ctrl+Shift+T"));
+        if (recording) keys.tone = 4;
+        rows.push_back(std::move(keys));
+    }
+
+    m_pickIds.clear();
+    std::wstring group = L"\x01";
+    for (const auto& id : ids) {
+        if (m_pickIds.size() >= 190) break;
+        const std::wstring g = id.empty() ? std::wstring() : A::Group(id);
+        if (g != group) {
+            group = g;
+            if (!g.empty()) rows.push_back(Row(RowKind::Header, 0, g));
+        }
+        std::wstring value;
+        if (id == m_pickCurrent) value = L"Current";
+        else if (const A::Action* a = A::Find(id); a && a->keys[0]) value = PrettyChord(a->keys);
+        SettingsRow r = Row(RowKind::Button, kPickBase + static_cast<int>(m_pickIds.size()), A::Title(id), value, A::Description(id));
+        if (id == m_pickCurrent) r.tone = 4;
+        rows.push_back(std::move(r));
+        m_pickIds.push_back(id);
+    }
+    return rows;
+}
+
+bool SettingsController::ActivatePicker(const SettingsRow& row) {
+    if (row.id == kPickKeys) {
+        m_captureForPick = true;   // before BeginCapture, so the rows it rebuilds show the recording
+        BeginCapture();
+        if (!m_capturing) m_captureForPick = false;
+        return true;
+    }
+    if (row.id >= kPickExtraBase && static_cast<size_t>(row.id - kPickExtraBase) < m_pickExtraIds.size()) {
+        const std::wstring id = m_pickExtraIds[static_cast<size_t>(row.id - kPickExtraBase)];
+        auto apply = m_pickApply;
+        ClosePicker();
+        if (apply) apply(id);
+        return true;
+    }
+    if (row.id >= kPickBase && static_cast<size_t>(row.id - kPickBase) < m_pickIds.size()) {
+        const std::wstring id = m_pickIds[static_cast<size_t>(row.id - kPickBase)];
+        auto apply = m_pickApply;
+        ClosePicker();
+        if (apply) apply(id);
+        return true;
+    }
+    return false;
+}
 
 std::vector<SettingsRow> SettingsController::BuildController() {
     namespace Pad = Engine::Pad;
@@ -1751,11 +2451,24 @@ std::vector<SettingsRow> SettingsController::BuildController() {
     hints.optionIndex = hintIdx;
     rows.push_back(std::move(hints));
     {
+        SettingsRow when = Row(RowKind::Choice, kPadHintsAlways, L"The button card shows", L"",
+                               L"Always: after the delay, every time. Only when I pause: not while another button is down");
+        when.options = { L"Always", L"Only when I pause" };
+        when.optionIndex = cfg.controllerHintsAlways ? 0 : 1;
+        when.enabled = cfg.controllerHintMs > 0;
+        rows.push_back(std::move(when));
+    }
+    {
         SettingsRow vib = Row(RowKind::Choice, kPadHaptics, L"Vibration", L"",
-                              L"Short buzzes that say what happened: a layer opening, a wheel slice, a hop landing, a refused button");
+                              L"A short tap for what you do: a wheel slice, a hop that lands, a button that runs a shortcut");
         vib.options = { L"Off", L"Low", L"Normal", L"Strong" };
         vib.optionIndex = std::clamp(cfg.controllerHaptics, 0, 3);
         rows.push_back(std::move(vib));
+        SettingsRow vibeTest = Row(RowKind::Button, kPadVibeTest, L"Test vibration", L"Buzz",
+                               st.connected ? std::wstring(L"One tap, the same one a button gives. Not felt? Try Strong")
+                                            : std::wstring(L"Connect a controller first"));
+        vibeTest.enabled = st.connected && cfg.controllerHaptics > 0;
+        rows.push_back(std::move(vibeTest));
         rows.push_back(Row(RowKind::Number, kPadIdle, L"Hand back after", cfg.controllerIdleMinutes == 0 ? std::wstring(L"Never") : std::to_wstring(cfg.controllerIdleMinutes) + L" min",
                            L"Untouched this long, the controller lets go (View + Menu takes it again)"));
         rows.push_back(Row(RowKind::Button, kPadPractice, L"One-minute practice", L"Start", L"Pointer, click, scroll, the hint panel and the wheel, one step at a time"));
@@ -1795,7 +2508,9 @@ std::vector<SettingsRow> SettingsController::BuildController() {
                        L"They copy other buttons. Program each to press several at once (e.g. L3 + R3 + A and L3 + R3 + B) and Wincast "
                        L"tells them apart; or let them copy L3 and R3. EvoFox Elite X2: hold M1 or M2, press START, then press what it should send"));
     rows.push_back(Row(RowKind::Note, 0, L"What they do", L"",
-                       L"Left: tap = previous window, hold = the Paddle layer. Right: tap = voice typing, hold = talk to Wincast's AI"));
+                       cfg.controllerFullMap
+                           ? std::wstring(L"Left: tap = previous window, hold = the Paddle layer. Right: tap = voice typing, hold = talk to Wincast's AI")
+                           : std::wstring(L"Left: hold = the Paddle layer. Give either a tap or hold action below (Everywhere, Point)")));
 
     // ---- Macros
     rows.push_back(Row(RowKind::Header, 0, L"Macros"));
@@ -1808,10 +2523,43 @@ std::vector<SettingsRow> SettingsController::BuildController() {
     }
 
     rows.push_back(Row(RowKind::Header, 0, L"What the buttons do"));
+    {
+        SettingsRow mapRow = Row(RowKind::Choice, kPadStarter, L"Button map", L"",
+                                 cfg.controllerFullMap
+                                     ? std::wstring(L"Full: hold LB to move around (windows, desktops, tabs), RB to edit, both for sound and the system; the left paddle has a layer too")
+                                     : std::wstring(L"Basic: A and RT click, X and LT right-click, B backs out, LB switches apps, RB copies and pastes"));
+        mapRow.options = { L"Basic", L"Full" };
+        mapRow.optionIndex = cfg.controllerFullMap ? 1 : 0;
+        rows.push_back(std::move(mapRow));
+    }
+    {
+        static const wchar_t* const kWheelKeys[] = { L"view", L"l3", L"r3", L"p2" };
+        SettingsRow key = Row(RowKind::Choice, kPadWheelButton, L"Wheel button", L"",
+                              L"Hold it and push the right stick to a slice. L3 / R3 = a stick click; Paddle = the right paddle, once set up above");
+        key.options = { L"View", L"L3", L"R3", L"Paddle" };
+        key.optionIndex = std::max(0, IndexOf(kWheelKeys, cfg.controllerWheelButton));
+        rows.push_back(std::move(key));
+        SettingsRow pick = Row(RowKind::Choice, kPadWheelPick, L"Pick a slice by", L"",
+                               L"Letting go runs the slice you point at; with A, letting go without A just closes the wheel");
+        pick.options = { L"Let go", L"Press A" };
+        pick.optionIndex = cfg.controllerWheelPickA ? 1 : 0;
+        rows.push_back(std::move(pick));
+    }
+    rows.push_back(Row(RowKind::Header, 0, L"Apps"));
     const auto profiles = PadProfileList();
     m_padProfile = std::clamp(m_padProfile, 0, static_cast<int>(profiles.size()) - 1);
-    rows.push_back(Row(RowKind::Choice, kPadProfile, L"Profile", profiles[static_cast<size_t>(m_padProfile)].title,
-                       L"Left / right to pick. An app's profile wins over Everywhere while that app is in front"));
+    const ProfileChoice& chosen = profiles[static_cast<size_t>(m_padProfile)];
+    rows.push_back(Row(RowKind::Choice, kPadProfile, L"Buttons for", chosen.title,
+                       profiles.size() == 1 ? std::wstring(L"Every app gets the same buttons. Add an app to change only its buttons")
+                       : chosen.id == L"global" ? std::wstring(L"Every app. Left / right to pick an app you added; its changes win while it's in front")
+                                                : std::wstring(L"Only while it's in front. Buttons you don't change stay as everywhere")));
+    rows.push_back(Row(RowKind::Button, kPadAddApp, L"Add an app", L"Add",
+                       L"Pick an app; then give its buttons the app's own shortcuts (DaVinci Resolve's are read from its keyboard settings)"));
+    if (chosen.custom) {
+        if (const Engine::Pad::Profile* sug = Engine::Pad::SuggestedFor(chosen.exe); sug && (!sug->bindings.empty() || sug->pointRight != Engine::Pad::StickRole::Scroll))
+            rows.push_back(Row(RowKind::Button, kPadSuggested, L"Wincast's suggested buttons", L"Use",
+                               L"For " + sug->title + L". Replaces this app's changes; change any of them after"));
+    }
     {
         HWND prev = m_services.previousWindow ? m_services.previousWindow() : nullptr;
         std::wstring app;
@@ -1828,8 +2576,12 @@ std::vector<SettingsRow> SettingsController::BuildController() {
         make.enabled = !m_layoutBusy && !app.empty();
         rows.push_back(std::move(make));
     }
-    if (profiles[static_cast<size_t>(m_padProfile)].custom)
-        rows.push_back(Row(RowKind::Button, kPadProfileDelete, L"Delete this profile", L"Delete", L"The app goes back to the Everywhere buttons"));
+    if (chosen.custom)
+        rows.push_back(Row(RowKind::Button, kPadProfileDelete, L"Remove this app", L"Remove", L"Its buttons go back to everywhere"));
+    rows.push_back(ToggleRow(kPadVideoRemote, L"Full-screen video is a remote", cfg.controllerVideoRemote,
+                             L"A plays and pauses, the triggers skip 10 s, up / down change the volume, while a video fills the screen"));
+    rows.push_back(ToggleRow(kPadSlideClicker, L"Slide show is a clicker", cfg.controllerSlideClicker,
+                             L"A, RT and right go to the next slide, LT and left back, B ends the show, in PowerPoint's slide show"));
     rows.push_back(Row(RowKind::Choice, kPadLayer, L"Layer", Pad::LayerTitle(static_cast<Pad::Layer>(m_padLayer)),
                        L"Left / right to switch; the rows below are that layer's buttons"));
 
@@ -1837,10 +2589,12 @@ std::vector<SettingsRow> SettingsController::BuildController() {
     const std::wstring profileId = profiles[static_cast<size_t>(m_padProfile)].id;
     m_padRows.clear();
     if (static_cast<Pad::Layer>(m_padLayer) == Pad::Layer::Wheel) {
-        for (int i = 0; i < 8; ++i) {
-            rows.push_back(Row(RowKind::Choice, kPadWedgeBase + i, std::wstring(L"Wedge: ") + kWedgeNames[i],
+        const int slices = Engine::Wheel::ClampSlices(ConfigManager::Instance().GetConfig().controllerWheelSlices);
+        for (int i = 0; i < slices; ++i) {
+            rows.push_back(Row(RowKind::Button, kPadWedgeBase + i, L"Slice: " + Engine::Wheel::SliceName(i, slices),
                                Engine::Actions::Title(map.Wedge(profileId == L"global" ? L"" : profileId, i)),
-                               i == 0 ? L"Hold View, push the right stick to a wedge, let go of View" : L""));
+                               i == 0 ? std::wstring(Pad::LayerTitle(Pad::Layer::Wheel)) + (cfg.controllerWheelPickA ? L": push the right stick to a slice, press A" : L": push the right stick to a slice, let go") +
+                                            L". The slice count is in Settings > Wheel" : std::wstring()));
         }
     } else {
         m_padRows = map.EditableRows(profileId, static_cast<Pad::Layer>(m_padLayer));
@@ -1853,11 +2607,11 @@ std::vector<SettingsRow> SettingsController::BuildController() {
             if (action.empty() && profileId != L"global") {
                 const std::wstring inherited = map.Action(L"global", b.layer, b.button, b.when);
                 if (!inherited.empty()) action = L"";   // shown as inherited below
-                rows.push_back(Row(RowKind::Choice, kPadBindBase + static_cast<int>(i), label,
+                rows.push_back(Row(RowKind::Button, kPadBindBase + static_cast<int>(i), label,
                                    inherited.empty() ? L"Nothing" : L"As everywhere", inherited.empty() ? L"" : Engine::Actions::Title(inherited)));
                 continue;
             }
-            rows.push_back(Row(RowKind::Choice, kPadBindBase + static_cast<int>(i), label, Engine::Actions::Title(action)));
+            rows.push_back(Row(RowKind::Button, kPadBindBase + static_cast<int>(i), label, Engine::Actions::Title(action)));
         }
     }
     rows.push_back(Row(RowKind::Button, kPadReset, L"Reset all buttons", L"Reset", L"Back to the built-in map (your other controller settings stay)"));
@@ -1887,6 +2641,236 @@ bool SettingsController::OnPad(bool capture, uint32_t buttons) {
     return true;
 }
 
+// ---- Wheel tab ----
+
+namespace {
+namespace Wh = Engine::Wheel;
+
+std::wstring WheelChordText(const std::wstring& chord) {
+    UINT mods = 0, vk = 0;
+    return Hotkey::ParseChord(chord, mods, vk) ? Hotkey::FormatChord(mods, vk) : chord;
+}
+
+void SaveBindings(const Engine::Pad::Map& m) {
+    ConfigManager::Instance().GetMutableConfig().controllerBindingsJson = Engine::Pad::SerializeOverrides(m.GetOverrides());
+}
+} // namespace
+
+std::vector<SettingsRow> SettingsController::BuildWheel() {
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    const bool desk = m_wheelFor == 0;
+    std::vector<SettingsRow> rows;
+
+    rows.push_back(Row(RowKind::Header, 0, L"Wheel"));
+    SettingsRow forRow = Row(RowKind::Choice, kWheelFor, L"Wheel for", desk ? L"Keyboard & mouse" : L"Controller",
+                             L"Each has its own slices; you can copy one to the other below");
+    forRow.options = { L"Keyboard", L"Controller" };
+    forRow.optionIndex = m_wheelFor;
+    rows.push_back(std::move(forRow));
+
+    const std::wstring chordText = WheelChordText(cfg.desktopWheelKeys);
+    if (desk) {
+        rows.push_back(ToggleRow(kWheelEnabled, L"Keyboard & mouse wheel", cfg.desktopWheelEnabled,
+                                 L"Hold the shortcut, point at a slice (or press arrows / 1-9), let go"));
+        SettingsRow keys = Row(RowKind::Hotkey, kWheelKeys, L"Open with", chordText, L"Hold it. Enter to record a new one");
+        const std::wstring clash = Hotkey::WheelShortcutClash(cfg.desktopWheelKeys, cfg);
+        if (m_capturing && m_captureForWheel) {
+            keys.value = m_liveMods ? Hotkey::FormatChord(m_liveMods, 0) : std::wstring(L"…");
+            keys.hint = L"Press the new combination (Esc cancels)";
+            keys.tone = 4;
+        } else if (!clash.empty()) {
+            keys.hint = L"Off: " + clash + L" uses this shortcut. Record another";
+            keys.tone = 2;
+        }
+        keys.enabled = cfg.desktopWheelEnabled;
+        rows.push_back(std::move(keys));
+    }
+
+    const int slices = Wh::ClampSlices(desk ? cfg.desktopWheelSlices : cfg.controllerWheelSlices);
+    SettingsRow count = Row(RowKind::Choice, kWheelSlices, L"Slices", std::to_wstring(slices), L"Fewer are easier to hit");
+    int countIndex = 0;
+    for (size_t i = 0; i < Wh::SliceChoices().size(); ++i) {
+        count.options.push_back(std::to_wstring(Wh::SliceChoices()[i]));
+        if (Wh::SliceChoices()[i] == slices) countIndex = static_cast<int>(i);
+    }
+    count.optionIndex = countIndex;
+    rows.push_back(std::move(count));
+
+    const std::vector<std::wstring> ids = desk ? Wh::DesktopSlices(cfg.desktopWheel, slices) : Wh::ControllerSlices(PadMap(), L"", slices);
+    SettingsRow preview = Row(RowKind::Preview, 0, L"");
+    for (const auto& id : ids) preview.options.push_back(id.empty() ? std::wstring() : Engine::Actions::Title(id));
+    const int sel = m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) ? m_rows[static_cast<size_t>(m_selected)].id - kWheelSliceBase : -1;
+    preview.optionIndex = sel >= 0 && sel < slices ? sel : -1;
+    preview.value = desk ? L"Release " + chordText : std::wstring(L"Let go of View");
+    rows.push_back(std::move(preview));
+
+    rows.push_back(Row(RowKind::Header, 0, L"Slices"));
+    for (int i = 0; i < slices; ++i) {
+        const std::wstring& id = ids[static_cast<size_t>(i)];
+        rows.push_back(Row(RowKind::Button, kWheelSliceBase + i, Wh::SliceName(i, slices), Engine::Actions::Title(id),
+                           i == 0 ? L"Enter or click to choose from every action" : L""));
+    }
+
+    rows.push_back(Row(RowKind::Header, 0, L"More"));
+    rows.push_back(desk ? Row(RowKind::Button, kWheelCopy, L"Copy from controller", L"Copy",
+                              L"Takes the controller's Everywhere wheel; actions that need a controller stay empty")
+                        : Row(RowKind::Button, kWheelCopy, L"Copy from keyboard & mouse", L"Copy",
+                              L"Replaces the controller's Everywhere wheel (app wheels keep theirs)"));
+    rows.push_back(Row(RowKind::Button, kWheelReset, L"Reset to defaults", L"Reset"));
+    if (!desk) rows.push_back(Row(RowKind::Note, 0, L"Wheels for one app", L"Settings > Controller, pick the app, Layer: Wheel"));
+    return rows;
+}
+
+bool SettingsController::ActivateWheel(const SettingsRow& row, int dir) {
+    auto& cfg = ConfigManager::Instance().GetMutableConfig();
+    const bool desk = m_wheelFor == 0;
+    const int slices = Wh::ClampSlices(desk ? cfg.desktopWheelSlices : cfg.controllerWheelSlices);
+    if (row.id >= kWheelSliceBase && row.id < kWheelSliceBase + Wh::kMaxSlices) {
+        const int i = row.id - kWheelSliceBase;
+        const std::wstring current = desk ? Wh::DesktopSlices(cfg.desktopWheel, slices)[static_cast<size_t>(i)] : PadMap().Wedge(L"", i);
+        OpenPicker(L"Wheel · " + Wh::SliceName(i, slices), current, !desk, [this, desk, i, slices](const std::wstring& id) {
+            auto& c = ConfigManager::Instance().GetMutableConfig();
+            if (desk) {
+                c.desktopWheel = Wh::DesktopSlices(c.desktopWheel, std::max(slices, static_cast<int>(c.desktopWheel.size())));
+                if (static_cast<int>(c.desktopWheel.size()) <= i) c.desktopWheel.resize(static_cast<size_t>(i) + 1);
+                c.desktopWheel[static_cast<size_t>(i)] = id;
+            } else {
+                auto m = PadMap();
+                m.SetWedge(L"global", i, id);
+                SaveBindings(m);
+            }
+            Commit(Change::Other);
+            Toast(L"Saved: " + Engine::Actions::Title(id));
+        });
+        return true;
+    }
+    switch (row.id) {
+        case kWheelFor:
+            m_wheelFor = Wrap(m_wheelFor, dir == 0 ? 1 : dir, 2);
+            m_rows = BuildRows();
+            NormalizeSelection(1);
+            return true;
+        case kWheelEnabled:
+            cfg.desktopWheelEnabled = !cfg.desktopWheelEnabled;
+            Commit(Change::Other);
+            return true;
+        case kWheelKeys:
+            m_captureForWheel = true;   // before BeginCapture, so the rows it rebuilds show the recording
+            BeginCapture();
+            if (!m_capturing) m_captureForWheel = false;
+            return true;
+        case kWheelSlices: {
+            const auto& choices = Wh::SliceChoices();
+            int idx = 0;
+            for (size_t i = 0; i < choices.size(); ++i) if (choices[i] == slices) idx = static_cast<int>(i);
+            const int next = choices[static_cast<size_t>(Wrap(idx, dir == 0 ? 1 : dir, static_cast<int>(choices.size())))];
+            if (desk) {
+                // keep what was chosen for slices that come back later
+                cfg.desktopWheel = Wh::DesktopSlices(cfg.desktopWheel, std::max(next, static_cast<int>(cfg.desktopWheel.size())));
+                cfg.desktopWheelSlices = next;
+            } else {
+                cfg.controllerWheelSlices = next;
+            }
+            Commit(Change::Other);
+            return true;
+        }
+        case kWheelCopy: {
+            if (desk) {
+                std::vector<std::wstring> skipped;
+                cfg.desktopWheelSlices = Wh::ClampSlices(cfg.controllerWheelSlices);
+                cfg.desktopWheel = Wh::CopyToDesktop(Wh::ControllerSlices(PadMap(), L"", cfg.desktopWheelSlices), skipped);
+                Commit(Change::Other);
+                Toast(skipped.empty() ? std::wstring(L"Copied the controller's wheel")
+                                      : L"Copied. Left empty (they need a controller): " + JoinList(skipped));
+            } else {
+                auto m = PadMap();
+                cfg.controllerWheelSlices = Wh::ClampSlices(cfg.desktopWheelSlices);
+                Wh::CopyToController(m, Wh::DesktopSlices(cfg.desktopWheel, cfg.controllerWheelSlices));
+                SaveBindings(m);
+                Commit(Change::Other);
+                Toast(L"Copied the keyboard & mouse wheel to the controller");
+            }
+            return true;
+        }
+        case kWheelReset:
+            if (desk) {
+                cfg.desktopWheel.clear();
+                cfg.desktopWheelSlices = 8;
+            } else {
+                const Engine::Pad::Map defaults;
+                auto m = PadMap();
+                for (int i = 0; i < Wh::kMaxSlices; ++i) m.SetWedge(L"global", i, defaults.Wedge(L"", i));
+                SaveBindings(m);
+                cfg.controllerWheelSlices = 8;
+            }
+            Commit(Change::Other);
+            Toast(L"Back to the default wheel");
+            return true;
+        default:
+            return false;
+    }
+}
+
+void SettingsController::OpenAddApp() {
+    namespace Pad = Engine::Pad;
+    std::set<std::wstring> added;
+    for (const auto& p : PadProfileList()) if (!p.exe.empty()) added.insert(p.exe);
+    std::vector<PickExtra> extras;
+    std::set<std::wstring> listed;
+    // apps open now, then the ones Wincast knows the shortcuts of
+    struct Found { std::vector<std::pair<std::wstring, std::wstring>> apps; };   // exe, window title
+    Found found;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* f = reinterpret_cast<Found*>(lp);
+        if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+        wchar_t title[200] = {};
+        if (GetWindowTextW(h, title, 200) == 0) return TRUE;
+        const std::wstring exe = Engine::Automation::AppOfWindow(h);
+        if (exe.empty()) return TRUE;
+        if (exe == L"explorer") {
+            wchar_t cls[64] = {};
+            GetClassNameW(h, cls, 64);
+            if (wcscmp(cls, L"CabinetWClass") != 0) return TRUE;   // only File Explorer windows, not the desktop or taskbar
+        }
+        f->apps.emplace_back(exe, title);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    static const std::set<std::wstring> kSkip = { L"wincast", L"applicationframehost", L"textinputhost", L"shellexperiencehost", L"searchhost",
+                                                  L"startmenuexperiencehost", L"lockapp", L"systemsettingsbroker" };
+    for (const auto& [exe, title] : found.apps) {
+        if (kSkip.count(exe) || added.count(exe) || !listed.insert(exe).second) continue;
+        const bool known = !Engine::AppShortcuts::KnownApp(exe).title.empty();
+        extras.push_back({ L"Open now", AppTitleFor(exe), known ? L"Shortcuts known" : L"", title, exe });
+    }
+    for (const auto& app : Engine::AppShortcuts::KnownApps()) {
+        if (app.exes.empty() || added.count(app.exes[0]) || listed.count(app.exes[0])) continue;
+        listed.insert(app.exes[0]);
+        extras.push_back({ L"Apps Wincast knows", app.title, L"", L"Not open now", app.exes[0] });
+    }
+    m_pickExtrasNote = L"Its buttons start as everywhere; you change only the ones you want";
+    OpenPicker(L"Add an app", L"", true, [this](const std::wstring& exe) {
+        auto& cfg = ConfigManager::Instance().GetMutableConfig();
+        auto custom = Pad::ParseCustomProfiles(cfg.controllerProfilesJson);
+        const std::wstring id = L"app:" + exe;
+        if (std::none_of(custom.begin(), custom.end(), [&](const Pad::Profile& p) { return p.id == id; })) {
+            Pad::Profile p;
+            p.id = id;
+            p.exe = exe;
+            p.title = AppTitleFor(exe);
+            p.custom = true;
+            custom.push_back(std::move(p));
+            cfg.controllerProfilesJson = Pad::SerializeCustomProfiles(custom);
+            Commit(Change::Other);
+        }
+        const auto list = PadProfileList();
+        for (int i = 0; i < static_cast<int>(list.size()); ++i) if (list[i].id == id) m_padProfile = i;
+        m_padLayer = 0;
+        m_rows = BuildRows();
+        for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) if (m_rows[i].id == kPadProfile) { m_selected = i; m_ensuredSelected = -1; }
+        Toast(L"Added " + AppTitleFor(exe) + L": its buttons are as everywhere until you change one");
+    }, std::move(extras), true);
+}
+
 bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
     namespace Pad = Engine::Pad;
     auto& cfg = ConfigManager::Instance().GetMutableConfig();
@@ -1899,21 +2883,84 @@ bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
     if (row.id >= kPadBindBase && row.id < kPadBindBase + 60) {
         const size_t i = static_cast<size_t>(row.id - kPadBindBase);
         if (i >= m_padRows.size()) return true;
-        auto m = PadMap();
-        const auto& b = m_padRows[i];
-        m.Set(profileId, b.layer, b.button, b.when, StepAction(b.action, dir));
-        saveMap(m);
+        const Pad::Binding b = m_padRows[i];
+        std::wstring title = Pad::ButtonLabel(b.button);
+        if (b.when == Pad::When::Tap) title += L" · tap";
+        else if (b.when == Pad::When::Hold) title += L" · hold";
+        title += std::wstring(L" · ") + Pad::LayerTitle(b.layer);
+        // in an app: its own shortcuts first (its settings file or Wincast's list, plus its menus if it's open)
+        std::vector<PickExtra> extras;
+        std::wstring note;
+        const ProfileChoice& chosen = profiles[static_cast<size_t>(std::clamp(m_padProfile, 0, static_cast<int>(profiles.size()) - 1))];
+        const std::wstring exe = chosen.exe;
+        static const std::wstring kAsEverywhere = L"\x02everywhere";
+        std::wstring current = b.action;
+        if (chosen.custom) {
+            const std::wstring everywhere = PadMap().Action(L"global", b.layer, b.button, b.when);
+            extras.push_back({ L"", L"As everywhere", everywhere.empty() ? std::wstring(L"Nothing") : Engine::Actions::Title(everywhere),
+                               L"What this button does in every other app", kAsEverywhere });
+            if (current.empty()) current = kAsEverywhere;
+        }
+        if (!exe.empty() && exe != L"wincast") {
+            namespace S = Engine::AppShortcuts;
+            std::wstring source;
+            auto list = S::ForApp(exe, &source);
+            if (HWND w = WindowOfApp(exe, m_services.previousWindow ? m_services.previousWindow() : nullptr)) {
+                std::vector<S::Shortcut> menus;
+                for (const auto& m : Engine::Automation::MenuShortcuts(w)) {
+                    const std::wstring chord = Pad::LayoutAi::FindChord(m.accel);
+                    if (!chord.empty()) menus.push_back({ m.group.empty() ? std::wstring(L"Menu") : m.group, m.name, chord });
+                }
+                if (!menus.empty()) source += std::wstring(source.empty() ? L"" : L" and ") + L"its menus";
+                S::Merge(list, menus);
+            }
+            const std::wstring app = AppTitleFor(exe);
+            for (const auto& s : list) extras.push_back({ app + L" \u00B7 " + s.group, s.name, PrettyChord(s.keys), L"", L"keys:" + s.keys });
+            note = list.empty() ? L"No shortcuts known for " + app + L": open it, then Wincast, to read its menus; or record keys below"
+                                : L"From " + source + (list.size() > 250 ? L"" : L". Type to search them");
+        }
+        m_pickExtrasNote = note;   // before OpenPicker builds the rows, so the selection lands on the right one
+        OpenPicker(title, current, true, [this, profileId, b](const std::wstring& id) {
+            auto& c = ConfigManager::Instance().GetMutableConfig();
+            if (id == kAsEverywhere) {
+                // forget this app's change and its own binding for the button: the everywhere one applies again
+                auto overrides = Engine::Pad::ParseOverrides(c.controllerBindingsJson);
+                overrides.erase(Engine::Pad::OverrideKey(profileId, b.layer, b.button, b.when));
+                c.controllerBindingsJson = Engine::Pad::SerializeOverrides(overrides);
+                auto custom = Engine::Pad::ParseCustomProfiles(c.controllerProfilesJson);
+                for (auto& p : custom) {
+                    if (p.id != profileId) continue;
+                    p.bindings.erase(std::remove_if(p.bindings.begin(), p.bindings.end(), [&](const Engine::Pad::Binding& x) {
+                        return x.layer == b.layer && x.button == b.button && x.when == b.when; }), p.bindings.end());
+                }
+                c.controllerProfilesJson = Engine::Pad::SerializeCustomProfiles(custom);
+                Commit(Change::Other);
+                Toast(L"As everywhere");
+                return;
+            }
+            auto m = PadMap();
+            m.Set(profileId, b.layer, b.button, b.when, id);
+            c.controllerBindingsJson = Engine::Pad::SerializeOverrides(m.GetOverrides());
+            Commit(Change::Other);
+            Toast(L"Saved: " + Engine::Actions::Title(id));
+        }, std::move(extras));
+        (void)dir;
         return true;
     }
     if (row.id >= kPadMacroBase && row.id < kPadMacroBase + 30) {
         OpenMacroEditor(row.id - kPadMacroBase);
         return true;
     }
-    if (row.id >= kPadWedgeBase && row.id < kPadWedgeBase + 8) {
-        auto m = PadMap();
+    if (row.id >= kPadWedgeBase && row.id < kPadWedgeBase + Engine::Wheel::kMaxSlices) {
         const int w = row.id - kPadWedgeBase;
-        m.SetWedge(profileId, w, StepAction(m.Wedge(profileId == L"global" ? L"" : profileId, w), dir));
-        saveMap(m);
+        const std::wstring current = PadMap().Wedge(profileId == L"global" ? L"" : profileId, w);
+        OpenPicker(L"Wheel · " + Engine::Wheel::SliceName(w, ConfigManager::Instance().GetConfig().controllerWheelSlices), current, true, [this, profileId, w](const std::wstring& id) {
+            auto m = PadMap();
+            m.SetWedge(profileId, w, id);
+            ConfigManager::Instance().GetMutableConfig().controllerBindingsJson = Engine::Pad::SerializeOverrides(m.GetOverrides());
+            Commit(Change::Other);
+            Toast(L"Saved: " + Engine::Actions::Title(id));
+        });
         return true;
     }
     switch (row.id) {
@@ -1955,6 +3002,50 @@ bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
             return true;
         }
         case kPadRumble: cfg.controllerRumble = !cfg.controllerRumble; Commit(Change::Other); return true;
+        case kPadVibeTest: Engine::PadEngine::PlayCue(Pad::Haptics::Cue::Shortcut); return true;
+        case kPadHintsAlways: cfg.controllerHintsAlways = !cfg.controllerHintsAlways; Commit(Change::Other); return true;
+        case kPadStarter:
+            cfg.controllerFullMap = !cfg.controllerFullMap;
+            Commit(Change::Other);
+            Toast(cfg.controllerFullMap ? L"The full map: LB moves around, RB edits, both for sound" : L"The basic map: A clicks, LB switches apps, RB copies and pastes");
+            return true;
+        case kPadAddApp: OpenAddApp(); return true;
+        case kPadSuggested: {
+            const Pad::Profile* sug = Pad::SuggestedFor(profiles[static_cast<size_t>(std::clamp(m_padProfile, 0, static_cast<int>(profiles.size()) - 1))].exe);
+            if (!sug) return true;
+            auto custom = Pad::ParseCustomProfiles(cfg.controllerProfilesJson);
+            for (auto& p : custom) {
+                if (p.id != profileId) continue;
+                p.bindings = sug->bindings;
+                p.pointLeft = sug->pointLeft;
+                p.pointRight = sug->pointRight;
+                p.editRight = sug->editRight;
+            }
+            cfg.controllerProfilesJson = Pad::SerializeCustomProfiles(custom);
+            auto overrides = Pad::ParseOverrides(cfg.controllerBindingsJson);
+            for (auto it = overrides.begin(); it != overrides.end();) it = it->first.rfind(profileId + L"/", 0) == 0 ? overrides.erase(it) : std::next(it);
+            cfg.controllerBindingsJson = Pad::SerializeOverrides(overrides);
+            Commit(Change::Other);
+            Toast(L"Using Wincast's suggested buttons for " + sug->title);
+            return true;
+        }
+        case kPadVideoRemote:
+            cfg.controllerVideoRemote = !cfg.controllerVideoRemote;
+            m_padProfile = 0;
+            Commit(Change::Other);
+            return true;
+        case kPadSlideClicker:
+            cfg.controllerSlideClicker = !cfg.controllerSlideClicker;
+            m_padProfile = 0;
+            Commit(Change::Other);
+            return true;
+        case kPadWheelButton: {
+            static const wchar_t* const kWheelKeys[] = { L"view", L"l3", L"r3", L"p2" };
+            cfg.controllerWheelButton = kWheelKeys[Wrap(std::max(0, IndexOf(kWheelKeys, cfg.controllerWheelButton)), dir, 4)];
+            Commit(Change::Other);
+            return true;
+        }
+        case kPadWheelPick: cfg.controllerWheelPickA = !cfg.controllerWheelPickA; Commit(Change::Other); return true;
         case kPadHaptics:
             cfg.controllerHaptics = Wrap(std::clamp(cfg.controllerHaptics, 0, 3), dir, 4);
             cfg.controllerRumble = cfg.controllerHaptics > 0;
@@ -1995,7 +3086,7 @@ bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
             cfg.controllerBindingsJson = Pad::SerializeOverrides(overrides);
             m_padProfile = 0;
             Commit(Change::Other);
-            Toast(L"Profile deleted");
+            Toast(L"Removed: that app has the everywhere buttons again");
             return true;
         }
         case kPadLayer: m_padLayer = Wrap(m_padLayer, dir, Pad::kLayerCount); m_rows = BuildRows(); return true;
@@ -2373,6 +3464,20 @@ std::vector<SettingsRow> SettingsController::BuildWelcome() {
         }
     }
     return rows;
+}
+
+void SettingsController::AddProject(const std::wstring& folder) {
+    auto& cfg = ConfigManager::Instance().GetMutableConfig();
+    const std::wstring path = Engine::Workspace::RealPath(Engine::FileOps::Normalize(folder));
+    if (path.empty()) { Toast(L"Not a folder path: " + folder); return; }
+    if (const std::wstring why = ProjectFolderProblem(path); !why.empty()) { Toast(why); return; }
+    for (const auto& p : cfg.aiProjects) {
+        if (Util::ToLowerW(Engine::Workspace::RealPath(p.path)) == Util::ToLowerW(path)) { Toast(L"Already a project"); return; }
+    }
+    if (cfg.aiProjects.size() >= 50) { Toast(L"That's the most projects (50)"); return; }
+    cfg.aiProjects.push_back({ path, true });
+    Commit(Change::Other);
+    Toast(L"Added " + std::filesystem::path(path).filename().wstring() + L": ask the AI about it in the chat");
 }
 
 } // namespace Wincast::UI

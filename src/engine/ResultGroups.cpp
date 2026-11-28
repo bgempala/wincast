@@ -41,8 +41,10 @@ std::wstring SectionFor(const SearchResultItem& item) {
             if (item.accessory == L"Settings") return L"Settings";
             if (item.accessory == L"Tool") return L"Apps & files";   // Task Manager, Registry Editor...
             return L"System";
-        case ItemType::AiChat:
-            return L"Recent chats";
+        case ItemType::AiChat:   // saved conversations, by kind
+            if (item.accessory == L"Writing") return L"Writing tools";
+            if (item.accessory == L"Screen") return L"Screen text";
+            return L"Chats & projects";
     }
     return L"System";
 }

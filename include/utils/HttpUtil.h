@@ -36,6 +36,7 @@ struct HttpStreamResult {
     bool stoppedByCaller = false;  // onChunk returned false
     bool cancelled = false;        // CancelToken fired
     std::string errorBody;         // Body of a non-2xx response (capped)
+    int retryAfterSeconds = -1;    // A non-2xx response's Retry-After header in seconds (-1: none)
     bool ok() const { return transportOk && statusCode >= 200 && statusCode < 300; }
 };
 

@@ -4,6 +4,7 @@
 #include "utils/JsonUtil.h"
 #include "utils/PathUtil.h"
 #include "utils/StringUtil.h"
+#include "Config.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -51,6 +52,16 @@ void LoadLocked() {
     }
 }
 
+// Settings > Clipboard > Keep history for: older unpinned entries go
+void PruneLocked() {
+    const int days = ConfigManager::Instance().GetConfig().clipboardKeepDays;
+    if (days <= 0) return;
+    const long long now = NowMs();
+    const size_t before = g_entries.size();
+    g_entries.erase(std::remove_if(g_entries.begin(), g_entries.end(), [&](const Entry& e) { return Expired(e, now, days); }), g_entries.end());
+    if (g_entries.size() != before) g_dirty = true;
+}
+
 void AddLocked(std::wstring text, bool files) {
     if (Util::TrimW(text).empty()) return;
     if (text.size() > kMaxEntryChars) text.resize(kMaxEntryChars);
@@ -62,7 +73,8 @@ void AddLocked(std::wstring text, bool files) {
     // Over the limit (entries or about 2 million characters in all): drop the oldest unpinned entries
     size_t total = 0;
     for (const auto& e : g_entries) total += e.text.size();
-    while (g_entries.size() > kMaxEntries || total > 2000000) {
+    PruneLocked();
+    while (g_entries.size() > Limit() || total > 2000000) {
         auto it = std::find_if(g_entries.rbegin(), g_entries.rend(), [](const Entry& e) { return !e.pinned; });
         if (it == g_entries.rend()) break;
         total -= it->text.size();
@@ -126,8 +138,27 @@ void Enable(HWND hwnd, bool on) {
     }
 }
 
+// The app that put this on the clipboard (the owner window's process, else the app in front)
+std::wstring CopyingApp() {
+    HWND owner = GetClipboardOwner();
+    if (!owner) owner = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!owner || !GetWindowThreadProcessId(owner, &pid) || !pid) return {};
+    std::wstring path;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buf[MAX_PATH * 2] = {};
+        DWORD n = static_cast<DWORD>(std::size(buf));
+        if (QueryFullProcessImageNameW(h, 0, buf, &n)) path.assign(buf, n);
+        CloseHandle(h);
+    }
+    return path;
+}
+
 void OnClipboardChanged() {
     if (IsPrivateCopy()) return;
+    // Settings > Clipboard > Ignore copies from: those apps' copies are never recorded
+    const auto& ignore = ConfigManager::Instance().GetConfig().clipboardIgnoreApps;
+    if (!ignore.empty() && IgnoredApp(CopyingApp(), ignore)) return;
     bool files = false;
     std::wstring text = FileList();
     if (!text.empty()) files = true;
@@ -149,7 +180,29 @@ void Add(const std::wstring& text, bool files) {
 std::vector<Entry> All() {
     std::lock_guard lock(g_mutex);
     LoadLocked();
+    PruneLocked();
     return g_entries;
+}
+
+size_t Limit() {
+    const int n = ConfigManager::Instance().GetConfig().clipboardMaxItems;
+    return static_cast<size_t>(std::clamp(n <= 0 ? 300 : n, 10, static_cast<int>(kMaxEntries)));
+}
+
+bool Expired(const Entry& e, long long nowMs, int keepDays) {
+    return keepDays > 0 && !e.pinned && nowMs - e.timeMs > static_cast<long long>(keepDays) * 86400000LL;
+}
+
+bool IgnoredApp(const std::wstring& exePath, const std::vector<std::wstring>& ignore) {
+    if (exePath.empty()) return false;
+    std::wstring name = Util::ToLowerW(exePath.substr(exePath.find_last_of(L"\\/") + 1));
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, L".exe") == 0) name.resize(name.size() - 4);
+    for (const auto& raw : ignore) {
+        std::wstring rule = Util::ToLowerW(Util::TrimW(raw));
+        if (rule.size() > 4 && rule.compare(rule.size() - 4, 4, L".exe") == 0) rule.resize(rule.size() - 4);
+        if (!rule.empty() && rule == name) return true;
+    }
+    return false;
 }
 
 std::wstring Preview(const std::wstring& text, size_t max) {

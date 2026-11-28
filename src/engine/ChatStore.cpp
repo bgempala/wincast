@@ -71,6 +71,7 @@ Util::JsonValue MessageJson(const ChatMessage& m) {
     if (m.hidden) o["hidden"] = true;
     if (m.outside) o["outside"] = true;
     if (m.isError) o["error"] = true;
+    if (m.answer) o["answer"] = true;
     if (!m.stats.empty()) o["stats"] = Util::ToUtf8(m.stats);
     if (!m.actionLog.empty()) {
         Util::JsonValue::ArrayType log;
@@ -156,6 +157,7 @@ void WriteIndexLocked() {
         o["created_ms"] = s.createdMs;
         o["updated_ms"] = s.updatedMs;
         o["messages"] = s.messages;
+        o["kind"] = Util::ToUtf8(NormalizeKind(s.kind));
         arr.emplace_back(std::move(o));
     }
     Util::JsonValue::ObjectType root;
@@ -184,6 +186,7 @@ void EnsureLoadedLocked() {
                 s.createdMs = o["created_ms"].as_int64(0);
                 s.updatedMs = o["updated_ms"].as_int64(0);
                 s.messages = o["messages"].as_int(0);
+                s.kind = NormalizeKind(Util::ToWide(o["kind"].as_string()));
                 g_list.push_back(std::move(s));
             }
             SortLocked();
@@ -274,6 +277,7 @@ std::vector<ChatMessage> ForDisk(const std::vector<ChatMessage>& messages) {
         c.hidden = m.hidden;
         c.outside = m.outside;
         c.isError = m.isError;
+        c.answer = m.answer;
         c.stats = m.stats;
         c.toolCallsJson = m.toolCallsJson;
         c.toolName = m.toolName;
@@ -299,6 +303,8 @@ uint64_t Fingerprint(const std::vector<ChatMessage>& messages) {
 std::string Serialize(const Chat& chat) {
     Util::JsonValue::ObjectType root;
     root["version"] = 1;
+    root["kind"] = Util::ToUtf8(NormalizeKind(chat.info.kind));
+    if (!chat.source.empty()) root["source"] = Util::ToUtf8(chat.source);
     root["title"] = Util::ToUtf8(chat.info.title);
     root["created_ms"] = chat.info.createdMs;
     root["updated_ms"] = chat.info.updatedMs;
@@ -324,6 +330,7 @@ std::optional<Chat> Parse(std::string_view json, const std::wstring& id) {
         m.hidden = o["hidden"].as_bool(false);
         m.outside = o["outside"].as_bool(false);
         m.isError = o["error"].as_bool(false);
+        m.answer = o["answer"].as_bool(false);
         m.stats = Util::ToWide(o["stats"].as_string());
         if (o["log"].is_array()) {
             for (size_t k = 0; k < o["log"].size(); ++k) m.actionLog.push_back(Util::ToWide(o["log"][k].as_string()));
@@ -340,7 +347,34 @@ std::optional<Chat> Parse(std::string_view json, const std::wstring& id) {
     chat.info.createdMs = root["created_ms"].as_int64(0);
     chat.info.updatedMs = root["updated_ms"].as_int64(chat.info.createdMs);
     chat.info.messages = VisibleCount(chat.messages);
+    chat.info.kind = NormalizeKind(Util::ToWide(root["kind"].as_string()));
+    chat.source = Util::ToWide(root["source"].as_string());
     return chat;
+}
+
+const std::vector<std::wstring>& Kinds() {
+    static const std::vector<std::wstring> kinds = { L"chat", L"screen", L"writing" };
+    return kinds;
+}
+
+std::wstring NormalizeKind(const std::wstring& kind) {
+    const std::wstring k = Util::ToLowerW(kind);
+    return k == L"writing" || k == L"screen" ? k : L"chat";
+}
+
+std::wstring SectionName(const std::wstring& kind) {
+    const std::wstring k = NormalizeKind(kind);
+    return k == L"writing" ? L"Writing tools" : k == L"screen" ? L"Screen text" : L"Chats & projects";
+}
+
+std::vector<Summary> Grouped(const std::vector<Summary>& chats, const std::wstring& query, size_t perKind) {
+    std::vector<Summary> out;
+    for (const auto& kind : Kinds()) {
+        std::vector<Summary> ofKind;
+        for (const auto& c : chats) if (NormalizeKind(c.kind) == kind) ofKind.push_back(c);
+        for (auto& c : Match(ofKind, query, perKind)) out.push_back(std::move(c));
+    }
+    return out;
 }
 
 std::vector<Summary> Match(const std::vector<Summary>& chats, const std::wstring& query, size_t maxCount) {
@@ -395,7 +429,7 @@ std::wstring FormatWhen(long long utcMs) {
 
 // ---- Storage ----------------------------------------------------------------------------------------------------
 
-std::wstring Save(const std::wstring& id, const std::vector<ChatMessage>& messages) {
+std::wstring Save(const std::wstring& id, const std::vector<ChatMessage>& messages, const std::wstring& kind, const std::wstring& source) {
     if (!WorthSaving(messages)) return {};
     std::lock_guard lock(g_mutex);
     EnsureLoadedLocked();
@@ -410,6 +444,8 @@ std::wstring Save(const std::wstring& id, const std::vector<ChatMessage>& messag
     chat.info.title = MakeTitle(chat.messages);
     chat.info.preview = MakePreview(chat.messages);
     chat.info.messages = VisibleCount(chat.messages);
+    chat.info.kind = NormalizeKind(kind);
+    chat.source = source;
     if (!WriteAtomic(PathFor(chat.info.id), Serialize(chat))) return {};
 
     if (existing != g_list.end()) g_list.erase(existing);
@@ -449,6 +485,19 @@ bool Remove(const std::wstring& id) {
     const bool listed = g_list.size() != before;
     if (listed) WriteIndexLocked();
     return deleted || listed;
+}
+
+int RemoveOlderThan(int days, long long nowMs) {
+    if (days <= 0) return 0;
+    const long long cutoff = nowMs - static_cast<long long>(days) * 86400000LL;
+    std::vector<std::wstring> old;
+    for (const auto& s : List()) {
+        const long long when = s.updatedMs ? s.updatedMs : s.createdMs;
+        if (when > 0 && when < cutoff) old.push_back(s.id);
+    }
+    int removed = 0;
+    for (const auto& id : old) removed += Remove(id) ? 1 : 0;
+    return removed;
 }
 
 int RemoveAll() {

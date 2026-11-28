@@ -24,6 +24,7 @@ public:
 
     const std::map<std::wstring, WebEngine>& GetWebEngines() const { return m_webEngines; }
     void AddOrUpdateWebEngine(const WebEngine& engine);
+    void RemoveWebEngine(const std::wstring& prefix);
 
     std::wstring GetConfigFilePath() const;
 

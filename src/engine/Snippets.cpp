@@ -89,17 +89,20 @@ void Matcher::Backspace() {
     if (!m_typed.empty()) m_typed.pop_back();
 }
 
-std::optional<Snippet> Matcher::Take(const std::vector<Snippet>& snippets) {
+std::optional<Snippet> Matcher::Take(const std::vector<Snippet>& snippets, bool afterSpace) {
+    if (afterSpace && (m_typed.empty() || m_typed.back() != L' ')) return std::nullopt;
+    const std::wstring typed = afterSpace ? m_typed.substr(0, m_typed.size() - 1) : m_typed;
     const Snippet* best = nullptr;
     for (const auto& s : snippets) {
-        if (!EndsWithNoCase(m_typed, s.trigger)) continue;
+        if (s.trigger.empty() || !EndsWithNoCase(typed, s.trigger)) continue;
         // A trigger glued onto a word ("foo:date") is not a trigger
-        const size_t before = m_typed.size() - s.trigger.size();
-        if (before > 0 && iswalnum(m_typed[before - 1])) continue;
+        const size_t before = typed.size() - s.trigger.size();
+        if (before > 0 && iswalnum(typed[before - 1])) continue;
         if (!best || s.trigger.size() > best->trigger.size()) best = &s;
     }
     if (!best) return std::nullopt;
     Snippet found = *best;
+    found.afterSpace = afterSpace;
     m_typed.clear();
     return found;
 }

@@ -87,8 +87,13 @@ struct Settings {
     double rampBoost = 1.0;
     uint32_t paddle[2] = { 0, 0 };
     std::vector<Pad::Macros::Macro> macros;
+    int wheelSlices = 8;
     std::vector<Pad::Profile> customProfiles;
     Pad::Overrides overrides;
+    Pad::MapChoice mapChoice;             // the full or basic map, and the video remote / slide clicker
+    uint32_t wheelButton = Pad::View;     // held to show the wheel
+    bool wheelPickA = false;              // A runs the slice (else letting go of the wheel button)
+    bool hintsAlways = true;              // the layer card shows after the delay even with other buttons down
 };
 
 enum class Command { AnswerYes, AnswerAlways, AnswerNotNow, Lock, Unlock, Wake, Config };
@@ -170,7 +175,13 @@ Settings ReadSettings() {
     s.paddle[0] = Pad::ButtonsFromIds(c.controllerPaddleLeft) & 0xFFFF;
     s.paddle[1] = Pad::ButtonsFromIds(c.controllerPaddleRight) & 0xFFFF;
     s.macros = Pad::Macros::Parse(c.controllerMacrosJson);
+    s.wheelSlices = c.controllerWheelSlices;
     s.customProfiles = Pad::ParseCustomProfiles(c.controllerProfilesJson);
+    s.mapChoice = { c.controllerFullMap, c.controllerVideoRemote, c.controllerSlideClicker };
+    s.wheelButton = Pad::WheelButtonFromId(c.controllerWheelButton);
+    Pad::SetWheelButton(s.wheelButton);   // also for Settings and the hint panel, before the reading thread applies it
+    s.wheelPickA = c.controllerWheelPickA;
+    s.hintsAlways = c.controllerHintsAlways;
     std::vector<std::pair<std::wstring, std::wstring>> names;
     for (const auto& m : s.macros) names.emplace_back(m.id, m.name);
     Actions::SetMacroNames(names);   // titles in Settings, hints and the wheel
@@ -220,7 +231,26 @@ bool IsMediaFullScreen(HWND hwnd, const std::wstring& exe) {
     if (!GetWindowRect(hwnd, &wr)) return false;
     MONITORINFO mi = { sizeof(mi) };
     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return false;
-    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top && wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+    // exactly the monitor: a maximized browser (all of the screen when the taskbar hides itself) is not a video
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const Pad::ScreenRect w{ wr.left, wr.top, wr.right, wr.bottom };
+    const Pad::ScreenRect m{ mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
+    return Pad::IsFullScreenWindow(w, m, IsZoomed(hwnd) != FALSE, (style & WS_CAPTION) == WS_CAPTION);
+}
+
+// Nothing in front: a window closed under the pointer (Explorer's close button) and Windows gave the focus to no
+// one, so every key the pad sends goes nowhere until Alt+Tab. Give the focus to the window under the pointer, or the
+// desktop, before the key goes out.
+void EnsureForeground() {
+    if (GetForegroundWindow()) return;
+    POINT pt{};
+    HWND w = GetCursorPos(&pt) ? WindowFromPoint(pt) : nullptr;
+    if (w) w = GetAncestor(w, GA_ROOT);
+    if (!w || !IsWindowVisible(w)) w = FindWindowW(L"Progman", nullptr);
+    if (!w) return;
+    const bool ok = Engine::Automation::BringToForeground(w);
+    Log::Info("pad", std::wstring(L"nothing was in front: focus to ") + (Engine::Automation::AppOfWindow(w).empty() ? L"(unknown)" : Engine::Automation::AppOfWindow(w)) +
+                         (ok ? L"" : L" (refused)"));
 }
 
 bool SelfElevated() {
@@ -278,6 +308,7 @@ private:
     int m_shuttle = 0;                           // Resolve: -3..3 (J / K / L presses)
     int m_wedge = -1;
     bool m_wheelShown = false;
+    bool m_wheelPicked = false;                  // A ran a slice: the wheel stays closed until its key is let go
     int m_wheelPosted = -2;                      // the wedge last sent to the overlay (-2 = none sent)
     Pad::Layer m_hintLayer = Pad::Layer::Point;
     bool m_hintShown = false;
@@ -288,6 +319,7 @@ private:
     std::wstring m_lastDiag;                     // the last "in front" line written to the log
     // vibration
     Pad::Haptics::Player m_haptic;
+    int m_motorOffResends = 0;
     void Cue(Pad::Haptics::Cue cue, uint64_t now = 0);
     bool m_batteryWarned = false;
     bool m_atEdge = false;
@@ -376,7 +408,7 @@ const wchar_t* const kPracticeSteps[] = {
     L"Click with RT (the right trigger)",
     L"Scroll with the right stick",
     L"Hold RB: a panel shows what the buttons do",
-    L"Hold View, push the right stick to a slice, let go",
+    L"Hold View (or your wheel button), push the right stick to a slice, let go",
 };
 constexpr int kPracticeCount = 5;
 } // namespace
@@ -548,7 +580,8 @@ void Runner::ApplySettings(const Settings& s) {
     in.paddle[1] = s.paddle[1];
     m_input.SetSettings(in);
     m_map.SetOverrides(s.overrides);
-    m_map.SetCustomProfiles(s.customProfiles);
+    m_map.Configure(s.customProfiles, s.mapChoice);
+    Pad::SetWheelButton(s.wheelButton);
     m_fg = nullptr;   // pick the profile again (a new custom profile may apply to the app in front)
 }
 
@@ -671,8 +704,8 @@ void Runner::CheckForeground(uint64_t now) {
     auto sig = GameDetect::Gather(fg);
     std::wstring app = L"global";
     if (m_fgIsWincast) app = L"wincast";
-    else if (IsSlideShow(fg)) app = L"slideshow";
-    else if (IsMediaFullScreen(fg, sig.exeName)) app = L"media";
+    else if (m_map.FindProfile(L"slideshow") && IsSlideShow(fg)) app = L"slideshow";
+    else if (m_map.FindProfile(L"media") && IsMediaFullScreen(fg, sig.exeName)) app = L"media";
     else if (const Pad::Profile* p = Pad::ProfileForApp(m_map.Profiles(), sig.exeName)) app = p->id;
     if (app != m_app) {
         // a different set of bindings: let go of what the old one held
@@ -735,11 +768,19 @@ void Runner::ReleaseHeld(uint32_t button) {
     m_repeats.erase(std::remove_if(m_repeats.begin(), m_repeats.end(), [button](const Repeat& r) { return r.button == button; }), m_repeats.end());
 }
 
+// Moving around rather than doing something: no tap (holding an arrow would buzz all the way)
+bool IsNavigation(const std::wstring& id) {
+    static const wchar_t* const kNav[] = { L"up", L"down", L"left", L"right", L"page_up", L"page_down", L"home", L"end", L"tab", L"shift_tab" };
+    for (const wchar_t* n : kNav) if (id == n) return true;
+    return id.rfind(L"scroll", 0) == 0 || id.rfind(L"select_", 0) == 0;
+}
+
 void Runner::RunAction(const std::wstring& id, uint32_t button, bool down, bool fromRepeat, bool oneShot) {
     if (id.empty()) return;
     g_lastInput = GetTickCount64();
     if (id == L"wincast_dwim" && !fromRepeat) Cue(down ? Pad::Haptics::Cue::VoiceStart : Pad::Haptics::Cue::VoiceStop);
     if (Actions::IsWincastAction(id)) {
+        if (down && !fromRepeat && id != L"wincast_dwim") Cue(Pad::Haptics::Cue::Shortcut);   // a tap: it did something
         const Actions::Action* a = Actions::Find(id);
         if (oneShot && down && a && a->kind == Actions::Kind::Held) {
             // a Held Wincast action from a tap: press and let go
@@ -763,6 +804,8 @@ void Runner::RunAction(const std::wstring& id, uint32_t button, bool down, bool 
         Post(std::move(ev));
         return;
     }
+    // a key with no window in front would be lost (clicks find their own window under the pointer)
+    if (down && !fromRepeat && id.rfind(L"mouse_", 0) != 0 && id != L"right_click") EnsureForeground();
     if (id == L"pad_keyboard") {
         if (down) { if (m_keyboard) KeyboardClose(); else KeyboardOpen(); }
         return;
@@ -772,6 +815,7 @@ void Runner::RunAction(const std::wstring& id, uint32_t button, bool down, bool 
         const Pad::Macros::Macro* found = Pad::Macros::Find(m_s.macros, id.substr(6));
         if (!found || g_macroRunning.exchange(true)) return;   // one macro at a time
         g_macroCancel = false;
+        Cue(Pad::Haptics::Cue::Shortcut);
         std::thread([macro = *found]() {
             Pad::Macros::Runner r;
             r.keys = [](const std::wstring& chord) { Actions::KeyChord(Actions::ParseChord(chord)); };
@@ -825,6 +869,7 @@ void Runner::RunAction(const std::wstring& id, uint32_t button, bool down, bool 
     if (!Actions::Perform(id, true) && id.rfind(L"keys:", 0) == 0) { Cue(Pad::Haptics::Cue::Refused); return; }   // a refused chord
     if (m_app == L"resolve" && (id == L"left" || id == L"right")) Cue(Pad::Haptics::Cue::Jog);
     else if (id == L"volume_up" || id == L"volume_down" || id == L"brightness_up" || id == L"brightness_down") Cue(Pad::Haptics::Cue::Step);
+    else if (!fromRepeat && !IsNavigation(id)) Cue(Pad::Haptics::Cue::Shortcut);   // a shortcut ran: one short tap (not plain arrows, scrolling or held repeats)
     if (a && a->kind == Actions::Kind::Repeat && !fromRepeat && !oneShot && (m_input.Held() & button)) {
         const uint32_t interval = (id == L"brightness_up" || id == L"brightness_down") ? 250 : (id.rfind(L"volume", 0) == 0 ? 90 : 55);
         m_repeats.push_back({ button, id, GetTickCount64() + 380, interval });
@@ -904,14 +949,16 @@ void Runner::OnEvent(const Pad::Event& e, uint64_t now) {
     }
 
     // Layer keys: leaving a layer ends what it held open (the window switcher), the wheel runs its wedge
-    if (e.gesture == G::Release && (e.button & Pad::kLayerButtons)) {
+    if (e.gesture == G::Release && (e.button & Pad::LayerButtons())) {
         if (e.button == Pad::LB) { m_altTab.End(); if (m_switcher) SwitcherEnd(true); }
-        if (e.button == Pad::View && m_wheelShown) {
+        if (e.button == Pad::WheelButton()) {
             const int wedge = m_wedge;
-            HideWheel();
-            if (wedge >= 0) {
+            const bool run = m_wheelShown && !m_s.wheelPickA;   // with "pick with A", letting go only closes it
+            if (m_wheelShown) HideWheel();
+            m_wheelPicked = false;
+            if (run && wedge >= 0) {
                 Cue(Pad::Haptics::Cue::Choose, now);
-                RunAction(m_map.Wedge(m_app, wedge), 0, true);
+                RunAction(m_map.Wedge(m_app, wedge), 0, true, false, true);   // one-shot: a held action presses and lets go
                 if (m_practice == 4) PracticeAdvance();
             }
         }
@@ -919,9 +966,27 @@ void Runner::OnEvent(const Pad::Event& e, uint64_t now) {
 
     if (e.gesture == G::Release) { ReleaseHeld(e.button); return; }
 
+    // "Pick with A": A runs the slice the right stick points at, and the wheel closes
+    if (e.gesture == G::Press && e.button == Pad::A && m_wheelShown && m_s.wheelPickA) {
+        const int wedge = m_wedge;
+        HideWheel();
+        m_wheelPicked = true;
+        m_input.MarkUsed(Pad::A | Pad::WheelButton());
+        if (wedge >= 0) {
+            Cue(Pad::Haptics::Cue::Choose, now);
+            RunAction(m_map.Wedge(m_app, wedge), 0, true, false, true);
+            if (m_practice == 4) PracticeAdvance();
+        } else {
+            Cue(Pad::Haptics::Cue::Refused, now);
+        }
+        return;
+    }
+    // the wheel key's own hold is the wheel, never its hold binding (R3 held = keyboard, when R3 isn't the wheel key)
+    if (e.gesture == G::Hold && e.button == Pad::WheelButton()) return;
+
     // A layer key pressed while a mouse button is held down by another button: let the mouse button go first, so a
     // trigger held as if it were a modifier doesn't drag or open menus while the layer is used
-    if (e.gesture == G::Press && (e.button & Pad::kLayerButtons)) {
+    if (e.gesture == G::Press && (e.button & Pad::LayerButtons())) {
         for (auto it = m_heldActions.begin(); it != m_heldActions.end();) {
             if (it->action.rfind(L"mouse_", 0) == 0 && it->button != e.button) {
                 const std::wstring action = it->action;
@@ -936,7 +1001,7 @@ void Runner::OnEvent(const Pad::Event& e, uint64_t now) {
     const uint32_t others = e.held & ~e.button;
     const Pad::Layer layer = Pad::LayerFor(e.gesture == G::Tap ? e.held : others);
     // a layer key being pressed only picks the layer
-    if (e.gesture == G::Press && (e.button & Pad::kLayerButtons) && Pad::LayerFor(e.held) != layer) return;
+    if (e.gesture == G::Press && (e.button & Pad::LayerButtons()) && Pad::LayerFor(e.held) != layer) return;
 
     switch (e.gesture) {
         case G::Press: RunAction(m_map.Action(m_app, layer, e.button, Pad::When::Press), e.button, true); break;
@@ -957,7 +1022,7 @@ void Runner::Sticks(const Pad::Frame& f, double dt, uint64_t now) {
     const Pad::Vec aimL = Pad::StickAim(f.lx, f.ly, Deadzone(true), m_reachLeft.Reach());
     const Pad::Vec aimR = Pad::StickAim(f.rx, f.ry, Deadzone(false), m_reachRight.Reach());
     if (m_keyboard) { KeyboardSticks(f, left, right, now); return; }
-    if ((leftMoving || rightMoving) && (held & Pad::kLayerButtons)) m_input.MarkUsed(held & Pad::kLayerButtons);
+    if ((leftMoving || rightMoving) && (held & Pad::LayerButtons())) m_input.MarkUsed(held & Pad::LayerButtons());
     if (leftMoving || rightMoving) g_lastInput = now;
 
     auto dirRepeat = [&](uint32_t dir, uint32_t& last, uint64_t& next, const wchar_t* up, const wchar_t* down, const wchar_t* lft, const wchar_t* rgt, uint32_t interval) {
@@ -1132,12 +1197,12 @@ void Runner::Sticks(const Pad::Frame& f, double dt, uint64_t now) {
             break;
     }
 
-    // The wheel: shown while View is held on its own, the right stick picks a wedge
-    if (layer == Pad::Layer::Wheel) {
-        const int sector = Pad::StickSector(aimR, 0.5);
+    // The wheel: shown while its key (View unless changed) is held on its own, the right stick picks a wedge
+    if (layer == Pad::Layer::Wheel && !m_wheelPicked) {
+        const int sector = Pad::StickSector(aimR, 0.5, m_s.wheelSlices);
         if (sector >= 0 && sector != m_wedge) {
             m_wedge = sector;
-            m_input.MarkUsed(Pad::View);
+            m_input.MarkUsed(Pad::WheelButton());
             Cue(Pad::Haptics::Cue::Detent, now);
         }
         if (!m_wheelShown && (sector >= 0 || now - m_layerSince >= 220)) m_wheelShown = true;
@@ -1151,6 +1216,8 @@ void Runner::Sticks(const Pad::Frame& f, double dt, uint64_t now) {
         }
     } else if (m_wheelShown) {
         HideWheel();
+    } else if (layer != Pad::Layer::Wheel) {
+        m_wheelPicked = false;
     }
 }
 
@@ -1192,13 +1259,10 @@ void Runner::Hints(uint64_t now) {
         }
     }
     if (layer == Pad::Layer::Point || layer == Pad::Layer::Wheel || m_s.hintMs == 0 || m_hintShown) return;
-    // only for someone who paused: any other button down means they know what they're doing
-    if (m_input.Held() & ~Pad::kLayerButtons) return;
-    // a layer you know well waits longer before explaining itself (up to ~0.9 s after about 30 uses)
-    const int uses = m_layerUses[static_cast<size_t>(layer)];
-    const double learned = std::min(1.0, uses / 30.0);
-    const uint64_t wait = static_cast<uint64_t>(m_s.hintMs + (std::max<uint32_t>(m_s.hintMs, 900) - m_s.hintMs) * learned);
-    if (now - m_layerSince < wait) return;
+    // "Only when I pause": any other button down means they know what they're doing. Otherwise (the default) the
+    // card always comes after the same delay, so it never seems to appear at random.
+    if (!m_s.hintsAlways && (m_input.Held() & ~Pad::LayerButtons())) return;
+    if (now - m_layerSince < m_s.hintMs) return;
     m_hintShown = true;
     UiEvent ev;
     ev.kind = UiEvent::Kind::Hints;
@@ -1347,18 +1411,6 @@ void Runner::Run() {
             Log::Info("pad", fromHid ? std::wstring(L"controller connected: ") + Pad::Hid::KindName(m_hid.kind())
                                      : L"controller connected in slot " + std::to_wstring(m_slot));
         }
-        // vibration: cues from other threads, then whatever the player says now
-        if (const int ext = g_extCue.exchange(-1); ext >= 0) Cue(static_cast<Pad::Haptics::Cue>(ext), now);
-        {
-            uint16_t low = 0, high = 0;
-            if (m_haptic.Tick(now, low, high)) {
-                if (fromHid) m_hid.Rumble(static_cast<uint8_t>(low >> 8), static_cast<uint8_t>(high >> 8));
-                else if (m_x.setState) {
-                    XVibration v{ low, high };
-                    m_x.setState(static_cast<DWORD>(m_slot), &v);
-                }
-            }
-        }
         // a macro started / finished
         if (g_macroRunning != m_macroWasRunning) {
             m_macroWasRunning = g_macroRunning;
@@ -1431,9 +1483,32 @@ void Runner::Run() {
             Hints(now);
         }
 
-        // ~125 Hz while in control and moving, 60 Hz in control, 15 Hz otherwise (wake combo and the card)
+        // vibration: cues from other threads, then whatever the player says now (after this pass's own cues, so a tap
+        // starts the moment its button does)
+        if (const int ext = g_extCue.exchange(-1); ext >= 0) Cue(static_cast<Pad::Haptics::Cue>(ext), GetTickCount64());
+        {
+            const uint64_t hnow = GetTickCount64();
+            uint16_t low = 0, high = 0;
+            const bool changed = m_haptic.Tick(hnow, low, high);
+            if (changed && (low || high)) m_motorOffResends = 0;
+            else if (changed) m_motorOffResends = 3;   // a wireless dongle can drop the "stop": say it again
+            const bool resendOff = !changed && !low && !high && m_motorOffResends > 0;
+            if (resendOff) --m_motorOffResends;
+            if (changed || resendOff) {
+                if (fromHid) m_hid.Rumble(static_cast<uint8_t>(low >> 8), static_cast<uint8_t>(high >> 8));
+                else if (m_x.setState) {
+                    XVibration v{ low, high };
+                    m_x.setState(static_cast<DWORD>(m_slot), &v);
+                }
+            }
+        }
+
+        // ~125 Hz while in control and moving, 60 Hz in control, 15 Hz otherwise (wake combo and the card);
+        // sooner when a vibration step ends, so taps keep their length
         const bool busy = m_session.Controlling() && (now - g_lastInput < 1500 || m_input.Held());
-        const int periodMs = m_session.Controlling() ? (busy ? 8 : 16) : (g_capture || g_live ? 16 : 66);
+        int periodMs = m_session.Controlling() ? (busy ? 8 : 16) : (g_capture || g_live ? 16 : 66);
+        if (const uint32_t next = m_haptic.MsToNextChange(GetTickCount64()); next > 0) periodMs = std::min<int>(periodMs, static_cast<int>(next));
+        else if (m_motorOffResends > 0) periodMs = std::min(periodMs, 15);
         if (timer) {
             LARGE_INTEGER due;
             due.QuadPart = -static_cast<LONGLONG>(periodMs) * 10000;

@@ -1,12 +1,14 @@
 #include "engine/McpServer.h"
 #include "engine/AiTools.h"
 #include "engine/Automation.h"
+#include "engine/CodeTools.h"
 #include "Config.h"
 #include "Version.h"
 #include "utils/StringUtil.h"
 #include <windows.h>
 #include <objbase.h>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <set>
 
@@ -132,6 +134,7 @@ Json ToolList() {
         const Json& fn = (*defs)[i]["function"];
         const std::wstring name = Util::ToWide(fn["name"].as_string());
         if (name.rfind(L"controller_", 0) == 0) continue;   // the controller lives in the running Wincast, not here
+        if (name == L"remember") continue;                   // the user's memory is for Wincast's own chats
         Json::ObjectType t;
         t["name"] = fn["name"];
         t["description"] = fn["description"];
@@ -184,11 +187,15 @@ std::optional<Json> Handle(const Json& msg, const Approver& approve) {
     if (method == "tools/call") {
         const std::string name = msg["params"]["name"].as_string();
         T::Call call = CallFrom(name, msg["params"]["arguments"]);
-        if (!T::IsBuiltIn(call.name)) return ErrorReply(id, -32602, "Unknown tool: " + name);
+        if (!T::IsBuiltIn(call.name) || call.name == L"remember") return ErrorReply(id, -32602, "Unknown tool: " + name);
 
         // The window steps act on: the one the user was in (kept fresh until a tool picks an app)
         if (!s.ctx.target.hwnd || !IsWindow(s.ctx.target.hwnd)) Automation::TargetFromWindow(OriginWindow(), s.ctx.origin);
         s.ctx.modelHasVision = true;
+        if (!s.ctx.code) {   // project work: the active project, files read and checkpoints, for this connection
+            s.ctx.code = std::make_shared<Code::Session>();
+            s.ctx.code->chatId = L"mcp";
+        }
 
         const T::Mode mode = T::ModeFromConfig(ConfigManager::Instance().GetConfig().aiPermission);
         T::Decision d = T::Classify(call, s.ctx, mode);

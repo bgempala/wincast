@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <set>
 
 namespace Wincast::UI {
 
@@ -133,8 +134,8 @@ private:
     void EnterWritingMenu();
     void RefreshWritingResults();
     void ExecuteWritingItem(const SearchResultItem& item);
-    void StartWriting(const std::wstring& instruction, const std::wstring& title, bool summarize);
-    void BeginWriteJob(const std::wstring& userBubble, bool addUserBubble);
+    void StartWriting(const std::wstring& instruction, const std::wstring& title, bool summarize, bool answer = false);
+    void BeginWriteJob(const std::wstring& userBubble, bool addUserBubble, const std::wstring& modelText = L"");
     void RunNextWriteStep();
     void OnWriteStepDone();
     void FinalizeWriting();
@@ -206,6 +207,7 @@ private:
     void SetTargetHeight(float dips, bool animate);
     void ApplyHeight(float dips);
     void AnimTick();
+    void UpdateTourTimer();   // the Settings tour's stage moves: draw about 30 times a second while it does
     void StopTimersIfIdle();
     void RenderFrame();
     void Invalidate();
@@ -213,6 +215,7 @@ private:
     HWND m_hWnd = nullptr;
     std::unique_ptr<Renderer> m_renderer;
     bool m_visible = false;
+    ULONGLONG m_hiddenAt = 0;          // when the bar was last hidden (Settings > General > Start fresh)
     bool m_trackingMouse = false;
 
     // Search state
@@ -259,6 +262,8 @@ private:
 
     // Native tool calling
     Engine::Ai::Tools::Context m_toolCtx;             // the task's windows and whether the model read outside text
+    std::shared_ptr<Engine::Code::Session> m_codeSession;   // project work of this chat (made with the first request)
+    bool m_codeTask = false;                          // this request uses the project tools: longer task limits
     std::wstring m_aiWorkFolder;                     // the AI sandbox's folder for this chat (run_command / save_work_files)
     std::vector<Engine::Ai::Tools::Call> m_pendingCalls; // tool calls waiting for Enter
     std::shared_ptr<std::atomic<bool>> m_toolCancel;  // the running tool round
@@ -273,6 +278,14 @@ private:
     std::wstring m_pendingAskMode;
 
     // Folder jump state
+    std::set<std::pair<size_t, int>> m_aiExpanded;
+    size_t m_aiCopied = static_cast<size_t>(-1);     // the answer just copied, and when (its button shows a check)
+    ULONGLONG m_aiCopiedAt = 0;
+    size_t m_aiSpeaking = static_cast<size_t>(-1);   // the answer being read aloud
+    void CopyAnswer(size_t index);
+    void ToggleReadAloud(size_t index);
+    size_t LatestAnswerIndex() const;   // the chat's unfolded "Thinking" / step rows (message, item)
+    int m_historyIndex = -1;             // which search history entry the bar shows (Up arrow)
     bool m_jumping = false;              // the list shows folders to jump an Open / Save dialog to
     HWND m_jumpDialog = nullptr;
     std::vector<std::wstring> m_jumpFolders;
@@ -300,7 +313,10 @@ private:
         bool hiddenPhase = false;        // the running step's output is not shown
         size_t segmentStart = 0;         // where the running step's output starts in the answer
         bool running = false;
-        std::wstring result;             // the finished text
+        std::wstring result;             // the latest version (what Enter pastes); answers don't change it
+        std::vector<std::wstring> versions;   // every version of this session, oldest first ("undo" steps back)
+        bool answer = false;             // the running request is answered in words (Explain, a question), not a version
+        bool useHistory = false;         // the running request sends the whole session (a follow-up)
         std::vector<Engine::TextTools::DiffSpan> diff;
     };
     bool m_writing = false;              // the list shows the writing menu / the chat view shows a writing result
@@ -348,6 +364,9 @@ private:
     static constexpr UINT_PTR TIMER_PAD_DEVICES = 7;  // a device arrived: look for a controller once things settle
     static constexpr UINT_PTR TIMER_DWIM_VOICE = 8;   // hold Y: start voice typing once the chat box has the focus
     static constexpr UINT_PTR TIMER_DWIM_SUBMIT = 9;  // Y let go: send what was dictated
+    static constexpr UINT_PTR TIMER_DESKTOP_WHEEL = 10;   // the keyboard & mouse wheel follows the pointer
+    static constexpr UINT_PTR TIMER_TOUR = 11;            // the welcome tour's animations
+    bool m_tourTimer = false;
     int m_focusRetries = 0;
     // What ApplyTheme last told Windows, so reopening doesn't repeat the compositor calls
     int m_appliedDark = -1;

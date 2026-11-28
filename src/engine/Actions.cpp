@@ -16,86 +16,86 @@ namespace {
 
 const std::vector<Action> kCatalog = {
     // Wincast's own features (run by the main window)
-    { L"wincast_open",      L"Open Wincast",                 L"Wincast", Kind::Instant, L"" },
-    { L"wincast_ai",        L"Ask Wincast's AI",             L"Wincast", Kind::Instant, L"" },
-    { L"wincast_dwim",      L"Say it, Wincast does it",      L"Wincast", Kind::Held,    L"" },
-    { L"wincast_writing",   L"Writing tools",                L"Wincast", Kind::Instant, L"" },
-    { L"wincast_clipboard", L"Clipboard history",            L"Wincast", Kind::Instant, L"" },
-    { L"wincast_ocr",       L"Copy text from the screen",    L"Wincast", Kind::Instant, L"" },
-    { L"wincast_settings",  L"Wincast settings",             L"Wincast", Kind::Instant, L"" },
+    { L"wincast_open",      L"Open Wincast",                 L"Wincast", Kind::Instant, L"", L"Opens the Wincast search bar" },
+    { L"wincast_ai",        L"Ask Wincast's AI",             L"Wincast", Kind::Instant, L"", L"Opens the AI chat, ready to type or speak" },
+    { L"wincast_dwim",      L"Say it, Wincast does it",      L"Wincast", Kind::Held,    L"", L"Hold, say what you want, let go: the AI does it", true },
+    { L"wincast_writing",   L"Writing tools",                L"Wincast", Kind::Instant, L"", L"Rewrite, fix or translate the text you selected" },
+    { L"wincast_clipboard", L"Clipboard history",            L"Wincast", Kind::Instant, L"", L"Shows what you copied recently, to paste again" },
+    { L"wincast_ocr",       L"Copy text from the screen",    L"Wincast", Kind::Instant, L"", L"Select an area of the screen and copy its text" },
+    { L"wincast_settings",  L"Wincast settings",             L"Wincast", Kind::Instant, L"", L"Opens Wincast's settings" },
     // Windows
-    { L"start",          L"Start menu",               L"Windows", Kind::Instant, L"lwin" },
-    { L"task_view",      L"All windows",              L"Windows", Kind::Instant, L"win+tab" },
-    { L"desktop",        L"Show the desktop",         L"Windows", Kind::Instant, L"win+d" },
-    { L"alt_tab_next",   L"Next window",              L"Windows", Kind::Repeat,  L"" },
-    { L"alt_tab_prev",   L"Previous window",          L"Windows", Kind::Repeat,  L"" },
-    { L"desktop_next",   L"Next desktop",             L"Windows", Kind::Instant, L"ctrl+win+right" },
-    { L"desktop_prev",   L"Previous desktop",         L"Windows", Kind::Instant, L"ctrl+win+left" },
-    { L"snap_left",      L"Window to the left",       L"Windows", Kind::Instant, L"win+left" },
-    { L"snap_right",     L"Window to the right",      L"Windows", Kind::Instant, L"win+right" },
-    { L"maximize",       L"Maximize the window",      L"Windows", Kind::Instant, L"win+up" },
-    { L"minimize",       L"Minimize the window",      L"Windows", Kind::Instant, L"win+down" },
-    { L"quick_settings", L"Quick settings",           L"Windows", Kind::Instant, L"win+a" },
-    { L"notifications",  L"Notifications",            L"Windows", Kind::Instant, L"win+n" },
-    { L"voice_typing",   L"Voice typing",             L"Windows", Kind::Instant, L"win+h" },
-    { L"snip",           L"Screenshot (snip)",        L"Windows", Kind::Instant, L"win+shift+s" },
-    { L"osk",            L"On-screen keyboard",       L"Windows", Kind::Instant, L"win+ctrl+o" },
-    { L"explorer",       L"File Explorer",            L"Windows", Kind::Instant, L"win+e" },
-    { L"lock",           L"Lock the PC",              L"Windows", Kind::Instant, L"" },
-    { L"back",           L"Back",                     L"Windows", Kind::Instant, L"alt+left" },
-    { L"forward",        L"Forward",                  L"Windows", Kind::Instant, L"alt+right" },
-    { L"tab_prev",       L"Previous tab",             L"Windows", Kind::Instant, L"ctrl+shift+tab" },
-    { L"tab_next",       L"Next tab",                 L"Windows", Kind::Instant, L"ctrl+tab" },
-    { L"new_tab",        L"New tab",                  L"Windows", Kind::Instant, L"ctrl+t" },
-    { L"address_bar",    L"Address bar",              L"Windows", Kind::Instant, L"ctrl+l" },
-    { L"context_menu",   L"More options (menu)",      L"Windows", Kind::Instant, L"shift+f10" },
-    { L"zoom_in",        L"Zoom in",                  L"Windows", Kind::Repeat,  L"ctrl+plus" },
-    { L"zoom_out",       L"Zoom out",                 L"Windows", Kind::Repeat,  L"ctrl+minus" },
-    { L"refresh",        L"Refresh",                  L"Windows", Kind::Instant, L"f5" },
+    { L"start",          L"Start menu",               L"Windows", Kind::Instant, L"lwin",           L"Opens the Windows Start menu" },
+    { L"task_view",      L"All windows",              L"Windows", Kind::Instant, L"win+tab",        L"Shows every open window and your desktops" },
+    { L"desktop",        L"Show the desktop",         L"Windows", Kind::Instant, L"win+d",          L"Hides every window; again brings them back" },
+    { L"alt_tab_next",   L"Next window",              L"Windows", Kind::Repeat,  L"",               L"Switches to the next window, like Alt+Tab" },
+    { L"alt_tab_prev",   L"Previous window",          L"Windows", Kind::Repeat,  L"",               L"Switches back, like Alt+Shift+Tab" },
+    { L"desktop_next",   L"Next desktop",             L"Windows", Kind::Instant, L"ctrl+win+right", L"Moves to the virtual desktop on the right" },
+    { L"desktop_prev",   L"Previous desktop",         L"Windows", Kind::Instant, L"ctrl+win+left",  L"Moves to the virtual desktop on the left" },
+    { L"snap_left",      L"Window to the left",       L"Windows", Kind::Instant, L"win+left",       L"Snaps the window to the left half of the screen" },
+    { L"snap_right",     L"Window to the right",      L"Windows", Kind::Instant, L"win+right",      L"Snaps the window to the right half of the screen" },
+    { L"maximize",       L"Maximize the window",      L"Windows", Kind::Instant, L"win+up",         L"Makes the window fill the screen" },
+    { L"minimize",       L"Minimize the window",      L"Windows", Kind::Instant, L"win+down",       L"Shrinks the window to the taskbar" },
+    { L"quick_settings", L"Quick settings",           L"Windows", Kind::Instant, L"win+a",          L"Wi-Fi, Bluetooth, volume and brightness" },
+    { L"notifications",  L"Notifications",            L"Windows", Kind::Instant, L"win+n",          L"Opens your notifications and the calendar" },
+    { L"voice_typing",   L"Voice typing",             L"Windows", Kind::Instant, L"win+h",          L"Starts Windows voice typing in the current box" },
+    { L"snip",           L"Screenshot (snip)",        L"Windows", Kind::Instant, L"win+shift+s",    L"Takes a screenshot of an area you select" },
+    { L"osk",            L"On-screen keyboard",       L"Windows", Kind::Instant, L"win+ctrl+o",     L"Opens the Windows on-screen keyboard" },
+    { L"explorer",       L"File Explorer",            L"Windows", Kind::Instant, L"win+e",          L"Opens a File Explorer window" },
+    { L"lock",           L"Lock the PC",              L"Windows", Kind::Instant, L"",               L"Locks Windows; your apps keep running" },
+    { L"back",           L"Back",                     L"Windows", Kind::Instant, L"alt+left",       L"Goes back in a browser or File Explorer" },
+    { L"forward",        L"Forward",                  L"Windows", Kind::Instant, L"alt+right",      L"Goes forward in a browser or File Explorer" },
+    { L"tab_prev",       L"Previous tab",             L"Windows", Kind::Instant, L"ctrl+shift+tab", L"Switches to the tab on the left" },
+    { L"tab_next",       L"Next tab",                 L"Windows", Kind::Instant, L"ctrl+tab",       L"Switches to the tab on the right" },
+    { L"new_tab",        L"New tab",                  L"Windows", Kind::Instant, L"ctrl+t",         L"Opens a new tab in the browser or app" },
+    { L"address_bar",    L"Address bar",              L"Windows", Kind::Instant, L"ctrl+l",         L"Jumps to the browser's address bar" },
+    { L"context_menu",   L"More options (menu)",      L"Windows", Kind::Instant, L"shift+f10",      L"Opens the right-click menu for what's selected" },
+    { L"zoom_in",        L"Zoom in",                  L"Windows", Kind::Repeat,  L"ctrl+plus",      L"Makes the page or document bigger" },
+    { L"zoom_out",       L"Zoom out",                 L"Windows", Kind::Repeat,  L"ctrl+minus",     L"Makes the page or document smaller" },
+    { L"refresh",        L"Refresh",                  L"Windows", Kind::Instant, L"f5",             L"Reloads the page or folder" },
     // Keys
-    { L"enter",       L"Enter",       L"Keys", Kind::Instant, L"enter" },
-    { L"escape",      L"Esc",         L"Keys", Kind::Instant, L"esc" },
-    { L"up",          L"Up",          L"Keys", Kind::Repeat,  L"up" },
-    { L"down",        L"Down",        L"Keys", Kind::Repeat,  L"down" },
-    { L"left",        L"Left",        L"Keys", Kind::Repeat,  L"left" },
-    { L"right",       L"Right",       L"Keys", Kind::Repeat,  L"right" },
-    { L"space",       L"Space",       L"Keys", Kind::Repeat,  L"space" },
-    { L"backspace",   L"Backspace",   L"Keys", Kind::Repeat,  L"backspace" },
-    { L"tab",         L"Tab",         L"Keys", Kind::Repeat,  L"tab" },
-    { L"shift_tab",   L"Shift+Tab",   L"Keys", Kind::Repeat,  L"shift+tab" },
-    { L"page_up",     L"Page up",     L"Keys", Kind::Repeat,  L"pageup" },
-    { L"page_down",   L"Page down",   L"Keys", Kind::Repeat,  L"pagedown" },
-    { L"home",        L"Home",        L"Keys", Kind::Instant, L"home" },
-    { L"end",         L"End",         L"Keys", Kind::Instant, L"end" },
+    { L"enter",       L"Enter",       L"Keys", Kind::Instant, L"enter",     L"Presses Enter: confirms or opens" },
+    { L"escape",      L"Esc",         L"Keys", Kind::Instant, L"esc",       L"Presses Esc: closes or cancels" },
+    { L"up",          L"Up",          L"Keys", Kind::Repeat,  L"up",        L"Arrow up" },
+    { L"down",        L"Down",        L"Keys", Kind::Repeat,  L"down",      L"Arrow down" },
+    { L"left",        L"Left",        L"Keys", Kind::Repeat,  L"left",      L"Arrow left" },
+    { L"right",       L"Right",       L"Keys", Kind::Repeat,  L"right",     L"Arrow right" },
+    { L"space",       L"Space",       L"Keys", Kind::Repeat,  L"space",     L"Presses Space: plays, pauses or ticks a box" },
+    { L"backspace",   L"Backspace",   L"Keys", Kind::Repeat,  L"backspace", L"Deletes the character before the cursor" },
+    { L"tab",         L"Tab",         L"Keys", Kind::Repeat,  L"tab",       L"Moves to the next field or button" },
+    { L"shift_tab",   L"Shift+Tab",   L"Keys", Kind::Repeat,  L"shift+tab", L"Moves to the previous field or button" },
+    { L"page_up",     L"Page up",     L"Keys", Kind::Repeat,  L"pageup",    L"Scrolls up one screen" },
+    { L"page_down",   L"Page down",   L"Keys", Kind::Repeat,  L"pagedown",  L"Scrolls down one screen" },
+    { L"home",        L"Home",        L"Keys", Kind::Instant, L"home",      L"Goes to the start of the line or page" },
+    { L"end",         L"End",         L"Keys", Kind::Instant, L"end",       L"Goes to the end of the line or page" },
     // Editing
-    { L"copy",         L"Copy",              L"Edit", Kind::Instant, L"ctrl+c" },
-    { L"paste",        L"Paste",             L"Edit", Kind::Instant, L"ctrl+v" },
-    { L"cut",          L"Cut",               L"Edit", Kind::Instant, L"ctrl+x" },
-    { L"undo",         L"Undo",              L"Edit", Kind::Repeat,  L"ctrl+z" },
-    { L"redo",         L"Redo",              L"Edit", Kind::Repeat,  L"ctrl+y" },
-    { L"select_all",   L"Select all",        L"Edit", Kind::Instant, L"ctrl+a" },
-    { L"select_left",  L"Select left",       L"Edit", Kind::Repeat,  L"shift+left" },
-    { L"select_right", L"Select right",      L"Edit", Kind::Repeat,  L"shift+right" },
-    { L"select_up",    L"Select up",         L"Edit", Kind::Repeat,  L"shift+up" },
-    { L"select_down",  L"Select down",       L"Edit", Kind::Repeat,  L"shift+down" },
-    { L"save",         L"Save",              L"Edit", Kind::Instant, L"ctrl+s" },
-    { L"find",         L"Find",              L"Edit", Kind::Instant, L"ctrl+f" },
+    { L"copy",         L"Copy",              L"Edit", Kind::Instant, L"ctrl+c",      L"Copies what's selected" },
+    { L"paste",        L"Paste",             L"Edit", Kind::Instant, L"ctrl+v",      L"Pastes what you copied" },
+    { L"cut",          L"Cut",               L"Edit", Kind::Instant, L"ctrl+x",      L"Cuts what's selected, to paste elsewhere" },
+    { L"undo",         L"Undo",              L"Edit", Kind::Repeat,  L"ctrl+z",      L"Undoes the last change" },
+    { L"redo",         L"Redo",              L"Edit", Kind::Repeat,  L"ctrl+y",      L"Does the undone change again" },
+    { L"select_all",   L"Select all",        L"Edit", Kind::Instant, L"ctrl+a",      L"Selects everything in the box or page" },
+    { L"select_left",  L"Select left",       L"Edit", Kind::Repeat,  L"shift+left",  L"Extends the selection one character left" },
+    { L"select_right", L"Select right",      L"Edit", Kind::Repeat,  L"shift+right", L"Extends the selection one character right" },
+    { L"select_up",    L"Select up",         L"Edit", Kind::Repeat,  L"shift+up",    L"Extends the selection one line up" },
+    { L"select_down",  L"Select down",       L"Edit", Kind::Repeat,  L"shift+down",  L"Extends the selection one line down" },
+    { L"save",         L"Save",              L"Edit", Kind::Instant, L"ctrl+s",      L"Saves the document" },
+    { L"find",         L"Find",              L"Edit", Kind::Instant, L"ctrl+f",      L"Searches the page or document" },
     // Mouse
-    { L"mouse_left",   L"Click (hold to drag)", L"Mouse", Kind::Held,    L"" },
-    { L"mouse_right",  L"Right button (hold)",  L"Mouse", Kind::Held,    L"" },
-    { L"right_click",  L"Right-click",          L"Mouse", Kind::Instant, L"" },
-    { L"mouse_middle", L"Middle-click",         L"Mouse", Kind::Held,    L"" },
-    { L"double_click", L"Double-click",         L"Mouse", Kind::Instant, L"" },
-    { L"pad_keyboard", L"Controller keyboard",  L"Keys",  Kind::Instant, L"" },
+    { L"mouse_left",   L"Click (hold to drag)", L"Mouse", Kind::Held,    L"", L"Left mouse button; hold to drag", true },
+    { L"mouse_right",  L"Right button (hold)",  L"Mouse", Kind::Held,    L"", L"Right mouse button, held while the button is", true },
+    { L"right_click",  L"Right-click",          L"Mouse", Kind::Instant, L"", L"Right-clicks where the pointer is" },
+    { L"mouse_middle", L"Middle-click",         L"Mouse", Kind::Held,    L"", L"Middle mouse button: opens links in a new tab", true },
+    { L"double_click", L"Double-click",         L"Mouse", Kind::Instant, L"", L"Double-clicks where the pointer is" },
+    { L"pad_keyboard", L"Controller keyboard",  L"Keys",  Kind::Instant, L"", L"Type with the sticks on Wincast's keyboard", true },
     // Media and system
-    { L"play_pause",      L"Play / pause",     L"Media", Kind::Instant, L"" },
-    { L"next_track",      L"Next track",       L"Media", Kind::Instant, L"" },
-    { L"prev_track",      L"Previous track",   L"Media", Kind::Instant, L"" },
-    { L"volume_up",       L"Volume up",        L"Media", Kind::Repeat,  L"" },
-    { L"volume_down",     L"Volume down",      L"Media", Kind::Repeat,  L"" },
-    { L"mute",            L"Mute",             L"Media", Kind::Instant, L"" },
-    { L"brightness_up",   L"Brightness up",    L"Media", Kind::Repeat,  L"" },
-    { L"brightness_down", L"Brightness down",  L"Media", Kind::Repeat,  L"" },
+    { L"play_pause",      L"Play / pause",     L"Media", Kind::Instant, L"", L"Plays or pauses music and videos" },
+    { L"next_track",      L"Next track",       L"Media", Kind::Instant, L"", L"Skips to the next song or video" },
+    { L"prev_track",      L"Previous track",   L"Media", Kind::Instant, L"", L"Goes back to the previous song or video" },
+    { L"volume_up",       L"Volume up",        L"Media", Kind::Repeat,  L"", L"Turns the sound up" },
+    { L"volume_down",     L"Volume down",      L"Media", Kind::Repeat,  L"", L"Turns the sound down" },
+    { L"mute",            L"Mute",             L"Media", Kind::Instant, L"", L"Mutes or unmutes the sound" },
+    { L"brightness_up",   L"Brightness up",    L"Media", Kind::Repeat,  L"", L"Makes a laptop screen brighter" },
+    { L"brightness_down", L"Brightness down",  L"Media", Kind::Repeat,  L"", L"Makes a laptop screen dimmer" },
 };
 
 std::mutex g_lock;
@@ -139,6 +139,13 @@ WORD KeyFromName(const std::wstring& n) {
         if (c == L'\'') return VK_OEM_7;
         if (c == L'`') return VK_OEM_3;
     }
+    // the number pad ("num4", "numplus"): apps such as Resolve and Blender give it keys of its own
+    if (n.size() == 4 && n.rfind(L"num", 0) == 0 && n[3] >= L'0' && n[3] <= L'9') return static_cast<WORD>(VK_NUMPAD0 + (n[3] - L'0'));
+    if (n == L"numplus") return VK_ADD;
+    if (n == L"numminus") return VK_SUBTRACT;
+    if (n == L"numstar") return VK_MULTIPLY;
+    if (n == L"numslash") return VK_DIVIDE;
+    if (n == L"numdot") return VK_DECIMAL;
     if (n.size() >= 2 && n.size() <= 3 && n[0] == L'f') {
         int f = _wtoi(n.c_str() + 1);
         if (f >= 1 && f <= 24) return static_cast<WORD>(VK_F1 + f - 1);
@@ -208,6 +215,25 @@ std::wstring Title(const std::wstring& id) {
     return id;
 }
 
+std::wstring Description(const std::wstring& id) {
+    if (id.empty()) return L"Leaves this empty: nothing happens";
+    if (id.rfind(L"macro:", 0) == 0) return L"Runs your macro, step by step";
+    if (id.rfind(L"keys:", 0) == 0) return L"Presses " + id.substr(5);
+    if (const Action* a = Find(id)) return a->description;
+    return L"";
+}
+
+std::wstring Group(const std::wstring& id) {
+    if (id.rfind(L"macro:", 0) == 0) return L"Macros";
+    if (const Action* a = Find(id)) return a->group;
+    return L"";
+}
+
+bool IsPadOnly(const std::wstring& id) {
+    const Action* a = Find(id);
+    return a && a->padOnly;
+}
+
 std::vector<std::wstring> PickList() {
     std::vector<std::wstring> out{ L"" };
     {
@@ -215,6 +241,32 @@ std::vector<std::wstring> PickList() {
         for (const auto& [mid, name] : g_macroNames) out.push_back(L"macro:" + mid);   // your macros first
     }
     for (const auto& a : kCatalog) out.push_back(a.id);
+    return out;
+}
+
+std::vector<std::wstring> Filter(const std::wstring& filter, bool forPad) {
+    std::vector<std::wstring> words;
+    {
+        std::wstring w;
+        for (wchar_t c : Util::ToLowerW(filter) + L" ") {
+            if (c == L' ') { if (!w.empty()) words.push_back(w); w.clear(); }
+            else w += c;
+        }
+    }
+    std::vector<std::wstring> out;
+    for (const auto& id : PickList()) {
+        if (!forPad && IsPadOnly(id)) continue;
+        if (!words.empty()) {
+            if (id.empty()) continue;   // "Nothing" only shows in the unfiltered list
+            std::wstring hay = Title(id) + L" " + Description(id) + L" " + Group(id);
+            if (const Action* a = Find(id)) hay += std::wstring(L" ") + a->keys;
+            hay = Util::ToLowerW(hay);
+            bool all = true;
+            for (const auto& w : words) if (hay.find(w) == std::wstring::npos) { all = false; break; }
+            if (!all) continue;
+        }
+        out.push_back(id);
+    }
     return out;
 }
 

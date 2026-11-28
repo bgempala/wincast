@@ -81,15 +81,17 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
         item.score = 2000;
         results.push_back(std::move(item));
 
-        // Saved chats: the latest ones for "/ai", the ones mentioning the words typed after it otherwise
-        for (const auto& chat : ChatStore::Match(ChatStore::List(), prompt, prompt.empty() ? 8 : 4)) {
+        // Saved conversations in three sections (chats and projects, screen text, writing tools): the latest of each for
+        // "/ai", the ones mentioning the words typed after it otherwise
+        for (const auto& chat : ChatStore::Grouped(ChatStore::List(), prompt, prompt.empty() ? 5 : 4)) {
             SearchResultItem c;
             c.id = L"chat:" + chat.id;
             c.type = ItemType::AiChat;
             c.title = chat.title;
             c.subtitle = ChatStore::FormatWhen(chat.updatedMs) + L" · " + std::to_wstring(chat.messages) +
                          (chat.messages == 1 ? L" message" : L" messages");
-            c.accessory = L"Chat";
+            c.accessory = chat.kind == L"writing" ? L"Writing" : chat.kind == L"screen" ? L"Screen" : L"Chat";
+            c.section = ChatStore::SectionName(chat.kind);
             c.executionArg = chat.id;
             c.score = 1000;
             results.push_back(std::move(c));
@@ -195,7 +197,25 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
         return results;
     }
 
+    // 2b. Your aliases ("ps" -> Photoshop): what the alias names comes first
+    {
+        const std::wstring lower = Util::ToLowerW(q);
+        for (const auto& a : config.aliases) {
+            if (a.alias != lower) continue;
+            auto found = AppScanner::Instance().Search(a.target, 1);
+            if (!found.empty()) {
+                SearchResultItem top = std::move(found.front());
+                top.score = 4000;
+                top.accessory = L"Alias";
+                seenIds.insert(top.id);
+                results.push_back(std::move(top));
+            }
+            break;
+        }
+    }
+
     // 3. Calculator
+    if (config.searchCalculator)
     if (auto calc = Calculator::Evaluate(q)) {
         SearchResultItem item;
         item.id = L"calc_result";
@@ -211,6 +231,7 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
     }
 
     // 4. Currency conversion
+    if (config.searchCurrency)
     if (auto curr = CurrencyConverter::Instance().Convert(q)) {
         SearchResultItem item;
         item.id = L"currency_result";
@@ -253,6 +274,24 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
         }
     }
 
+    // 5b''. The tour of what Wincast does
+    {
+        static const wchar_t* aliases[] = { L"tour", L"wincast tour", L"welcome", L"tutorial", L"how to use wincast", L"getting started" };
+        int best = 0;
+        for (const wchar_t* alias : aliases) best = std::max(best, Util::FuzzyScore(q, alias));
+        if (best >= 700 && seenIds.insert(L"wincast_tour").second) {
+            SearchResultItem item;
+            item.id = L"wincast_tour";
+            item.type = ItemType::SystemCommand;
+            item.title = L"Take the Wincast tour";
+            item.subtitle = L"A short animated look at what Wincast does";
+            item.accessory = L"Wincast";
+            item.iconGlyph = L"✨";
+            item.score = best >= 850 ? best + 100 : best - 150;
+            results.push_back(std::move(item));
+        }
+    }
+
     // 5b'. Quitting Wincast itself
     {
         const std::wstring lower = Util::ToLowerW(q);
@@ -272,28 +311,74 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
 
     // 5c. Windows Settings pages, admin tools and system actions ("bluetooth", "task manager", "lock", "dark mode")
     for (auto& cmd : SystemCommands::Match(q, 3)) {
+        const bool page = cmd.id.rfind(L"sys:settings:", 0) == 0;
+        if (page ? !config.searchSettingsPages : !config.searchSystemCommands) continue;
         if (seenIds.insert(cmd.id).second) results.push_back(std::move(cmd));
     }
 
     // 6. Apps, folders and indexed files
     for (auto& app : AppScanner::Instance().Search(q, static_cast<size_t>(config.maxResults))) {
+        const bool isFile = app.type == ItemType::File;
+        if (isFile ? !config.searchFiles : !config.searchApps) continue;
+        if (isFile && config.filesFirst) app.score += 300;   // Settings > Search > Files before apps
         if (seenIds.insert(app.id).second) {
             results.push_back(std::move(app));
         }
     }
 
-    // 7. Rank, trim, and always finish with the web fallback
+    // 7. Rank, trim, and finish with the fallbacks (Settings > Search > When nothing matches)
     std::stable_sort(results.begin(), results.end());
     if (results.size() > static_cast<size_t>(config.maxResults)) {
         results.resize(static_cast<size_t>(config.maxResults));
     }
-    results.push_back(WebSearch::CreateFallbackSearch(q));
+    for (auto& f : Fallbacks(q, results.empty())) results.push_back(std::move(f));
     return results;
+}
+
+bool SearchEngine::IsFallback(const std::wstring& id) {
+    return id == L"web_fallback" || id == L"ai_fallback" || id == L"files_fallback";
+}
+
+std::vector<SearchResultItem> SearchEngine::Fallbacks(const std::wstring& q, bool nothingElse) {
+    std::vector<SearchResultItem> out;
+    const auto& config = ConfigManager::Instance().GetConfig();
+    bool web = false;
+    for (const auto& f : config.fallbackActions) {
+        if (f == L"web") {
+            web = true;   // added at the very end below
+        } else if (f == L"ai" && nothingElse) {
+            SearchResultItem item;
+            item.id = L"ai_fallback";
+            item.type = ItemType::OllamaPrompt;
+            item.title = L"Ask AI about \u201C" + q + L"\u201D";
+            item.subtitle = config.aiProvider == L"ollama" ? L"On this PC" : L"Goes to " + config.aiProvider;
+            item.accessory = L"Ask AI";
+            item.iconGlyph = L"\u2728";
+            item.executionArg = q;
+            item.score = 49;
+            out.push_back(std::move(item));
+        } else if (f == L"files" && nothingElse && config.enableWindowsSearch) {
+            SearchResultItem item;
+            item.id = L"files_fallback";
+            item.type = ItemType::SystemCommand;
+            item.title = L"Find files containing \u201C" + q + L"\u201D";
+            item.subtitle = L"Windows Search \u00B7 text inside your documents";
+            item.accessory = L"Find";
+            item.iconGlyph = L"\U0001F50E";
+            item.executionArg = q;
+            item.score = 48;
+            out.push_back(std::move(item));
+        }
+    }
+    if (web) out.push_back(WebSearch::CreateFallbackSearch(q));   // always the last row while it's on
+    return out;
 }
 
 void SearchEngine::QueryFilesAsync(std::wstring query, uint64_t generation, FileCallback callback) {
     const auto& config = ConfigManager::Instance().GetConfig();
-    if (!(config.enableEverythingIPC || config.enableWindowsSearch) || query.size() < 2) return;
+    std::wstring contentWords;
+    const bool content = WindowsSearch::IsContentQuery(Util::TrimW(query), &contentWords);   // "find <words>" is asked for by name
+    if (!(config.enableEverythingIPC || config.enableWindowsSearch) || (!config.searchFiles && !content) || query.size() < 2) return;
 
     std::lock_guard lock(m_mutex);
     m_hasPending = true;
@@ -344,6 +429,8 @@ void SearchEngine::FileWorker() {
             // No Everything: the index Windows keeps for File Explorer is the whole-PC file search
             files = WindowsSearch::SearchInHelper(query, WindowsSearch::Mode::Name, 8, superseded);
         }
+        // Settings > Search > Leave out: also for what Everything and Windows Search find
+        files.erase(std::remove_if(files.begin(), files.end(), [](const SearchResultItem& f) { return AppScanner::IsExcluded(f.executionArg); }), files.end());
         if (!files.empty() && callback) callback(generation, std::move(files));
     }
 }

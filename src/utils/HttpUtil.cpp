@@ -137,6 +137,12 @@ HttpStreamResult Perform(
     result.transportOk = true;
     result.statusCode = static_cast<int>(statusCode);
     const bool success = result.statusCode >= 200 && result.statusCode < 300;
+    if (!success) {   // "Retry-After: 12" (seconds; the HTTP-date form is ignored)
+        DWORD retry = 0, retrySize = sizeof(retry);
+        if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                &retry, &retrySize, WINHTTP_NO_HEADER_INDEX))
+            result.retryAfterSeconds = static_cast<int>(retry);
+    }
 
     char buffer[8192];
     for (;;) {

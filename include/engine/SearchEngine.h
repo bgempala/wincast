@@ -34,6 +34,11 @@ public:
     // True for "/ai" and "/ai <prompt>" (but not "/airplane").
     static bool IsAiQuery(std::wstring_view trimmedQuery, std::wstring* prompt = nullptr);
 
+    // The rows offered at the end (Settings > Search > When nothing matches): "web" always while it's on, "ai" and
+    // "files" only when nothing else matched. IsFallback tells those rows apart (new results go above them).
+    static std::vector<SearchResultItem> Fallbacks(const std::wstring& query, bool nothingElse);
+    static bool IsFallback(const std::wstring& id);
+
 private:
     SearchEngine() = default;
     void FileWorker();

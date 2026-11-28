@@ -3,6 +3,8 @@
 #include "utils/JsonUtil.h"
 #include "utils/HttpUtil.h"
 #include "utils/PathUtil.h"
+#include "Config.h"
+#include <windows.h>
 #include <fstream>
 #include <thread>
 #include <filesystem>
@@ -228,6 +230,17 @@ std::optional<CurrencyResult> CurrencyConverter::BuildResult(double amount, cons
     return res;
 }
 
+std::wstring CurrencyConverter::HomeCode() {
+    // Settings > Search > Your currency, else the one Windows' region uses
+    std::wstring code = ConfigManager::Instance().GetConfig().homeCurrency;
+    if (code.empty()) {
+        wchar_t buf[16] = {};
+        if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SINTLSYMBOL, buf, 16) > 0) code = buf;
+    }
+    for (auto& c : code) c = static_cast<wchar_t>(towupper(c));
+    return code.size() == 3 ? code : L"USD";
+}
+
 std::optional<CurrencyResult> CurrencyConverter::Convert(std::wstring_view input) {
     std::wstring text = Util::TrimW(input);
     if (text.empty()) return std::nullopt;
@@ -254,6 +267,8 @@ std::optional<CurrencyResult> CurrencyConverter::Convert(std::wstring_view input
             }
             if (!targetCode.empty()) {
                 if (auto res = BuildResult(amount, symIt->second, NormalizeCode(targetCode))) return res;
+            } else if (rest.empty()) {
+                if (auto res = BuildResult(amount, symIt->second, HomeCode())) return res;   // "$50" alone
             }
         }
     }
@@ -284,6 +299,8 @@ std::optional<CurrencyResult> CurrencyConverter::Convert(std::wstring_view input
         }
     } else if (tokens.size() == 3 && ParseDouble(tokens[0], amount)) {
         return BuildResult(amount, NormalizeCode(tokens[1]), NormalizeCode(tokens[2]));
+    } else if (tokens.size() == 2 && ParseDouble(tokens[0], amount)) {
+        return BuildResult(amount, NormalizeCode(tokens[1]), HomeCode());   // "100 usd" alone: into your currency
     }
 
     return std::nullopt;
