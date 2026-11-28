@@ -510,6 +510,24 @@ int wmain(int argc, wchar_t** argv) {
             welcome.OpenWelcome({});
             // the tour comes first: each page at a few moments of its animation, the last one where it rests
             const int pages = welcome.TourPageCount();
+            // WINCAST_TOUR_FILM=<height>: every page frame by frame (every 0.2 s) at that window height, for checking motion
+            if (wchar_t film[16] = {}; dark && GetEnvironmentVariableW(L"WINCAST_TOUR_FILM", film, 16) > 0) {
+                const int filmH = _wtoi(film);
+                for (int page = 0; page < pages; ++page) {
+                    welcome.TourGoTo(page);
+                    const double len = Tour::LoopSeconds(static_cast<Tour::Scene>(page)) + 1.0;
+                    for (int f = 0; f * 0.2 <= len; ++f) {
+                        welcome.SetTourTime(f * 0.2);
+                        wchar_t name[64];
+                        swprintf_s(name, L"\\film_p%d_f%03d", page, f);
+                        Snap(r, theme, 750, filmH, scale, outDir + name + suffix, [&](float w, float h) {
+                            SettingsViewModel vm = welcome.BuildModel(true, h);
+                            r.DrawSettings(vm, w, h);
+                            r.DrawFooter(welcome.StatusText(), welcome.Pills(), h - Layout::kFooterHeight, w);
+                        });
+                    }
+                }
+            }
             for (int page = 0; page < pages; ++page) {
                 welcome.TourGoTo(page);
                 const auto scene = static_cast<Tour::Scene>(page);

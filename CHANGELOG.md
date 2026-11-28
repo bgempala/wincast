@@ -2,6 +2,10 @@
 
 All notable changes to Wincast. Versions follow the Microsoft Store releases.
 
+## 0.9.2 — 28 Nov 2026
+
+- **The welcome tour shows properly on a new install.** On the first start the window stayed the height of the search bar, so the tour (and the setup steps after it) were squeezed into one line. It now opens at full size.
+
 ## 0.9.1 — 28 Nov 2026
 
 ### Welcome tour

@@ -561,7 +561,9 @@ void MainWindow::ShowInternal(bool resetState) {
     // an unpainted window or of what it showed last time.
     m_visible = true;
     m_heightAnimating = false;
-    const float startHeight = resetState ? Layout::kBarHeight : DesiredHeight();
+    // A fresh search starts as the bar alone; the first-run welcome (opened just above) needs its full height at once,
+    // or the tour is drawn squeezed into the bar (0.9.1 on a fresh install)
+    const float startHeight = resetState && m_mode != ViewMode::Settings ? Layout::kBarHeight : DesiredHeight();
     m_animFrom = m_animTo = m_layoutHeight = m_curHeight = startHeight;
     const double showStart = NowMs();
     BOOL cloak = TRUE;
