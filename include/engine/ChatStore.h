@@ -42,6 +42,11 @@ bool WorthSaving(const std::vector<ChatMessage>& messages);       // holds a que
 std::wstring MakeTitle(const std::vector<ChatMessage>& messages);  // the first question, one line, at most 60 characters
 std::wstring MakePreview(const std::vector<ChatMessage>& messages);
 int VisibleCount(const std::vector<ChatMessage>& messages);
+// The conversation as plain text for a model to sum up ("User: ..." / "Assistant: ..." with the steps it took), the newest
+// part when it is longer than `maxChars`. Hidden messages, tool output and side notes are left out. Pure, unit tested.
+std::wstring Transcript(const std::vector<ChatMessage>& messages, size_t maxChars);
+// The cloud provider that wrote the last answer of a chat now answered by a local model, or "" (Gemini -> local). Pure.
+std::wstring MovedFromCloud(const std::vector<ChatMessage>& messages, const std::wstring& nowProvider);
 // What goes to disk: no screenshots (a short note instead), no approval chips still waiting, no empty reply placeholder.
 std::vector<ChatMessage> ForDisk(const std::vector<ChatMessage>& messages);
 // Changes whenever something that would be saved changes (so reopening and closing a chat doesn't move it to the top).

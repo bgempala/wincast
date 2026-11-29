@@ -15,8 +15,12 @@
 
 namespace Wincast::Engine {
 
+namespace RoundLog { struct Round; }
+
 // An actionLog line starting with this is the detail of the step above it (a diff, command output), drawn as a block
 constexpr wchar_t kStepDetailMark = L'\x1D';
+// How a hidden summary of the chat begins (MainWindow writes it, TrimHistory always keeps it)
+constexpr const wchar_t* kChatSummaryMark = L"(Summary of this chat so far";
 
 struct ChatMessage {
     std::wstring role;      // "user", "assistant", "system"
@@ -39,6 +43,8 @@ struct ChatMessage {
     std::string toolCallsJson;             // assistant: the tool calls the model made, as Ollama returned them (a JSON array)
     std::wstring toolName;                 // role "tool": which tool this result belongs to
     std::vector<std::string> images;       // base64 JPEG/PNG pictures for vision models (a screenshot)
+    bool side = false;                     // a side question (/btw) and its answer: shown, never sent with the main task
+    std::wstring provider;                 // assistant: who answered ("ollama", "gemini"...), to notice a chat moving to a local model
 };
 
 struct OllamaModel {
@@ -81,6 +87,13 @@ struct ChatOptions {
     std::string toolsJson;              // JSON array of {"type":"function","function":{...}} definitions
     std::wstring toolSystemPrompt;      // system prompt for tool mode
     void* originWindow = nullptr;       // HWND the user was in (Claude Code: passed on to Wincast's tool server)
+
+    // Main: the chat's request (a new one replaces the one before). Side: a side question, a planner or a web helper:
+    // runs beside the main request (on the GPU it waits its turn), never cancels it, and Cancel() leaves it alone.
+    enum class Lane { Main, Side };
+    Lane lane = Lane::Main;
+    bool finalRound = false;            // the task's last allowed round: the model is told to answer now, without tools
+    std::wstring extraSystem;           // added to the end of the system prompt for this request (planner, last round)
 };
 
 class OllamaClient {
@@ -98,8 +111,11 @@ public:
     // Events carry requestId 0.
     void Prewarm(EventCallback onEvent, std::string toolsJson = {}, std::wstring toolSystemPrompt = {});
 
-    void Cancel();
+    void Cancel();         // the main request
+    void CancelSide();     // side questions, planners and helpers
     bool IsBusy() const { return m_busy; }
+    // The local context size every request uses (num_ctx): the configured one, at least 16K with connectors or projects
+    static int ContextSize();
 
     std::wstring ActiveModel() const;
     std::vector<OllamaModel> Models() const;
@@ -126,9 +142,12 @@ public:
 
     // Rough token count (the model's tokenizer isn't available): errs on the high side.
     static size_t EstimateTokens(const std::wstring& text);
-    // Drops the oldest messages until the conversation fits `budgetTokens`. The newest message always
-    // stays, and the result never starts with an assistant reply.
-    static std::vector<ChatMessage> TrimHistory(const std::vector<ChatMessage>& history, size_t budgetTokens);
+    // Fits the conversation into `budgetTokens`. The task in progress (from the newest message the user typed) is kept;
+    // first older tool output is hidden, then this task's long results are shortened to their start, end and the lines
+    // that stand out (full text saved to a file when `saveFull`), then older turns drop out, whole, from the oldest.
+    // The newest message always stays, and the result never starts with an assistant reply. `dropped` = messages left out.
+    static std::vector<ChatMessage> TrimHistory(const std::vector<ChatMessage>& history, size_t budgetTokens,
+                                                bool saveFull = false, int* dropped = nullptr);
     // Ollama's keep_alive value for N minutes ("3m"; 0 unloads the model right after the answer).
     static std::string KeepAliveString(int minutes);
     // "12.4 tok/s · 87 tokens" from the last streamed chunk (empty when it has no timing data).
@@ -141,7 +160,7 @@ private:
     struct Settings;
     struct Session;
     void RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token, std::vector<ChatMessage> history,
-                 Settings settings, ChatOptions options, EventCallback onEvent);
+                 Settings settings, ChatOptions options, EventCallback onEvent, RoundLog::Round* round = nullptr);
     bool ModelsFresh() const;
     void RunPrewarm(std::shared_ptr<Util::CancelToken> token, Settings settings, EventCallback onEvent);
 
@@ -156,6 +175,7 @@ private:
     std::wstring m_cloudModel;                  // the model a cloud provider answered with last
     std::shared_ptr<Util::CancelToken> m_chatToken;
     std::shared_ptr<Util::CancelToken> m_prewarmToken;
+    std::vector<std::weak_ptr<Util::CancelToken>> m_sideTokens;
     uint64_t m_nextId = 0;
     std::atomic<bool> m_busy{false};
 };

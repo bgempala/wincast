@@ -1,6 +1,7 @@
 #include "engine/SystemInfo.h"
 #include "utils/StringUtil.h"
 #include <windows.h>
+#include <dxgi.h>
 #include <psapi.h>
 #include <wlanapi.h>
 #include <algorithm>
@@ -187,11 +188,91 @@ std::wstring FormatTop(const std::vector<ProcessUse>& top) {
     return s;
 }
 
+namespace {
+std::wstring RegText(HKEY root, const wchar_t* key, const wchar_t* value) {
+    wchar_t buf[512];
+    DWORD size = sizeof(buf);
+    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return {};
+    return Util::TrimW(buf);
+}
+DWORD RegNumber(HKEY root, const wchar_t* key, const wchar_t* value) {
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(root, key, value, RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS) return 0;
+    return v;
+}
+} // namespace
+
+std::wstring WindowsName(const std::wstring& productName, int build) {
+    std::wstring name = productName.empty() ? std::wstring(L"Windows") : productName;
+    if (build >= 22000) {
+        if (const size_t at = name.find(L"Windows 10"); at != std::wstring::npos) name.replace(at, 10, L"Windows 11");
+    }
+    return name;
+}
+
+Hardware GetHardware() {
+    Hardware h;
+    h.cpu = RegText(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString");
+    h.threads = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    if (GlobalMemoryStatusEx(&ms)) h.ramGb = static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024 * 1024);
+    // Graphics cards through DXGI (loaded only when asked), skipping Microsoft's software renderer
+    if (HMODULE dxgi = LoadLibraryW(L"dxgi.dll")) {
+        using Create = HRESULT(WINAPI*)(REFIID, void**);
+        if (auto create = reinterpret_cast<Create>(GetProcAddress(dxgi, "CreateDXGIFactory1"))) {
+            IDXGIFactory1* factory = nullptr;
+            if (SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+                IDXGIAdapter1* adapter = nullptr;
+                for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND && i < 8; ++i) {
+                    DXGI_ADAPTER_DESC1 d{};
+                    if (SUCCEEDED(adapter->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                        const std::wstring name = Util::TrimW(d.Description);
+                        const bool seen = std::any_of(h.gpus.begin(), h.gpus.end(), [&](const auto& g) { return g.first == name; });
+                        if (!seen) h.gpus.push_back({ name, static_cast<unsigned long long>(d.DedicatedVideoMemory) });
+                    }
+                    adapter->Release();
+                }
+                factory->Release();
+            }
+        }
+        FreeLibrary(dxgi);
+    }
+    const wchar_t* nt = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    const std::wstring buildText = RegText(HKEY_LOCAL_MACHINE, nt, L"CurrentBuild");
+    const int build = _wtoi(buildText.c_str());
+    const DWORD ubr = RegNumber(HKEY_LOCAL_MACHINE, nt, L"UBR");
+    const std::wstring display = RegText(HKEY_LOCAL_MACHINE, nt, L"DisplayVersion");
+    h.windows = WindowsName(RegText(HKEY_LOCAL_MACHINE, nt, L"ProductName"), build) + (display.empty() ? L"" : L" " + display) +
+                (buildText.empty() ? L"" : L" (build " + buildText + (ubr ? L"." + std::to_wstring(ubr) : L"") + L")");
+    h.maker = RegText(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", L"SystemManufacturer");
+    h.model = RegText(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", L"SystemProductName");
+    return h;
+}
+
+std::wstring FormatHardware(const Hardware& h) {
+    std::wstring out = L"Processor: " + (h.cpu.empty() ? std::wstring(L"unknown") : h.cpu) +
+                       (h.threads > 0 ? L" (" + std::to_wstring(h.threads) + L" threads)" : L"") + L".";
+    if (h.gpus.empty()) out += L"\nGraphics: none found.";
+    for (const auto& [name, vram] : h.gpus) {
+        out += L"\nGraphics: " + name;
+        if (vram >= 512ull * 1024 * 1024) out += L" (" + Fixed(static_cast<double>(vram) / (1024.0 * 1024 * 1024), 0) + L" GB of its own memory)";
+        else out += L" (shares the PC's memory)";
+        out += L".";
+    }
+    if (h.ramGb > 0) out += L"\nRAM: " + Fixed(h.ramGb, 0) + L" GB.";
+    if (!h.windows.empty()) out += L"\nWindows: " + h.windows + L".";
+    if (!h.maker.empty() || !h.model.empty()) out += L"\nDevice: " + Util::TrimW(h.maker + L" " + h.model) + L".";
+    return out;
+}
+
 std::wstring Describe(const std::wstring& whatIn) {
     const std::wstring what = Util::ToLowerW(Util::TrimW(whatIn));
     const bool all = what.empty() || what == L"all";
     std::wstring out;
     auto add = [&](const std::wstring& line) { out += (out.empty() ? L"" : L"\n") + line; };
+    if (all || what == L"pc" || what == L"hardware" || what == L"gpu" || what == L"graphics" || what == L"specs" || what == L"device" ||
+        what == L"os" || what == L"windows" || what == L"system")
+        add(FormatHardware(GetHardware()));
 
     if (all || what == L"battery" || what == L"power") add(FormatBattery(GetBattery()));
     if (all || what == L"wifi" || what == L"network" || what == L"internet") {
@@ -209,7 +290,7 @@ std::wstring Describe(const std::wstring& whatIn) {
     if (all || what == L"memory" || what == L"ram" || what == L"top_processes" || what == L"processes" || what == L"cpu") {
         add(FormatTop(TopProcesses(5)));
     }
-    if (out.empty()) out = L"Unknown status \"" + whatIn + L"\". Use battery, wifi, disk, memory, cpu, top_processes or all.";
+    if (out.empty()) out = L"Unknown status \"" + whatIn + L"\". Use pc, battery, wifi, disk, memory, cpu, top_processes or all.";
     return out;
 }
 

@@ -6,6 +6,7 @@
 #include "ui/SettingsController.h"
 #include "engine/AiAgent.h"
 #include "engine/AiTools.h"
+#include "engine/Harness.h"
 #include "engine/TextTools.h"
 #include "engine/TextAccess.h"
 #include "engine/Feedback.h"
@@ -32,6 +33,7 @@ constexpr UINT WM_WINCAST_OCR_DONE    = WM_USER + 113;   // the text of the pick
 constexpr UINT WM_WINCAST_TOOL        = WM_USER + 114;   // an AI tool step finished / needs the user's OK: wParam = new ToolMessage
 constexpr UINT WM_WINCAST_TRAY        = WM_USER + 115;   // the notification icon used for timers and reminders
 constexpr UINT WM_WINCAST_FEEDBACK    = WM_USER + 116;   // a feedback / crash report was sent or queued: wParam = new FeedbackResult
+constexpr UINT WM_WINCAST_PLAN        = WM_USER + 118;   // the planner's plan arrived: wParam = new PlanMessage
 
 // WM_COPYDATA id of "summarize/ask about this file" requests sent by a second Wincast launch (File Explorer menu)
 constexpr ULONG_PTR kCopyDataAiFile = 0x57434641;
@@ -105,11 +107,27 @@ private:
     void ConfirmPendingSteps();
     void DiscardPendingSteps();
     void ClearPendingChips();
+    bool AiChatBusyOrUnseen() const;           // the chat must come back as it was on the next Show()
+    std::wstring TakeQueuedMessages();         // the queued messages as one, emptying the queue
     Engine::Ai::AgentRunner::Callbacks MakeAgentCallbacks();
 
     // Native tool calling: the model calls tools, Wincast runs them (or asks first) and hands the results back
     void HandleToolCalls();
-    void RunToolCalls(std::vector<Engine::Ai::Tools::Call> calls, bool approved);
+    // `invalid[i]` non-empty: calls[i] isn't run; the model reads that error instead (bad arguments, no such tool)
+    void RunToolCalls(std::vector<Engine::Ai::Tools::Call> calls, bool approved, std::vector<std::wstring> invalid = {});
+    void StopTask(const std::wstring& reason);  // a guard rail ended the task: say why, keep the history valid
+    // Side questions (/btw): answered beside the running task, read-only, never sent with it unless added
+    void StartSideQuestion(const std::wstring& question);
+    void MergeSideNotes();                     // the task is over: side questions join the chat (still marked as side)
+    void AddSideToChat(size_t index);          // the model sees this side question and answer from now on
+    // The planner: Gemini writes a short plan, the local model carries it out
+    bool WantsPlanner(const std::wstring& request) const;
+    void StartPlanning(const std::wstring& request, const std::wstring& progress);
+    void OnPlanMessage(struct PlanMessage& msg);
+    // A long chat answered by a cloud model moves to a local one: that cloud model sums it up first
+    bool WantsSummary(std::wstring& cloudProvider) const;
+    void StartSummary(const std::wstring& cloudProvider, const std::wstring& request);
+    void SyncApprovalQueue();                  // holds Wincast's shared approval turn while this chat waits for an OK
     void OnToolMessage(struct ToolMessage& msg);
     void CancelTools();
     void ContinueToolLoop();
@@ -235,6 +253,8 @@ private:
     Util::TextInput m_aiInput;
     std::vector<Engine::ChatMessage> m_aiMessages;
     bool m_aiGenerating = false;
+    bool m_aiUnseen = false;                   // an AI answer finished while Wincast was hidden (reopening shows the chat)
+    std::vector<std::wstring> m_aiQueued;      // messages typed while the AI was working: read after the current step
     std::wstring m_aiStatus;
     std::wstring m_aiModel;
     uint64_t m_aiRequestId = 0;
@@ -270,6 +290,23 @@ private:
     std::vector<std::string> m_roundImages;           // screenshots taken in this round, sent after its results
     int m_toolRounds = 0;                             // model turns with tool calls in this request
     bool m_trayIcon = false;                          // the notification icon is currently added
+    Engine::Harness::Profile m_profile;               // the model of this task: context, limits, trust
+    Engine::Harness::TaskGuard m_guard;               // this task's rounds, time, cloud requests, repeats, malformed replies
+    unsigned m_toolPacks = 0;                         // the tool packs this task is offered (they only grow within a task)
+    unsigned m_lastPacks = 0;                         // the last task's packs: follow-ups keep them
+    std::vector<Engine::ChatMessage> m_sideNotes;     // side questions and answers of the running task
+    uint64_t m_sideRequestId = 0;
+    bool m_sideGenerating = false;
+    std::shared_ptr<Util::CancelToken> m_planToken;   // the planner request in flight
+    bool m_planning = false;
+    bool m_replanned = false;                         // one new plan per task at most, after steps fail
+    bool m_planUsed = false;                          // this task runs a plan (failures may bring a new one)
+    int m_taskFailures = 0;                           // steps of this task that failed
+    // Every step of this task with what it really did (StepCheck): the final answer may only claim what these show
+    std::vector<Engine::StepCheck::Step> m_ledger;
+    bool m_selfChecked = false;                       // the answer was already sent back once to match the steps
+    std::vector<std::wstring> m_pendingInvalid;       // beside m_pendingCalls: the error each broken call gets instead of running
+    HANDLE m_approvalTurn = nullptr;                  // the shared approval mutex, owned while this chat waits for an OK
 
     // A file attached to the next chat message ("Ask Wincast about this file")
     std::wstring m_aiAttachName;

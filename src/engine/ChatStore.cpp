@@ -70,6 +70,8 @@ Util::JsonValue MessageJson(const ChatMessage& m) {
     if (!m.modelText.empty()) o["model_text"] = Util::ToUtf8(m.modelText);
     if (m.hidden) o["hidden"] = true;
     if (m.outside) o["outside"] = true;
+    if (m.side) o["side"] = true;
+    if (!m.provider.empty()) o["provider"] = Util::ToUtf8(m.provider);
     if (m.isError) o["error"] = true;
     if (m.answer) o["answer"] = true;
     if (!m.stats.empty()) o["stats"] = Util::ToUtf8(m.stats);
@@ -276,6 +278,8 @@ std::vector<ChatMessage> ForDisk(const std::vector<ChatMessage>& messages) {
         c.modelText = m.modelText;
         c.hidden = m.hidden;
         c.outside = m.outside;
+        c.side = m.side;
+        c.provider = m.provider;
         c.isError = m.isError;
         c.answer = m.answer;
         c.stats = m.stats;
@@ -329,6 +333,8 @@ std::optional<Chat> Parse(std::string_view json, const std::wstring& id) {
         m.modelText = Util::ToWide(o["model_text"].as_string());
         m.hidden = o["hidden"].as_bool(false);
         m.outside = o["outside"].as_bool(false);
+        m.side = o["side"].as_bool(false);
+        m.provider = Util::ToWide(o["provider"].as_string());
         m.isError = o["error"].as_bool(false);
         m.answer = o["answer"].as_bool(false);
         m.stats = Util::ToWide(o["stats"].as_string());
@@ -536,6 +542,39 @@ void SetFolderForTests(const std::wstring& dir) {
     g_folderOverride = dir;
     g_loaded = false;
     g_list.clear();
+}
+
+std::wstring Transcript(const std::vector<ChatMessage>& messages, size_t maxChars) {
+    std::vector<std::wstring> parts;
+    for (const auto& m : messages) {
+        if (m.hidden || m.side || m.isError || (m.role != L"user" && m.role != L"assistant")) continue;
+        std::wstring text = Util::TrimW(m.content);
+        if (m.role == L"assistant") {
+            for (const auto& line : m.actionLog)   // the steps it took, not their output blocks
+                if (!line.empty() && line[0] != kStepDetailMark) text += L"\n  " + line;
+        }
+        if (Util::TrimW(text).empty()) continue;
+        if (text.size() > 4000) text = text.substr(0, 3000) + L" […] " + text.substr(text.size() - 900);
+        parts.push_back((m.role == L"user" ? L"User: " : L"Assistant: ") + text);
+    }
+    std::wstring out;
+    for (size_t i = parts.size(); i-- > 0;) {   // newest first, so a long chat keeps its latest part
+        if (out.size() + parts[i].size() + 2 > maxChars) {
+            out = L"(earlier messages left out)\n\n" + out;
+            break;
+        }
+        out = parts[i] + (out.empty() ? L"" : L"\n\n") + out;
+    }
+    return out;
+}
+
+std::wstring MovedFromCloud(const std::vector<ChatMessage>& messages, const std::wstring& nowProvider) {
+    if (nowProvider != L"ollama") return {};
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->role != L"assistant" || it->hidden || it->side || it->provider.empty()) continue;
+        return it->provider == L"ollama" || it->provider == L"claude_code" ? std::wstring() : it->provider;
+    }
+    return {};
 }
 
 } // namespace Wincast::Engine::ChatStore

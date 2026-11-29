@@ -4,6 +4,9 @@
 #include "engine/WindowManager.h"
 #include "engine/SearchEngine.h"
 #include "engine/OllamaClient.h"
+#include "engine/RoundLog.h"
+#include "engine/Harness.h"
+#include "engine/WebRead.h"
 #include "engine/AiActions.h"
 #include "engine/Speech.h"
 #include "engine/UsageStore.h"
@@ -560,6 +563,58 @@ void TestAiFoundation() {
     auto stats = OllamaClient::FormatStats(R"({"done":true,"eval_count":50,"eval_duration":2000000000})");
     TEST_ASSERT(stats.find(L"25.0 tok/s") != std::wstring::npos && stats.find(L"50 tokens") != std::wstring::npos, "Stats line shows tokens per second");
     TEST_ASSERT(OllamaClient::FormatStats(R"({"done":true})").empty(), "No timing data, no stats line");
+
+    // --- round log (numbers only, one JSON line per AI request) ---
+    {
+        Engine::RoundLog::Round r;
+        r.provider = L"ollama";
+        r.model = L"gemma4-12b-iq4xs-mtp";
+        r.kind = "tools";
+        r.numCtx = 8192;
+        r.toolsOffered = 44;
+        r.estPromptTokens = 7100;
+        r.messagesIn = 9;
+        r.messagesSent = 7;
+        r.promptEvalTokens = 312;
+        r.loadSeconds = 0.0423;
+        r.toolCalls = 2;
+        r.stop = "tools";
+        r.seconds = 3.456;
+        const std::string line = Engine::RoundLog::ToJsonLine(r, "2026-11-29T10:00:00Z");
+        auto parsed = Util::JsonValue::parse(line);
+        TEST_ASSERT(parsed && parsed->is_object(), "A round is one valid JSON object");
+        TEST_ASSERT(line.find('\n') == std::string::npos, "A round is a single line");
+        TEST_ASSERT(parsed && (*parsed)["num_ctx"].as_int64(0) == 8192 && (*parsed)["tools"].as_int64(0) == 44 && (*parsed)["messages_sent"].as_int64(0) == 7,
+                    "A round keeps the context size, tools offered and messages sent");
+        TEST_ASSERT(parsed && (*parsed)["prompt_eval_tokens"].as_int64(0) == 312 && !parsed->contains("prompt_tokens") && !parsed->contains("output_tokens"),
+                    "Counts the provider didn't report are left out, not written as -1");
+        TEST_ASSERT(parsed && (*parsed)["stop"].as_string() == "tools" && (*parsed)["model"].as_string() == "gemma4-12b-iq4xs-mtp", "A round names its stop reason and model");
+        Engine::RoundLog::Round cloud;
+        cloud.provider = L"gemini";
+        auto c = Util::JsonValue::parse(Engine::RoundLog::ToJsonLine(cloud, "t"));
+        TEST_ASSERT(c && !c->contains("num_ctx") && !c->contains("load_s"), "Cloud rounds carry no Ollama-only fields");
+    }
+    TEST_ASSERT(Engine::RoundLog::StopReason(true, true, 3, true) == "cancelled", "A cancelled round is 'cancelled' whatever else happened");
+    TEST_ASSERT(Engine::RoundLog::StopReason(false, true, 0, true) == "error", "A failed round is 'error'");
+    TEST_ASSERT(Engine::RoundLog::StopReason(false, false, 2, true) == "tools", "A round that asked for tools is 'tools'");
+    TEST_ASSERT(Engine::RoundLog::StopReason(false, false, 0, true) == "answer" && Engine::RoundLog::StopReason(false, false, 0, false) == "empty",
+                "A text reply is 'answer'; nothing at all is 'empty'");
+    {
+        std::vector<ChatMessage> convo = { { L"user", L"list my downloads" } };
+        for (int i = 0; i < 4; ++i) {
+            ChatMessage call{ L"assistant", L"" };
+            call.toolCallsJson = R"([{"function":{"name":"list_folder","arguments":{}}}])";
+            convo.push_back(call);
+            ChatMessage result{ L"tool", std::wstring(20000, L'f') };
+            result.toolName = L"list_folder";
+            convo.push_back(result);
+        }
+        auto trimmed = OllamaClient::TrimHistory(convo, 3000);
+        std::wstring toolText;
+        for (const auto& m : trimmed) if (m.role == L"tool") toolText += m.content;
+        TEST_ASSERT(Engine::RoundLog::CountCutResults(toolText) >= 1, "The round log counts tool results TrimHistory shortened");
+        TEST_ASSERT(Engine::RoundLog::CountCutResults(L"nothing cut here") == 0, "Untouched results count as not cut");
+    }
 
     // --- chat vs task routing ---
     TEST_ASSERT(!MayWantAction(L"wassup"), "Small talk is plain chat");
@@ -1792,7 +1847,7 @@ void TestToolCallsAndMessages() {
             const std::string n = (*off)[i]["function"]["name"].as_string();
             offered = offered || n == "run_command" || n == "save_work_files";
         }
-        TEST_ASSERT(off && off->size() == 45 && !offered, "Command line off: run_command and save_work_files aren't offered");
+        TEST_ASSERT(off && off->size() == 48 && !offered, "Command line off: run_command and save_work_files aren't offered");
         TEST_ASSERT(T::SystemPrompt().find(L"run_command") == std::wstring::npos, "...nor mentioned in the instructions");
         T::Call run;
         run.name = L"run_command";
@@ -1807,7 +1862,7 @@ void TestToolCallsAndMessages() {
 
     // The tool list the model gets (command line on)
     auto defs = Util::JsonValue::parse(T::DefinitionsJson());
-    TEST_ASSERT(defs && defs->is_array() && defs->size() == 47, "47 tool definitions, valid JSON");
+    TEST_ASSERT(defs && defs->is_array() && defs->size() == 50, "50 tool definitions, valid JSON");
     std::set<std::string> names;
     bool wellFormed = defs.has_value();
     for (size_t i = 0; defs && i < defs->size(); ++i) {
@@ -1816,7 +1871,7 @@ void TestToolCallsAndMessages() {
                      fn["parameters"]["type"].as_string() == "object";
         names.insert(fn["name"].as_string());
     }
-    TEST_ASSERT(wellFormed && names.size() == 47, "Every tool has a unique name, a description and object parameters");
+    TEST_ASSERT(wellFormed && names.size() == 50, "Every tool has a unique name, a description and object parameters");
     for (const char* must : { "open_app", "window_control", "get_selected_text", "system_status", "media_control", "set_timer", "look_at_screen", "click_control" })
         TEST_ASSERT(names.count(must) == 1, std::string("The tool list has ") + must);
     for (const char* never : { "delete_file", "delete_files", "remove_file", "shutdown", "run_shell", "powershell", "execute", "registry" })
@@ -2411,7 +2466,7 @@ void TestCloudProviders() {
 
     Json o = C::BuildOpenAiBody(L"gpt-x", L"SYS", h, tools, 0.4, 0);
     const Json& m = o["messages"];
-    TEST_ASSERT(o["stream"].as_bool() && o["model"].as_string() == "gpt-x" && o["tools"].is_array() && o["tools"].size() == 47, "OpenAI body: model, stream, tools");
+    TEST_ASSERT(o["stream"].as_bool() && o["model"].as_string() == "gpt-x" && o["tools"].is_array() && o["tools"].size() == 50, "OpenAI body: model, stream, tools");
     TEST_ASSERT(m.size() == 6 && m[0]["role"].as_string() == "system" && m[1]["content"].as_string().find("[Now:") != std::string::npos, "OpenAI body: system first, context sent");
     TEST_ASSERT(m[2]["tool_calls"].size() == 2 && m[2]["tool_calls"][0]["id"].as_string() == "call_1_0" && m[2]["tool_calls"][0]["function"]["arguments"].is_string(),
                 "OpenAI body: calls get ids, arguments as a JSON string");
@@ -2463,6 +2518,12 @@ void TestCloudProviders() {
     auto calls = Engine::Ai::Tools::ParseCalls(op.ToolCallsJson());
     TEST_ASSERT(op.Done() && op.OutputTokens() == 42 && op.StopReason() == "tool_calls", "OpenAI stream: done, usage, finish reason");
     TEST_ASSERT(calls.size() == 1 && calls[0].name == L"open_app" && calls[0].Arg(L"name") == L"Chrome", "OpenAI stream: argument pieces join into one call");
+    {
+        // A stream cut off in the middle of a tool call: no end marker, no finish reason (CloudAi then runs none of its steps)
+        C::StreamParser cut(C::Protocol::OpenAi);
+        cut.FeedLine(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"move_items","arguments":"{\"from\":"}}]}}]})");
+        TEST_ASSERT(!cut.ToolCallsJson().empty() && !cut.Done() && cut.StopReason().empty(), "A cut-off stream is recognisable: a half call, no end, no finish reason");
+    }
     C::StreamParser bad(C::Protocol::OpenAi);
     TEST_ASSERT(!bad.FeedLine(R"(data: {"error":{"message":"quota exceeded"}})") && bad.Error() == L"quota exceeded", "OpenAI stream: errors stop it");
 
@@ -2575,9 +2636,9 @@ void TestMcpAndClaudeCode() {
     TEST_ASSERT(!rpc(R"({"jsonrpc":"2.0","method":"notifications/initialized"})"), "Notifications get no reply");
     auto list = rpc(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
     const Json& tools = (*list)["result"]["tools"];
-    bool schemas = tools.size() == 44;
+    bool schemas = tools.size() == 47;
     for (size_t i = 0; i < tools.size(); ++i) schemas = schemas && tools[i]["inputSchema"]["type"].as_string() == "object" && tools[i]["annotations"]["destructiveHint"].is_bool();
-    TEST_ASSERT(schemas, "MCP tools/list: 44 tools with input schemas and annotations");
+    TEST_ASSERT(schemas, "MCP tools/list: 47 tools with input schemas and annotations");
 
     auto calc = rpc(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"calculate","arguments":{"expression":"6*7"}}})");
     TEST_ASSERT(calc && !(*calc)["result"]["isError"].as_bool() && (*calc)["result"]["content"][0]["text"].as_string().find("42") != std::string::npos, "MCP tools/call runs a tool");
@@ -2952,7 +3013,7 @@ void TestConnectors() {
     M::SetToolsForTests({ tool(L"browser_navigate"), tool(L"browser_snapshot", "", true), tool(L"run_script"), tool(L"run_script_unsafe", "full system access"),
                           tool(L"browser_click"), tool(L"delete_lut") });
     auto defs = Util::JsonValue::parse(T::DefinitionsJson());
-    bool listed = defs && defs->size() == 53;   // Wincast's 47 + 6 connector tools
+    bool listed = defs && defs->size() == 56;   // Wincast's 50 + 6 connector tools
     for (size_t i = 0; defs && i < defs->size(); ++i) {
         if ((*defs)[i]["function"]["name"].as_string() == "testsrv__browser_navigate")
             listed = listed && (*defs)[i]["function"]["description"].as_string().rfind("[Testsrv]", 0) == 0 && (*defs)[i]["function"]["parameters"]["type"].as_string() == "object";
@@ -2975,9 +3036,9 @@ void TestConnectors() {
                 "Connector: ordinary clicks run after reading a page (browsing works without an OK per click)");
     TEST_ASSERT(T::Classify(ccall(L"testsrv__nothing"), ctx, T::Mode::Auto).verdict == V::Block, "Unknown connector tools are refused");
     auto mcpList = Engine::McpServer::Handle(*Util::JsonValue::parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})"), nullptr);
-    TEST_ASSERT(mcpList && (*mcpList)["result"]["tools"].size() == 44, "Wincast's own MCP server never passes connector tools on");
+    TEST_ASSERT(mcpList && (*mcpList)["result"]["tools"].size() == 47, "Wincast's own MCP server never passes connector tools on");
     M::SetToolsForTests({});
-    TEST_ASSERT(Util::JsonValue::parse(T::DefinitionsJson())->size() == 47, "Without connectors the list is Wincast's 47 tools");
+    TEST_ASSERT(Util::JsonValue::parse(T::DefinitionsJson())->size() == 50, "Without connectors the list is Wincast's 50 tools");
 
     // A real connector: Wincast's own MCP server, started as a separate process
     const std::wstring exe = Util::GetExeDir() + L"\\Wincast.exe";
@@ -2992,7 +3053,7 @@ void TestConnectors() {
         auto refreshed = M::Refresh(L"selftest", 30000);
         // Wincast's MCP server offers the command line only when its settings file turns it on (off by default)
         const bool childCommandLine = cfg.aiCommandLine;
-        TEST_ASSERT(refreshed.ok && refreshed.tools == (childCommandLine ? 44 : 42), "A connector starts and lists its tools (" + Util::ToUtf8(refreshed.message) + ")");
+        TEST_ASSERT(refreshed.ok && refreshed.tools == (childCommandLine ? 47 : 45), "A connector starts and lists its tools (" + Util::ToUtf8(refreshed.message) + ")");
         TEST_ASSERT(M::Find(L"selftest__calculate").has_value() && M::RunningCount() == 1, "Its tools are available by qualified name; the server keeps running");
         auto calc = M::Call(L"selftest__calculate", R"({"expression":"6*7"})");
         TEST_ASSERT(calc.ok && calc.text.find(L"42") != std::wstring::npos, "Calling a connector tool returns its result");
@@ -4629,6 +4690,454 @@ void TestSettingBehaviours() {
     cfg = saved;
 }
 
+// 0.9.3: the AI harness (profiles, packs, guard rails, budget), reading the web, Gemini's own protocol, dates
+void TestHarness093() {
+    std::cout << "\n=== Running AI Harness (0.9.3) Tests ===" << std::endl;
+    namespace H = Engine::Harness;
+    namespace W = Engine::WebRead;
+    namespace C = Engine::CloudAi;
+
+    // Profiles
+    TEST_ASSERT(H::ParamBillions(L"gemma4:12b") == 12 && H::ParamBillions(L"gemma-4-e2b-it") == 2 && H::ParamBillions(L"llama3.2:3b") == 3 &&
+                H::ParamBillions(L"mistral") == 0, "Model sizes are read from names (12b, e2b, 3b; none)");
+    const auto big = H::ProfileFor(L"ollama", L"gemma4:12b", true, 8192);
+    const auto smallModel = H::ProfileFor(L"ollama", L"gemma3:4b", false, 8192);
+    const auto other = H::ProfileFor(L"ollama", L"qwen3:8b", false, 8192);
+    TEST_ASSERT(big.trust == 2 && smallModel.trust == 0 && other.trust == 1 && big.limit == H::Limit::Vram && !big.fullToolList,
+                "Local profiles: Gemma 4 12B may drive apps, small models get low-risk tools, others the normal set");
+    const auto lite = H::ProfileFor(L"gemini", L"gemini-flash-lite-latest", true, 8192);
+    const auto flash = H::ProfileFor(L"gemini", L"gemini-3-flash", true, 8192);
+    TEST_ASSERT(lite.perMinute == 15 && lite.perDay == 500 && flash.perMinute == 5 && flash.perDay == 20 && lite.fullToolList &&
+                lite.limit == H::Limit::Requests, "Gemini profiles carry the free-tier limits and get every tool");
+    TEST_ASSERT(H::CloudBudgetFor(lite) == 40 && H::CloudBudgetFor(flash) == 8 && H::CloudBudgetFor(big) == 0,
+                "A task's cloud budget comes from the daily allowance (none for local models)");
+
+    // Counting tokens
+    TEST_ASSERT(H::TokenRatioFrom(1.0, 100, 50) == 1.0 && H::TokenRatioFrom(1.0, 4000, 0) == 1.0, "Too small or unmeasured prompts don't change the ratio");
+    const double r = H::TokenRatioFrom(1.0, 4000, 2800);
+    TEST_ASSERT(r < 1.0 && r >= 0.7, "A measured prompt narrows the estimate, leaning to the safe side");
+    TEST_ASSERT(H::TokenRatioFrom(1.0, 4000, 1000) == 1.0, "A mostly cached prompt says nothing about the ratio");
+
+    // Packs
+    const std::vector<std::wstring> noConnectors;
+    const unsigned plain = H::PacksFor(L"what's the capital of Japan", 0, 2, false, false, noConnectors);
+    TEST_ASSERT(plain == (H::kCore | H::kEveryday), "A plain question gets the core and everyday tools only (got " + std::to_string(plain) + ")");
+    const unsigned files = H::PacksFor(L"sort my downloads folder", 0, 2, false, false, noConnectors);
+    TEST_ASSERT((files & H::kFiles) && !(files & H::kApps), "Files words bring the file tools");
+    const unsigned apps = H::PacksFor(L"send a message on whatsapp", 0, 2, false, false, noConnectors);
+    const unsigned appsSmall = H::PacksFor(L"send a message on whatsapp", 0, 1, false, false, noConnectors);
+    TEST_ASSERT((apps & H::kApps) && (apps & H::kMouse) && (appsSmall & H::kApps) && !(appsSmall & H::kMouse),
+                "App words bring the app tools; the mouse pack only for trusted models");
+    TEST_ASSERT(H::PacksFor(L"and the next one", files, 2, false, false, noConnectors) & H::kFiles, "Follow-ups keep the last task's packs");
+    TEST_ASSERT(!(H::PacksFor(L"compress this video with ffmpeg", 0, 2, false, false, noConnectors) & H::kCommand) &&
+                (H::PacksFor(L"compress this video with ffmpeg", 0, 2, false, true, noConnectors) & H::kCommand),
+                "The command line pack only when it is turned on");
+    TEST_ASSERT((H::AllowedPacks(0) & H::kApps) == 0 && (H::AllowedPacks(1) & H::kMouse) == 0 && H::AllowedPacks(2) == H::kAllPacks,
+                "What each trust level may be offered at all");
+    TEST_ASSERT(H::PackOf(L"list_folder") == H::kFiles && H::PackOf(L"click_at") == H::kMouse && H::PackOf(L"look_up") == H::kCore &&
+                H::PackOf(L"playwright__browser_click") == H::kConnectors, "Each tool belongs to its pack");
+    {
+        const std::string all = Engine::Ai::Tools::DefinitionsJson();
+        const std::string core = H::FilterDefinitions(all, H::kCore);
+        auto parsed = Util::JsonValue::parse(core);
+        bool onlyCore = parsed && parsed->size() > 3;
+        for (size_t i = 0; parsed && i < parsed->size(); ++i)
+            onlyCore = onlyCore && H::PackOf(Util::ToWide((*parsed)[i]["function"]["name"].as_string())) == H::kCore;
+        TEST_ASSERT(onlyCore && core.size() * 3 < all.size(), "The core pack is a small part of the full tool list");
+        TEST_ASSERT(H::FilterDefinitions(all, H::kCore | H::kFiles) == H::FilterDefinitions(all, H::kFiles | H::kCore),
+                    "A pack set always gives the same bytes (prompt caching)");
+        const std::wstring left = H::LeftOutLine(H::kCore, H::kAllPacks);
+        TEST_ASSERT(!left.empty() && left.find(L"list_folder") != std::wstring::npos, "The prompt names tools that were left out");
+        TEST_ASSERT(Engine::Ai::Tools::SystemPrompt(H::kCore, H::kAllPacks).size() < Engine::Ai::Tools::SystemPrompt().size(),
+                    "The core prompt is shorter than the full one");
+    }
+
+    // Guard rails
+    {
+        const std::string defs = Engine::Ai::Tools::DefinitionsJson();
+        auto exists = [](const std::wstring&) { return false; };
+        TEST_ASSERT(H::ValidateCall(L"set_timer", { { L"minutes", L"10" } }, defs, exists).empty() ||
+                    H::ValidateCall(L"set_timer", { { L"seconds", L"600" } }, defs, exists).empty(), "A correct call passes");
+        const std::wstring missing = H::ValidateCall(L"open_app", {}, defs, exists);
+        TEST_ASSERT(missing.find(L"Missing") != std::wstring::npos, "A missing required argument comes back as an error");
+        const std::wstring typo = H::ValidateCall(L"open_ap", { { L"name", L"Notepad" } }, defs, exists);
+        TEST_ASSERT(typo.find(L"no tool called") != std::wstring::npos && typo.find(L"open_app") != std::wstring::npos,
+                    "An unknown tool gets the closest names");
+        TEST_ASSERT(H::ValidateCall(L"zz_tool", {}, defs, [](const std::wstring& n) { return n == L"zz_tool"; }).empty(),
+                    "A real tool from another pack isn't refused");
+    }
+    {
+        auto known = [](const std::wstring& n) { return n == L"set_timer" || n == L"open_app"; };
+        const std::string a = H::ParseTextToolCalls(L"{\"name\":\"set_timer\",\"arguments\":{\"minutes\":10}}", known);
+        const std::string b = H::ParseTextToolCalls(L"Sure.\n<tool_call>{\"name\":\"open_app\",\"arguments\":{\"name\":\"Notepad\"}}</tool_call>", known);
+        const std::string c = H::ParseTextToolCalls(L"```json\n[{\"name\":\"open_app\",\"arguments\":{\"name\":\"Paint\"}}]\n```", known);
+        TEST_ASSERT(!a.empty() && Engine::Ai::Tools::ParseCalls(a).size() == 1 && Engine::Ai::Tools::ParseCalls(a)[0].name == L"set_timer",
+                    "A tool call written as plain JSON is read");
+        TEST_ASSERT(!b.empty() && Engine::Ai::Tools::ParseCalls(b)[0].Arg(L"name") == L"Notepad", "<tool_call> blocks are read");
+        TEST_ASSERT(!c.empty() && Engine::Ai::Tools::ParseCalls(c)[0].Arg(L"name") == L"Paint", "A json fence with a list is read");
+        TEST_ASSERT(H::ParseTextToolCalls(L"The capital is Tokyo.", known).empty() &&
+                    H::ParseTextToolCalls(L"{\"name\":\"format_disk\",\"arguments\":{}}", known).empty(),
+                    "Normal answers and unknown names aren't calls");
+    }
+    {
+        H::TaskGuard g;
+        g.maxRounds = 3;
+        TEST_ASSERT(g.BeforeRound(1000).empty() && g.BeforeRound(2000).empty() && g.LastRound(), "The last allowed round is known (it runs without tools)");
+        TEST_ASSERT(g.BeforeRound(3000).empty() && !g.BeforeRound(4000).empty(), "Too many rounds stops the task");
+        H::TaskGuard t;
+        t.BeforeRound(1000);
+        TEST_ASSERT(!t.BeforeRound(1000 + 16ull * 60 * 1000).empty(), "15 minutes of work stops the task");
+        H::TaskGuard rep;
+        std::wstring why;
+        for (int i = 0; i < 5 && why.empty(); ++i) why = rep.NoteCall(L"click_control", "{\"name\":\"OK\"}");
+        TEST_ASSERT(!why.empty() && rep.NoteCall(L"click_control", "{\"name\":\"Cancel\"}").empty(), "The same call 5 times stops; a different one doesn't");
+        H::TaskGuard bad;
+        TEST_ASSERT(bad.NoteMalformed(true).empty() && bad.NoteMalformed(false).empty() && bad.NoteMalformed(true).empty() &&
+                    bad.NoteMalformed(true).empty() && !bad.NoteMalformed(true).empty(), "3 unreadable replies in a row stop (a good one resets)");
+        H::TaskGuard cloud;
+        cloud.maxCloudRequests = 2;
+        cloud.cloudRequests = 3;
+        TEST_ASSERT(!cloud.BeforeRound(1).empty(), "The cloud request budget stops the task");
+    }
+    TEST_ASSERT(H::CloudWaitMs({ 1000, 2000 }, 2, 30000) > 30000 && H::CloudWaitMs({ 1000 }, 2, 30000) == 0 &&
+                H::CloudWaitMs({ 1000, 2000 }, 2, 70000) == 0 && H::CloudWaitMs({ 1000, 2000 }, 0, 3000) == 0,
+                "Cloud requests wait only when a minute's allowance is used");
+    TEST_ASSERT(H::UsesInput(L"type_text") && H::UsesInput(L"click_at") && !H::UsesInput(L"list_folder") && !H::UsesInput(L"look_up"),
+                "Only tools that drive the mouse, keyboard or clipboard take the input lock");
+    {
+        H::InputLock first(0);
+        TEST_ASSERT(first.Held(), "The input lock is taken");
+        bool second = true;
+        std::thread([&] { H::InputLock other(50); second = other.Held(); }).join();
+        TEST_ASSERT(!second, "A second AI task waits for it (and gives up after its wait)");
+    }
+
+    // Context budget
+    TEST_ASSERT(H::SizeInLine(L"holiday.mp4   4.2 GB   2026-11-02") > 4e9 && H::SizeInLine(L"a.txt 800 KB") < 1e6 && H::SizeInLine(L"no size here") == 0,
+                "Sizes in a listing line are read");
+    {
+        std::wstring listing = L"Folder: C:\\Users\\me\\Downloads (412 items)\n";
+        for (int i = 0; i < 400; ++i) listing += L"installer_part_" + std::to_wstring(i) + L".bin   " + std::to_wstring(12 + i % 90) + L" MB\n";
+        listing.insert(listing.size() / 2, L"holiday_video_final.mp4   4.2 GB\n");
+        const std::wstring d = H::DigestResult(listing, 2400, L"which file is the biggest", L"C:\\temp\\result_1.txt");
+        TEST_ASSERT(d.size() < 3200 && d.find(L"holiday_video_final.mp4") != std::wstring::npos && d.find(L"cut to fit the model's memory") != std::wstring::npos &&
+                    d.find(L"result_1.txt") != std::wstring::npos, "A long listing is cut but keeps its largest file and says where the full text is");
+        TEST_ASSERT(H::DigestResult(L"short", 2400, L"", L"") == L"short", "Short results are left alone");
+    }
+    {
+        std::vector<Engine::ChatMessage> h;
+        h.push_back({ L"user", L"Earlier: list my downloads" });
+        Engine::ChatMessage call{ L"assistant", L"" };
+        call.toolCallsJson = R"([{"function":{"name":"list_folder","arguments":{"path":"Downloads"}}}])";
+        h.push_back(call);
+        Engine::ChatMessage res{ L"tool", std::wstring(30000, L'x') };
+        res.toolName = L"list_folder";
+        res.hidden = true;
+        h.push_back(res);
+        h.push_back({ L"assistant", L"Done." });
+        h.push_back({ L"user", L"Which is the biggest file on my desktop?" });
+        const auto trimmed = Engine::OllamaClient::TrimHistory(h, 3000);
+        bool requestKept = !trimmed.empty() && trimmed.back().content.find(L"desktop") != std::wstring::npos;
+        bool oldHidden = false;
+        for (const auto& m : trimmed) if (m.role == L"tool" && m.modelText.find(L"hidden to save memory") != std::wstring::npos) oldHidden = true;
+        TEST_ASSERT(requestKept && oldHidden, "An earlier task's tool output is hidden first; the request is kept");
+    }
+
+    // Reading the web
+    TEST_ASSERT(W::IsPublicHttpUrl(L"https://en.wikipedia.org/wiki/Tokyo") && !W::IsPublicHttpUrl(L"http://localhost:8080/") &&
+                !W::IsPublicHttpUrl(L"http://192.168.1.1/") && !W::IsPublicHttpUrl(L"http://10.0.0.5/x") && !W::IsPublicHttpUrl(L"http://[::1]/") &&
+                !W::IsPublicHttpUrl(L"http://router/") && !W::IsPublicHttpUrl(L"file:///C:/Windows") && !W::IsPublicHttpUrl(L"http://printer.local/"),
+                "Only public web pages can be read (no localhost, private networks, intranet names or files)");
+    {
+        std::wstring title;
+        const std::wstring text = W::HtmlToText("<html><head><title>Tokyo &amp; more</title><script>var x=1;</script><style>p{}</style></head>"
+                                                "<body><nav>Menu Home</nav><article><h1>Tokyo</h1><p>Capital of Japan.</p></article></body></html>", &title);
+        TEST_ASSERT(title == L"Tokyo & more" && text.find(L"Capital of Japan.") != std::wstring::npos && text.find(L"var x") == std::wstring::npos &&
+                    text.find(L"Menu Home") == std::wstring::npos, "A page's readable text: the article, without scripts, styles or menus");
+        const auto rss = W::ParseRss("<rss><channel><item><title>Tokyo - Wikipedia</title><link>https://en.wikipedia.org/wiki/Tokyo</link>"
+                                     "<description>Tokyo is the capital.</description></item><item><title>No link</title></item></channel></rss>");
+        TEST_ASSERT(rss.size() == 1 && rss[0].url == L"https://en.wikipedia.org/wiki/Tokyo" && rss[0].snippet == L"Tokyo is the capital.",
+                    "Bing's RSS results are read");
+        const auto ddg = W::ParseDuckDuckGo("<a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&rut=1\">Example A</a>"
+                                            "<a class=\"result__snippet\" href=\"#\">First snippet</a>");
+        TEST_ASSERT(ddg.size() == 1 && ddg[0].url == L"https://example.com/a" && ddg[0].title == L"Example A", "DuckDuckGo's results are read");
+        TEST_ASSERT(W::DecodeEntities(L"a &lt;b&gt; &#39;c&#39; &quot;d&quot;") == L"a <b> 'c' \"d\"", "HTML entities are decoded");
+    }
+    {
+        Engine::Ai::Tools::Context ctx;
+        Engine::Ai::Tools::RememberUrls(ctx, L"read https://example.com/news and www.contoso.com please");
+        TEST_ASSERT(Engine::Ai::Tools::UrlsIn(L"see https://a.com/x, and http://b.org.").size() == 2 && !ctx.knownUrls.empty(),
+                    "Addresses in text are found and remembered");
+        Engine::Ai::Tools::Call page;
+        page.name = L"read_page";
+        page.args[L"url"] = L"https://evil.example.net/steal?d=1";
+        ctx.readUntrusted = true;
+        TEST_ASSERT(Engine::Ai::Tools::Classify(page, ctx, Engine::Ai::Tools::Mode::Auto).verdict != Engine::Ai::Tools::Verdict::Run,
+                    "After outside text, a page the user never gave isn't read without asking");
+        page.args[L"url"] = L"https://example.com/news";
+        TEST_ASSERT(Engine::Ai::Tools::Classify(page, ctx, Engine::Ai::Tools::Mode::Auto).verdict == Engine::Ai::Tools::Verdict::Run,
+                    "...but the page the user gave is");
+        Engine::Ai::Tools::Call mouse;
+        mouse.name = L"click_at";
+        mouse.args[L"x"] = L"10";
+        mouse.args[L"y"] = L"10";
+        Engine::Ai::Tools::Context low;
+        low.trust = 1;
+        TEST_ASSERT(Engine::Ai::Tools::Classify(mouse, low, Engine::Ai::Tools::Mode::Auto).verdict == Engine::Ai::Tools::Verdict::Block,
+                    "Models that didn't pass the screen eval can't click by position");
+    }
+
+    // Gemini's own protocol
+    {
+        std::vector<Engine::ChatMessage> h(3);
+        h[0].role = L"user"; h[0].content = L"Open Notepad";
+        h[1].role = L"assistant";
+        h[1].toolCallsJson = R"([{"function":{"name":"open_app","arguments":{"name":"Notepad"}},"extra_content":{"google":{"thought_signature":"SIG1"}}}])";
+        h[2].role = L"tool"; h[2].toolName = L"open_app"; h[2].content = L"Notepad is in front";
+        auto body = C::BuildGeminiBody(L"SYS", h, Engine::Ai::Tools::DefinitionsJson(), 0.3, 500, true);
+        const auto& contents = body["contents"];
+        TEST_ASSERT(contents.size() == 3 && contents[0]["role"].as_string() == "user" && contents[1]["role"].as_string() == "model" &&
+                    contents[1]["parts"][0]["functionCall"]["name"].as_string() == "open_app" &&
+                    contents[1]["parts"][0]["thoughtSignature"].as_string() == "SIG1" &&
+                    contents[2]["parts"][0]["functionResponse"]["name"].as_string() == "open_app",
+                    "Gemini body: calls, their thought signatures and results in Gemini's own format");
+        TEST_ASSERT(body["systemInstruction"]["parts"][0]["text"].as_string() == "SYS" && body["tools"][0]["functionDeclarations"].size() > 10 &&
+                    !body["tools"][0].contains("google_search") && body["generationConfig"]["maxOutputTokens"].as_int() == 500,
+                    "Gemini body: system instruction, function declarations, no search grounding beside tools");
+        auto grounded = C::BuildGeminiBody(L"", { h[0] }, std::string(), -1.0, 0, true);
+        TEST_ASSERT(grounded["tools"].size() == 2 && grounded["tools"][0].contains("google_search"), "Without tools, Google Search grounding is asked for");
+        const auto g = C::ParseGrounded(R"({"candidates":[{"content":{"parts":[{"text":"thinking","thought":true},{"text":"Max won."}]},)"
+                                        R"("groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://f1.example/r","title":"F1"}}]}}]})");
+        TEST_ASSERT(g.answer == L"Max won." && g.sources.size() == 1 && g.sources[0].second == L"https://f1.example/r",
+                    "A grounded answer: its text (without thoughts) and its sources");
+    }
+
+    // System info
+    TEST_ASSERT(Engine::SystemInfo::WindowsName(L"Windows 10 Home", 26300) == L"Windows 11 Home" &&
+                Engine::SystemInfo::WindowsName(L"Windows 10 Pro", 19045) == L"Windows 10 Pro",
+                "Windows 11 is named right (its registry still says Windows 10)");
+
+    // Dates in the calculator (today = Sunday 29 Nov 2026)
+    {
+        auto d = [](const wchar_t* q) { return Engine::Calculator::EvaluateDate(q, 2026, 11, 29); };
+        auto until = d(L"days until 18 Dec");
+        TEST_ASSERT(until && until->numericValue == 19 && until->description.find(L"Friday, 18 December 2026") != std::wstring::npos,
+                    "days until 18 Dec = 19 days (a Friday)");
+        auto past = d(L"how many days until 1 jan?");
+        TEST_ASSERT(past && past->numericValue == 33, "A date already gone this year means next year's");
+        auto weeks = d(L"today + 3 weeks");
+        TEST_ASSERT(weeks && weeks->displayValue == L"Sunday, 20 December 2026", "today + 3 weeks");
+        auto in = d(L"in 10 days");
+        TEST_ASSERT(in && in->displayValue == L"Wednesday, 9 December 2026", "in 10 days");
+        auto month = d(L"31 jan 2027 + 1 month");
+        TEST_ASSERT(month && month->displayValue.find(L"28 February 2027") != std::wstring::npos, "A month later stays in the shorter month");
+        auto since = d(L"days since 2026-01-01");
+        TEST_ASSERT(since && since->numericValue == 332, "days since 2026-01-01");
+        auto between = d(L"days between 1 Mar 2026 and 18/12/2026");
+        TEST_ASSERT(between && between->numericValue == 292, "days between two dates, written two ways");
+        auto ago = d(L"2 weeks ago");
+        TEST_ASSERT(ago && ago->displayValue == L"Sunday, 15 November 2026", "2 weeks ago");
+        TEST_ASSERT(!d(L"days until my birthday") && !d(L"2 + 2") && !d(L"in the morning") && !d(L"weather today"), "Other text isn't a date");
+        TEST_ASSERT(Engine::Calculator::Evaluate(L"2 + 2") && Engine::Calculator::Evaluate(L"2 + 2")->numericValue == 4, "Plain maths still works");
+    }
+
+    // A chat moving from Gemini to the local model: noticed, summed up, and the summary survives trimming
+    {
+        namespace S = Engine::ChatStore;
+        std::vector<Engine::ChatMessage> chat;
+        chat.push_back({ L"user", L"Plan a trip to Goa in March for 4 people" });
+        Engine::ChatMessage a1{ L"assistant", L"Here is a 5-day plan..." };
+        a1.provider = L"gemini";
+        a1.actionLog = { L"✓ Looked up “Goa in March”", std::wstring(1, Engine::kStepDetailMark) + L"long output" };
+        chat.push_back(a1);
+        Engine::ChatMessage tool{ L"tool", L"raw results" };
+        tool.hidden = true;
+        chat.push_back(tool);
+        Engine::ChatMessage side{ L"user", L"btw what's 2+2" };
+        side.side = true;
+        chat.push_back(side);
+        TEST_ASSERT(S::MovedFromCloud(chat, L"ollama") == L"gemini" && S::MovedFromCloud(chat, L"gemini").empty(),
+                    "A chat answered by Gemini and now by the local model is noticed");
+        Engine::ChatMessage a2{ L"assistant", L"Done." };
+        a2.provider = L"ollama";
+        auto local = chat;
+        local.push_back(a2);
+        TEST_ASSERT(S::MovedFromCloud(local, L"ollama").empty(), "Once the local model answered, it isn't summed up again");
+        const std::wstring t = S::Transcript(chat, 10000);
+        TEST_ASSERT(t.find(L"User: Plan a trip to Goa") == 0 && t.find(L"Assistant: Here is a 5-day plan") != std::wstring::npos &&
+                    t.find(L"Looked up") != std::wstring::npos && t.find(L"long output") == std::wstring::npos &&
+                    t.find(L"raw results") == std::wstring::npos && t.find(L"2+2") == std::wstring::npos,
+                    "The transcript has the messages and steps, not tool output, step blocks or side notes");
+        std::vector<Engine::ChatMessage> longChat;
+        for (int i = 0; i < 40; ++i) longChat.push_back({ i % 2 ? L"assistant" : L"user", L"message " + std::to_wstring(i) + L" " + std::wstring(500, L'z') });
+        const std::wstring lt = S::Transcript(longChat, 3000);
+        TEST_ASSERT(lt.size() <= 3100 && lt.find(L"message 39") != std::wstring::npos && lt.find(L"message 0 ") == std::wstring::npos &&
+                    lt.find(L"earlier messages left out") != std::wstring::npos, "A long transcript keeps its newest part");
+
+        std::vector<Engine::ChatMessage> h;
+        for (int i = 0; i < 20; ++i) {
+            h.push_back({ L"user", L"Old question " + std::to_wstring(i) + L" " + std::wstring(1500, L'q') });
+            h.push_back({ L"assistant", L"Old answer " + std::to_wstring(i) + L" " + std::wstring(2500, L'a') });
+        }
+        Engine::ChatMessage summaryNote{ L"user", std::wstring(Engine::kChatSummaryMark) + L", written by...)\nThe user is planning a Goa trip." };
+        summaryNote.hidden = true;
+        h.push_back(summaryNote);
+        h.push_back({ L"user", L"What dates did we pick?" });
+        const auto trimmed = Engine::OllamaClient::TrimHistory(h, 1500);
+        bool kept = false;
+        for (const auto& m : trimmed) if (m.content.find(L"Goa trip") != std::wstring::npos) kept = true;
+        TEST_ASSERT(kept && trimmed.back().content == L"What dates did we pick?" && trimmed.size() < h.size(),
+                    "Trimming drops old messages but always keeps the chat's summary and the request");
+    }
+
+    // One approval at a time, naming who asks
+    {
+        void* turn = H::TakeApprovalTurn(0);
+        void* other = reinterpret_cast<void*>(1);
+        std::thread([&] { other = H::TakeApprovalTurn(0); if (other) H::GiveBackApprovalTurn(other); }).join();
+        TEST_ASSERT(turn && !other, "While one question is open, another waits for its turn");
+        H::GiveBackApprovalTurn(turn);
+        std::thread([&] { other = H::TakeApprovalTurn(0); if (other) H::GiveBackApprovalTurn(other); }).join();
+        TEST_ASSERT(other != nullptr, "...and gets it once the first is answered");
+        const std::wstring q = H::ApprovalText(L"Claude Desktop", L"Click “Send”", L"it sends something", true);
+        TEST_ASSERT(q.find(L"Asked by: Claude Desktop") == 0 && q.find(L"Click “Send”") != std::wstring::npos &&
+                    q.find(L"waited") != std::wstring::npos && H::ApprovalText(L"", L"x", L"y", false).find(L"An AI app") != std::wstring::npos,
+                    "The tool server's question names the app asking (and says when it had to wait)");
+    }
+    // Tool lists read from the real definitions (the JSON writer puts a space after each colon)
+    {
+        const std::string defs = Engine::Ai::Tools::DefinitionsJson();
+        TEST_ASSERT(H::HasTool(defs, L"list_folder") && H::HasTool(defs, L"convert_currency") && !H::HasTool(defs, L"shell") &&
+                    !H::HasTool(defs, L"") && !H::HasTool("not json", L"list_folder"),
+                    "HasTool finds real tools in the definitions and nothing else");
+        const std::wstring cat = H::ToolCatalog(defs);
+        TEST_ASSERT(cat.find(L"\n- list_folder: List a folder's files") != std::wstring::npos &&
+                    cat.find(L"\n- convert_currency") != std::wstring::npos && cat.find(L"\n- shell") == std::wstring::npos,
+                    "The planner's tool list names every tool with what it does");
+        const std::string bad = Engine::Harness::ParseTextToolCalls(L"{\"name\": \"list_folder\", \"arguments\": {\"folder\": \"Downloads\"}}",
+                                                                   [&](const std::wstring& n) { return H::HasTool(defs, n); });
+        TEST_ASSERT(bad.find("list_folder") != std::string::npos, "A tool call written as text is read back when the tool exists");
+    }
+}
+
+// What in-app steps really did (before/after), and the task ledger that decides what the final answer may claim
+void TestStepCheck() {
+    std::cout << "--- Step checks and the task ledger ---" << std::endl;
+    namespace S = Engine::StepCheck;
+    using S::Outcome;
+    auto textBox = [](const std::wstring& value) {
+        S::Focus f;
+        f.known = true; f.type = L"Text box"; f.name = L"Message"; f.editable = true; f.hasValue = true; f.value = value;
+        return f;
+    };
+    auto look = [](S::Focus f, uint8_t grey = 128, const std::wstring& title = L"WhatsApp") {
+        S::Observation o;
+        o.foreground = 42; o.title = title; o.focus = std::move(f);
+        o.thumb.assign(static_cast<size_t>(S::kThumbW) * S::kThumbH, grey);
+        return o;
+    };
+    // Thumbnails and the changed share
+    {
+        std::vector<uint8_t> white(200 * 100 * 4, 255), black(200 * 100 * 4, 0);
+        const auto a = S::Thumb(white.data(), 200, 100), b = S::Thumb(black.data(), 200, 100);
+        TEST_ASSERT(a.size() == static_cast<size_t>(S::kThumbW) * S::kThumbH && a[0] > 250 && b[0] == 0, "A picture becomes a grey thumbnail");
+        TEST_ASSERT(S::ChangedShare(a, a) == 0.0 && S::ChangedShare(a, b) == 1.0 && S::ChangedShare(a, {}) < 0,
+                    "The changed share is 0 for the same picture, 1 for a new one, unknown without one");
+    }
+    // Typing: the text arrived, nothing arrived, the focus was on a button
+    {
+        S::Observation before = look(textBox(L"")), after = look(textBox(L"hi"));
+        TEST_ASSERT(S::AfterTyping(before, after, L"hi").outcome == Outcome::Verified, "Typing is confirmed when the text box shows the text");
+        const S::Effect none = S::AfterTyping(look(textBox(L"x")), look(textBox(L"x")), L"hi");
+        TEST_ASSERT(none.outcome == Outcome::NoChange && none.forModel.find(L"Nothing arrived") != std::wstring::npos,
+                    "Typing that didn't reach the text box says so");
+        S::Focus clip;
+        clip.known = true; clip.type = L"Button"; clip.name = L"Clip";
+        TEST_ASSERT(S::CantType(clip).find(L"Button “Clip”") != std::wstring::npos && S::CantType(textBox(L"")).empty(),
+                    "Typing is refused while a button has the focus (the Instagram reel case), allowed in a text box");
+        S::Focus pane;
+        pane.known = true; pane.type = L"Pane";
+        TEST_ASSERT(S::CantType(pane).empty() && S::CantType(S::Focus{}).empty(), "Panes (canvases, games) and unknown focus may take typing");
+        const S::Effect blind = S::AfterTyping(look(pane), look(pane, 120), L"hi");
+        TEST_ASSERT(blind.outcome == Outcome::Unconfirmed, "Typing into an app that doesn't show its text is never called confirmed");
+    }
+    // Enter after typing: sent (box emptied), not sent (nothing changed), Enter on a button
+    {
+        TEST_ASSERT(S::AfterKeys(look(textBox(L"hi")), look(textBox(L"")), L"enter").outcome == Outcome::Verified,
+                    "Enter that empties the text box most likely sent it");
+        const S::Effect stuck = S::AfterKeys(look(textBox(L"hi")), look(textBox(L"hi")), L"Enter");
+        TEST_ASSERT(stuck.outcome == Outcome::NoChange && stuck.forModel.find(L"not sent") != std::wstring::npos,
+                    "Enter that left the text in the box says it was not sent");
+        S::Focus clip;
+        clip.known = true; clip.type = L"Button"; clip.name = L"Clip";
+        TEST_ASSERT(S::AfterKeys(look(clip), look(clip, 200), L"enter").forModel.find(L"doesn't send text") != std::wstring::npos,
+                    "Enter on a button is reported as pressing it, not as sending");
+        TEST_ASSERT(S::IsEnterKey(L"Return") && S::IsEnterKey(L"ctrl+enter") && !S::IsEnterKey(L"ctrl+e"), "Enter keys are recognised");
+    }
+    // Clicks: nothing changed vs. a new window / focus / picture
+    {
+        S::Focus pane;
+        pane.known = true; pane.type = L"Pane";
+        const S::Effect miss = S::AfterClick(look(pane), look(pane));
+        TEST_ASSERT(miss.outcome == Outcome::NoChange && miss.forModel.find(L"Don't repeat it") != std::wstring::npos,
+                    "A click that changed nothing is reported as a miss");
+        TEST_ASSERT(S::AfterClick(look(pane), look(textBox(L""))).forModel.find(L"focus moved to Text box “Message”") != std::wstring::npos,
+                    "A click that focused a text box says so");
+        S::Observation dialog = look(pane, 128, L"Save as");
+        dialog.foreground = 7;
+        TEST_ASSERT(S::AfterClick(look(pane), dialog).forModel.find(L"another window is in front now: “Save as”") != std::wstring::npos,
+                    "A click that opened a window names it");
+        TEST_ASSERT(S::AfterClick(look(pane, 0), look(pane, 255)).outcome == Outcome::Verified, "A click that changed the picture worked");
+    }
+    // The ledger: what the final answer has to own up to
+    {
+        auto step = [](const wchar_t* tool, Outcome o, bool acts = true, const char* args = "{}") {
+            S::Step s;
+            s.tool = tool; s.outcome = o; s.acts = acts; s.args = args; s.display = std::wstring(L"did ") + tool;
+            return s;
+        };
+        // The Instagram chat: typed with the focus on a reel, Enter declined, answer "sent hi"
+        std::vector<S::Step> insta = { step(L"open_url", Outcome::Done), step(L"look_at_screen", Outcome::Done, false),
+                                       step(L"type_text", Outcome::Unconfirmed), step(L"press_keys", Outcome::Declined) };
+        const auto open = S::Unresolved(insta);
+        TEST_ASSERT(open.size() == 2 && open[0] == 2 && open[1] == 3, "Unconfirmed typing and a declined Enter stay open at the end");
+        std::vector<S::Step> fine = { step(L"click_at", Outcome::NoChange), step(L"click_control", Outcome::Verified),
+                                      step(L"type_text", Outcome::Verified), step(L"press_keys", Outcome::Verified) };
+        TEST_ASSERT(S::Unresolved(fine).empty(), "An early miss made good by later steps is forgotten");
+        std::vector<S::Step> typedBlind = { step(L"type_text", Outcome::Unconfirmed), step(L"press_keys", Outcome::Verified) };
+        TEST_ASSERT(S::Unresolved(typedBlind).size() == 1, "A key press after unconfirmed typing doesn't confirm the typing");
+        std::vector<S::Step> redone = { step(L"press_keys", Outcome::Declined, true, "{\"keys\":\"enter\"}"),
+                                        step(L"press_keys", Outcome::Verified, true, "{\"keys\":\"enter\"}") };
+        TEST_ASSERT(S::Unresolved(redone).empty(), "A declined step that ran later is no longer open");
+        std::vector<S::Step> reads = { step(L"read_file", Outcome::Failed, false), step(L"set_volume", Outcome::Done) };
+        TEST_ASSERT(S::Unresolved(reads).empty(), "Failed reads don't count; only acting steps do");
+        TEST_ASSERT(S::FactLine(insta[3]).find(L"⚠ Not done (you said no): did press_keys") == 0 &&
+                    S::FactLine(insta[2]).find(L"Not confirmed") != std::wstring::npos,
+                    "The line under the answer states each open step's outcome");
+        const std::wstring note = S::SelfCheckNote(insta, open);
+        TEST_ASSERT(note.find(L"did type_text") != std::wstring::npos && note.find(L"did press_keys") != std::wstring::npos &&
+                    note.find(L"must match") != std::wstring::npos, "The self-check note lists the open steps");
+        TEST_ASSERT(!S::AdmitsTrouble(L"Sent \"hi\" to Mia.") && S::AdmitsTrouble(L"I couldn't confirm the message was sent.") &&
+                    S::AdmitsTrouble(L"It was not sent: you declined Enter."), "An answer that already owns up isn't sent back");
+    }
+    // After an app failed to open, steps never fall back to the window the user was in (29 Nov: a test's text went into
+    // the Claude app's prompt and was sent)
+    {
+        namespace T = Engine::Ai::Tools;
+        T::Context ctx;
+        ctx.origin.hwnd = GetDesktopWindow();
+        TEST_ASSERT(T::WorkWindow(ctx) == GetDesktopWindow(), "Without a task app, steps act in the window the user came from");
+        ctx.appMissing = true;
+        TEST_ASSERT(T::WorkWindow(ctx) == nullptr, "After a failed open_app there is no work window");
+        T::Call type;
+        type.name = L"type_text";
+        type.args[L"text"] = L"must not be typed";
+        const T::Result r = T::Execute(type, ctx);
+        TEST_ASSERT(!r.ok && (r.forModel.find(L"didn't open") != std::wstring::npos || r.forModel.find(L"locked") != std::wstring::npos),
+                    "Typing after a failed open_app is refused before any key is sent");
+    }
+}
+
 int main() {
     std::cout << "Starting Wincast Unit & Regression Tests...\n" << std::endl;
 
@@ -4687,6 +5196,8 @@ int main() {
     TestSettingBehaviours();
     TestTour();
     TestAppShortcuts();
+    TestHarness093();
+    TestStepCheck();
 
     std::cout << "\n==========================================" << std::endl;
     std::cout << "TOTAL PASSED: " << g_passCount << std::endl;

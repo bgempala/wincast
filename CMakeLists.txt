@@ -43,6 +43,10 @@ set(COMMON_SOURCES
     src/engine/EverythingIPC.cpp
     src/engine/SearchEngine.cpp
     src/engine/OllamaClient.cpp
+    src/engine/RoundLog.cpp
+    src/engine/Harness.cpp
+    src/engine/WebRead.cpp
+    src/engine/WorldTime.cpp
     src/engine/AiActions.cpp
     src/engine/UsageStore.cpp
     src/engine/SearchHistory.cpp
@@ -50,6 +54,7 @@ set(COMMON_SOURCES
     src/engine/IconCache.cpp
     src/engine/AiAgent.cpp
     src/engine/AiTools.cpp
+    src/engine/StepCheck.cpp
     src/engine/FileOps.cpp
     src/engine/MediaProbe.cpp
     src/engine/CloudAi.cpp

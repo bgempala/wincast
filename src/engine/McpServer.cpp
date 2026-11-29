@@ -2,6 +2,7 @@
 #include "engine/AiTools.h"
 #include "engine/Automation.h"
 #include "engine/CodeTools.h"
+#include "engine/Harness.h"
 #include "Config.h"
 #include "Version.h"
 #include "utils/StringUtil.h"
@@ -237,12 +238,19 @@ int Main() {
         WriteFile(out, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
         FlushFileBuffers(out);
     };
-    // A plain Windows dialog in this process: clear, can't be typed into by the AI, defaults to "No"
+    // A plain Windows dialog in this process: clear, can't be typed into by the AI, defaults to "No". It waits its turn
+    // behind the chat's approval and other apps' dialogs (one question at a time, each naming who asks); after 10 minutes
+    // without a turn the step is declined.
     const Approver approve = [](const std::wstring& client, const std::wstring& step, const std::wstring& reason) {
-        const std::wstring text = client + L" wants Wincast to:\n\n    " + step + L"\n\nWincast asks because " + reason +
-                                  L".\n\nAllow this step?";
-        const int answer = MessageBoxW(nullptr, text.c_str(), L"Wincast - allow this step?",
+        void* turn = Harness::TakeApprovalTurn(0);
+        const bool waited = !turn;
+        if (!turn) turn = Harness::TakeApprovalTurn(10 * 60 * 1000);
+        if (!turn) return false;
+        const std::wstring text = Harness::ApprovalText(client, step, reason, waited);
+        const std::wstring title = L"Wincast - " + (client.empty() ? std::wstring(L"an AI app") : client) + L" asks";
+        const int answer = MessageBoxW(nullptr, text.c_str(), title.c_str(),
                                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL);
+        Harness::GiveBackApprovalTurn(turn);
         return answer == IDYES;
     };
 
@@ -257,6 +265,7 @@ int Main() {
             std::string line = buffer.substr(0, nl);
             buffer.erase(0, nl + 1);
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);   // a UTF-8 mark some clients put before the first message
             if (line.empty()) continue;
             auto parsed = Json::parse(line);
             if (!parsed) { write(ErrorReply(Json(), -32700, "Parse error")); continue; }

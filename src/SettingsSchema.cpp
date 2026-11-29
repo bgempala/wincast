@@ -178,6 +178,9 @@ std::vector<Setting> Build() {
     v.push_back(TextChoice("ai_step_detail", L"ai", L"Show steps", L"What the chat shows while the AI works", &AppConfig::aiStepDetail,
                            { T(L"detailed", L"Every step"), T(L"summary", L"A summary") }, Apply::Other, true));
     v.push_back(Toggle("ai_notify_done", L"ai", L"Tell me when it's done", L"A Windows notification when a task finishes while Wincast is hidden", &AppConfig::aiNotifyDone));
+    v.push_back(Toggle("ai_web", L"ai", L"Let the AI read the web", L"It can search (Bing, DuckDuckGo) and read public pages to answer. What it reads can't make it act without asking", &AppConfig::aiWeb));
+    v.push_back(Toggle("ai_planner", L"ai", L"Plan with Gemini", L"With a local model, Gemini writes a short plan for longer tasks first (the request goes to Google). Needs a Gemini key; one request per task", &AppConfig::aiPlanner));
+    v.push_back(Toggle("gemini_native", L"ai", L"Gemini's own connection", L"Talk to Gemini through Google's own API instead of its OpenAI-compatible one", &AppConfig::geminiNative));
     return v;
 }
 

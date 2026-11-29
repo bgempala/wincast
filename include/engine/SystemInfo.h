@@ -50,8 +50,23 @@ struct Wifi {
 };
 Wifi GetWifi();
 
-// Text for the AI. `what`: battery, wifi, disk, memory, cpu, top_processes or all.
+// Text for the AI. `what`: pc, battery, wifi, disk, memory, cpu, top_processes or all.
 std::wstring Describe(const std::wstring& what);
+
+// The PC itself: processor model and threads, each graphics card with its own memory, total RAM, Windows edition,
+// version and build, maker and model. Registry and DXGI only.
+struct Hardware {
+    std::wstring cpu;
+    int threads = 0;
+    std::vector<std::pair<std::wstring, unsigned long long>> gpus;   // name, dedicated video memory in bytes
+    double ramGb = 0;
+    std::wstring windows;      // "Windows 11 Home Single Language 25H2 (build 26300.1234)"
+    std::wstring maker, model;
+};
+Hardware GetHardware();
+std::wstring FormatHardware(const Hardware& h);
+// "Windows 11 Home" from the registry's ProductName, which still says "Windows 10" on Windows 11 (build 22000 and up)
+std::wstring WindowsName(const std::wstring& productName, int build);
 
 // Formatting, exposed for tests.
 std::wstring FormatBattery(const Battery& b);

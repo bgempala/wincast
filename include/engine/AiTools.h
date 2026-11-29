@@ -1,9 +1,11 @@
 #pragma once
 
 #include "engine/Automation.h"
+#include "engine/StepCheck.h"
 #include <atomic>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,10 +33,14 @@ std::wstring BlockedReason(const Call& call, const std::wstring& workApp, const 
 // The "tools" array sent with every request: Wincast's own tools, then the connectors' (it only changes when the
 // connectors do, so prompt caches stay valid).
 std::string DefinitionsJson();
+// Only the tools of these packs (Harness::Pack), in the same order: the same packs always give the same bytes
+std::string DefinitionsJson(unsigned packs);
 const std::string& BuiltInDefinitionsJson(); // Wincast's own tools only (what Wincast's MCP server offers)
 std::vector<std::wstring> Names();           // Wincast's own tool names
 bool IsBuiltIn(const std::wstring& name);
 std::wstring SystemPrompt();
+// The prompt for these packs: only the rules of the tools offered, plus a line naming the ones left out (of `allowed`)
+std::wstring SystemPrompt(unsigned packs, unsigned allowed);
 // The sandboxed command line (run_command, save_work_files) is off until the user turns it on in Settings > AI: while
 // off it isn't offered to the model (DefinitionsJson, SystemPrompt) and Classify refuses it. Wincast's own MCP server
 // offers it only when on, too.
@@ -61,7 +67,23 @@ struct Context {
     const std::atomic<bool>* cancel = nullptr;   // set while a round runs (long commands stop when the user cancels)
     bool approved = false;                    // the user OK'd the steps being run now
     std::shared_ptr<Code::Session> code;      // project work: the active project, todos, checkpoints (whole chat)
+    int trust = 2;                            // the model's profile: below 2 it may not click by position (Harness::Profile)
+    std::set<std::wstring> knownUrls;         // addresses the user gave or a result showed (read_page of others asks after outside text)
+    // The last open_app / switch_to_window / open_url didn't open anything: until one works, steps have no window to act
+    // in (they don't fall back to the window the user was in, which the model never meant)
+    bool appMissing = false;
+    std::wstring typeRefused;                 // text type_text didn't type because the focus was on a button or link (sent again: typed)
+    struct Miss {                             // the last in-app step that changed nothing: the same step again is refused
+        std::wstring name;
+        std::string args;
+        double x = -1, y = -1;                // click_at's picture point (a click a few pixels off is the same miss)
+    } miss;
 };
+
+// Web addresses in a text ("https://…" up to a space or a closing bracket), without a trailing full stop or comma
+std::vector<std::wstring> UrlsIn(const std::wstring& text);
+// Adds the addresses in `text` to ctx.knownUrls (text the user typed, or results that listed them)
+void RememberUrls(Context& ctx, const std::wstring& text);
 
 enum class Mode { Auto, AlwaysAsk };
 Mode ModeFromConfig(const std::wstring& aiPermission);
@@ -88,6 +110,8 @@ struct Result {
     // the app is in front): nothing was done; ask with this reason and run it again with Context::approved.
     std::wstring askReason;
     std::wstring detail;                      // shown under the chat line: an edit's diff, a command's output
+    // What the step really did: in-app steps compare the app before and after (StepCheck); others are Done or Failed
+    StepCheck::Outcome outcome = StepCheck::Outcome::Done;
 };
 
 // Runs one tool. Blocks (launching apps, OCR, timers of a few hundred ms): call from a worker thread with COM set up.

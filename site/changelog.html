@@ -31,8 +31,35 @@
     <h1>Changelog</h1>
     <p class="lead">What changed in each version of Wincast.</p>
 
+    <section class="release" aria-labelledby="v0-9-3">
+      <h2 id="v0-9-3" class="first">0.9.3 <span class="badge">29 Nov 2026</span></h2>
+      <p>A more dependable AI: it says what really happened, works inside apps more carefully, and keeps going when you hide Wincast.</p>
+
+      <h3>The AI tells you what really happened</h3>
+      <ul>
+        <li><strong>Every step inside an app is checked.</strong> After each click, typing or key press, Wincast looks at the app again and tells the AI what changed: the text arrived, the box emptied after Enter, a window opened, or nothing changed. The AI can no longer say "sent" when nothing was sent.</li>
+        <li><strong>Its final answer has to match its steps.</strong> An answer that claims something no step showed is sent back once to be put right, and a line under the answer says which step didn't work or couldn't be confirmed.</li>
+        <li>No typing into a button: the AI clicks the text box first, and a click that changed nothing isn't repeated blindly.</li>
+        <li>Numbered marks on screenshots: the AI clicks an app's buttons and boxes by number instead of guessing positions.</li>
+        <li>After opening a page or an app link the AI works in the window that opened; if an app fails to open it stops instead of typing into the window you were in.</li>
+        <li>Nothing is typed, clicked or read off the screen while the PC is locked.</li>
+      </ul>
+
+      <h3>Smarter, steadier AI</h3>
+      <ul>
+        <li><strong>Chats keep working when you hide Wincast</strong>; messages you type while it works are sent with the next step.</li>
+        <li>Reads the web to answer (news, weather, prices) and names its source; what it reads can't make it act without asking.</li>
+        <li>Plan with Gemini: with a local model and a Gemini key, Gemini plans longer tasks first. Gemini uses Google's own connection.</li>
+        <li>A long Gemini chat moved to the local model is summed up first; answers show which model wrote them.</li>
+        <li><code>/btw</code> asks a side question while a task runs.</li>
+        <li>Guard rails stop tasks that repeat themselves or run too long; free cloud quotas are paced per model.</li>
+        <li>One approval question at a time, naming the app that asks.</li>
+        <li>Date maths in the search bar: "days until 18 dec", "today + 3 weeks".</li>
+      </ul>
+    </section>
+
     <section class="release" aria-labelledby="v0-9-2">
-      <h2 id="v0-9-2" class="first">0.9.2 <span class="badge">28 Nov 2026</span></h2>
+      <h2 id="v0-9-2">0.9.2 <span class="badge">28 Nov 2026</span></h2>
       <ul>
         <li>The welcome tour shows properly on a new install. On the first start the window stayed the height of the search bar, so the tour and the setup steps after it were squeezed into one line; it now opens at full size.</li>
       </ul>

@@ -1,7 +1,9 @@
 #include "engine/Calculator.h"
 #include "utils/StringUtil.h"
 #include "Config.h"
+#include <windows.h>
 #include <cmath>
+#include <cwchar>
 #include <vector>
 #include <sstream>
 #include <iomanip>
@@ -554,9 +556,248 @@ std::optional<double> Calculator::EvaluateExpression(std::wstring_view expr) {
     return parser.parse();
 }
 
+// ---- Dates -----------------------------------------------------------------------------------------------------------
+
+namespace {
+// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm), and back
+long long DaysFromCivil(int y, int m, int d) {
+    y -= m <= 2;
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<long long>(doe) - 719468;
+}
+void CivilFromDays(long long z, int& y, int& m, int& d) {
+    z += 719468;
+    const long long era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    m = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
+    y = static_cast<int>(yoe + era * 400 + (m <= 2));
+}
+int DaysInMonth(int y, int m) {
+    static const int days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    return m == 2 && leap ? 29 : days[m - 1];
+}
+int MonthFromName(const std::wstring& w) {
+    static const wchar_t* names[] = { L"jan", L"feb", L"mar", L"apr", L"may", L"jun", L"jul", L"aug", L"sep", L"oct", L"nov", L"dec" };
+    if (w.size() < 3) return 0;
+    static const wchar_t* full[] = { L"january", L"february", L"march", L"april", L"may", L"june", L"july", L"august", L"september",
+                                     L"october", L"november", L"december" };
+    for (int i = 0; i < 12; ++i) {
+        if (w.compare(0, 3, names[i]) != 0) continue;
+        const std::wstring f = full[i];
+        if (w.size() <= f.size() && f.compare(0, w.size(), w) == 0) return i + 1;
+        if (w == L"sept") return 9;
+    }
+    return 0;
+}
+bool AllDigits(const std::wstring& s) { return !s.empty() && std::all_of(s.begin(), s.end(), [](wchar_t c) { return iswdigit(c) != 0; }); }
+int Number(const std::wstring& s) {   // "18", "18th", "1st"
+    std::wstring n;
+    for (wchar_t c : s) { if (iswdigit(c)) n += c; else break; }
+    if (n.empty() || n.size() > 4) return -1;
+    const std::wstring rest = s.substr(n.size());
+    if (!rest.empty() && rest != L"st" && rest != L"nd" && rest != L"rd" && rest != L"th") return -1;
+    return std::stoi(n);
+}
+
+// A date written in `text` -> days since 1970; `hasYear` says if the year was written. "today", "tomorrow", "yesterday",
+// "18 dec", "dec 18", "18 december 2026", "2026-12-18", "18/12/2026" (day first), "christmas", "new year".
+std::optional<long long> ParseDate(std::wstring text, long long today, bool& hasYear) {
+    hasYear = false;
+    text = Util::TrimW(text);
+    for (wchar_t& c : text) if (c == L',' || c == L'.') c = L' ';
+    if (text == L"today" || text == L"now") return today;
+    if (text == L"tomorrow") return today + 1;
+    if (text == L"yesterday") return today - 1;
+    int ty, tm, td;
+    CivilFromDays(today, ty, tm, td);
+    if (text == L"christmas" || text == L"xmas") text = L"25 dec";
+    if (text == L"new year" || text == L"new year's day" || text == L"new years") text = L"1 jan";
+    // 2026-12-18 or 18/12/2026, 18-12-2026
+    for (wchar_t sep : { L'-', L'/' }) {
+        if (text.find(sep) == std::wstring::npos) continue;
+        std::vector<std::wstring> parts;
+        std::wstring cur;
+        for (wchar_t c : text) { if (c == sep) { parts.push_back(cur); cur.clear(); } else cur += c; }
+        parts.push_back(cur);
+        if (parts.size() != 3 || !AllDigits(parts[0]) || !AllDigits(parts[1]) || !AllDigits(parts[2])) return std::nullopt;
+        int y, m, d;
+        if (parts[0].size() == 4) { y = std::stoi(parts[0]); m = std::stoi(parts[1]); d = std::stoi(parts[2]); }
+        else { d = std::stoi(parts[0]); m = std::stoi(parts[1]); y = std::stoi(parts[2]); if (y < 100) y += 2000; }
+        if (m < 1 || m > 12 || d < 1 || d > DaysInMonth(y, m)) return std::nullopt;
+        hasYear = true;
+        return DaysFromCivil(y, m, d);
+    }
+    // Words: a month name, a day number and maybe a year, in either order
+    std::vector<std::wstring> words;
+    std::wstringstream ss(text);
+    for (std::wstring w; ss >> w;) if (w != L"of" && w != L"the") words.push_back(w);
+    if (words.size() < 2 || words.size() > 3) return std::nullopt;
+    int month = 0, day = -1, year = -1;
+    for (const auto& w : words) {
+        if (int mo = MonthFromName(w); mo && !month) { month = mo; continue; }
+        const int n = Number(w);
+        if (n < 0) return std::nullopt;
+        if (n >= 1000 && year < 0) year = n;
+        else if (n >= 1 && n <= 31 && day < 0) day = n;
+        else return std::nullopt;
+    }
+    if (!month || day < 0) return std::nullopt;
+    const int y = year > 0 ? year : ty;
+    if (day > DaysInMonth(y, month)) return std::nullopt;
+    hasYear = year > 0;
+    return DaysFromCivil(y, month, day);
+}
+
+// "3 weeks", "10 days", "2 months", "1 year", "a week" -> amount and unit ('d', 'w', 'm', 'y')
+bool ParseSpan(const std::wstring& text, int& amount, wchar_t& unit) {
+    std::wstringstream ss(Util::TrimW(text));
+    std::wstring a, u, extra;
+    if (!(ss >> a >> u) || (ss >> extra)) return false;
+    if (a == L"a" || a == L"an" || a == L"one") amount = 1;
+    else if (AllDigits(a) && a.size() <= 5) amount = std::stoi(a);
+    else return false;
+    if (u.rfind(L"day", 0) == 0) unit = L'd';
+    else if (u.rfind(L"week", 0) == 0 || u == L"wk" || u == L"wks") unit = L'w';
+    else if (u.rfind(L"month", 0) == 0 || u == L"mo" || u == L"mos") unit = L'm';
+    else if (u.rfind(L"year", 0) == 0 || u == L"yr" || u == L"yrs") unit = L'y';
+    else return false;
+    return true;
+}
+
+long long AddSpan(long long date, int amount, wchar_t unit) {
+    if (unit == L'd') return date + amount;
+    if (unit == L'w') return date + 7LL * amount;
+    int y, m, d;
+    CivilFromDays(date, y, m, d);
+    int total = y * 12 + (m - 1) + (unit == L'm' ? amount : 12 * amount);
+    y = total / 12;
+    m = total % 12 + 1;
+    d = std::min(d, DaysInMonth(y, m));   // 31 Jan + 1 month = 28/29 Feb
+    return DaysFromCivil(y, m, d);
+}
+
+std::wstring FormatDate(long long days) {
+    static const wchar_t* weekdays[] = { L"Thursday", L"Friday", L"Saturday", L"Sunday", L"Monday", L"Tuesday", L"Wednesday" };   // 1970-01-01 was a Thursday
+    static const wchar_t* months[] = { L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August", L"September",
+                                       L"October", L"November", L"December" };
+    int y, m, d;
+    CivilFromDays(days, y, m, d);
+    const long long wd = ((days % 7) + 7) % 7;
+    return std::wstring(weekdays[wd]) + L", " + std::to_wstring(d) + L" " + months[m - 1] + L" " + std::to_wstring(y);
+}
+
+std::wstring DaysText(long long n) {
+    std::wstring s = std::to_wstring(n) + (n == 1 ? L" day" : L" days");
+    if (n >= 14) {
+        const long long w = n / 7, r = n % 7;
+        s += L" (" + std::to_wstring(w) + L" weeks" + (r ? L" " + std::to_wstring(r) + (r == 1 ? L" day" : L" days") : L"") + L")";
+    }
+    return s;
+}
+
+bool StartsWith(const std::wstring& s, const wchar_t* prefix, std::wstring& rest) {
+    const size_t n = wcslen(prefix);
+    if (s.compare(0, n, prefix) != 0) return false;
+    rest = Util::TrimW(s.substr(n));
+    return true;
+}
+} // namespace
+
+std::optional<CalcResult> Calculator::EvaluateDate(std::wstring_view input, int year, int month, int day) {
+    std::wstring t = Util::ToLowerW(Util::TrimW(input));
+    while (!t.empty() && (t.back() == L'?' || t.back() == L'.')) t.pop_back();
+    if (t.size() < 6) return std::nullopt;
+    const long long today = DaysFromCivil(year, month, day);
+    auto result = [](std::wstring value, std::wstring expression, std::wstring description, double number) {
+        CalcResult r;
+        r.displayValue = std::move(value);
+        r.expression = std::move(expression);
+        r.description = std::move(description);
+        r.numericValue = number;
+        return r;
+    };
+    std::wstring rest;
+    if (StartsWith(t, L"how many days", rest)) t = L"days " + rest;   // "how many days until christmas"
+    if (StartsWith(t, L"how long until ", rest) || StartsWith(t, L"how long till ", rest)) t = L"days until " + rest;
+
+    // days until / till / to <date>
+    for (const wchar_t* p : { L"days until ", L"days till ", L"days to ", L"days left until ", L"days left till ", L"days left to " }) {
+        if (!StartsWith(t, p, rest)) continue;
+        bool hasYear = false;
+        auto date = ParseDate(rest, today, hasYear);
+        if (!date) return std::nullopt;
+        if (!hasYear && *date < today) *date = AddSpan(*date, 1, L'y');   // "18 Dec" in late December means next year's
+        const long long n = *date - today;
+        return result(DaysText(n), t, L"Until " + FormatDate(*date), static_cast<double>(n));
+    }
+    // days since / from <date>
+    for (const wchar_t* p : { L"days since ", L"days from " }) {
+        if (!StartsWith(t, p, rest)) continue;
+        bool hasYear = false;
+        auto date = ParseDate(rest, today, hasYear);
+        if (!date) return std::nullopt;
+        if (!hasYear && *date > today) *date = AddSpan(*date, -1, L'y');
+        const long long n = today - *date;
+        return result(DaysText(n), t, L"Since " + FormatDate(*date), static_cast<double>(n));
+    }
+    // days between <date> and <date>
+    if (StartsWith(t, L"days between ", rest)) {
+        const size_t andAt = rest.find(L" and ");
+        if (andAt == std::wstring::npos) return std::nullopt;
+        bool y1 = false, y2 = false;
+        auto a = ParseDate(rest.substr(0, andAt), today, y1);
+        auto b = ParseDate(rest.substr(andAt + 5), today, y2);
+        if (!a || !b) return std::nullopt;
+        const long long n = *b > *a ? *b - *a : *a - *b;
+        return result(DaysText(n), t, FormatDate(std::min(*a, *b)) + L" to " + FormatDate(std::max(*a, *b)), static_cast<double>(n));
+    }
+    // in 3 weeks / 3 weeks from now / 3 weeks from today / 3 weeks ago
+    int amount = 0;
+    wchar_t unit = 0;
+    if (StartsWith(t, L"in ", rest) && ParseSpan(rest, amount, unit)) {
+        const long long d = AddSpan(today, amount, unit);
+        return result(FormatDate(d), t, DaysText(d - today) + L" from today", static_cast<double>(d - today));
+    }
+    for (const wchar_t* suffix : { L" from now", L" from today", L" ago" }) {
+        const size_t n = wcslen(suffix);
+        if (t.size() <= n || t.compare(t.size() - n, n, suffix) != 0) continue;
+        if (!ParseSpan(t.substr(0, t.size() - n), amount, unit)) return std::nullopt;
+        if (wcscmp(suffix, L" ago") == 0) amount = -amount;
+        const long long d = AddSpan(today, amount, unit);
+        return result(FormatDate(d), t, DaysText(d > today ? d - today : today - d) + (d >= today ? L" from today" : L" ago"), static_cast<double>(d - today));
+    }
+    // <date> + / - <span>: "today + 3 weeks", "18 dec - 10 days"
+    for (wchar_t op : { L'+', L'-' }) {
+        const size_t at = t.rfind(std::wstring(L" ") + op + L" ");
+        if (at == std::wstring::npos) continue;
+        if (!ParseSpan(t.substr(at + 3), amount, unit)) continue;
+        bool hasYear = false;
+        auto date = ParseDate(t.substr(0, at), today, hasYear);
+        if (!date) continue;
+        const long long d = AddSpan(*date, op == L'+' ? amount : -amount, unit);
+        return result(FormatDate(d), t, (d >= today ? DaysText(d - today) + L" from today" : DaysText(today - d) + L" ago"), static_cast<double>(d - today));
+    }
+    return std::nullopt;
+}
+
 std::optional<CalcResult> Calculator::Evaluate(std::wstring_view input) {
     std::wstring trimmed = Util::TrimW(input);
     if (trimmed.empty()) return std::nullopt;
+
+    // 0. Dates ("days until 18 Dec", "today + 3 weeks")
+    {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        if (auto dateRes = EvaluateDate(trimmed, now.wYear, now.wMonth, now.wDay)) return dateRes;
+    }
 
     // 1. Try base conversion
     if (auto baseRes = TryBaseConversion(trimmed)) {

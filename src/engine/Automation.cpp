@@ -162,6 +162,7 @@ struct Control {
     std::wstring name;
     CONTROLTYPEID type = 0;
     ComPtr<IUIAutomationElement> element;
+    RECT rect{};             // on screen (physical pixels); empty when it has no box
 };
 
 bool CollectControls(IUIAutomation* uia, HWND hwnd, std::vector<Control>& out, int maxScan) {
@@ -179,6 +180,7 @@ bool CollectControls(IUIAutomation* uia, HWND hwnd, std::vector<Control>& out, i
     if (FAILED(uia->CreateCacheRequest(&cache)) || !cache) return false;
     cache->AddProperty(UIA_NamePropertyId);
     cache->AddProperty(UIA_ControlTypePropertyId);
+    cache->AddProperty(UIA_BoundingRectanglePropertyId);
     cache->put_TreeScope(TreeScope_Element);
 
     ComPtr<IUIAutomationElementArray> found;
@@ -212,6 +214,7 @@ bool CollectControls(IUIAutomation* uia, HWND hwnd, std::vector<Control>& out, i
         Control c;
         c.name = std::move(name);
         c.type = type;
+        el->get_CachedBoundingRectangle(&c.rect);
         c.element = std::move(el);
         out.push_back(std::move(c));
     }
@@ -363,6 +366,12 @@ bool FocusApp(const std::wstring& name, Target& out, std::wstring& error) {
     bool launched = false;
     if (!hit) {
         auto apps = AppScanner::Instance().SearchApps(name, 1);
+        if (apps.empty() && !AppScanner::Instance().HasScanned()) {
+            // A process that never listed the installed apps (Wincast's MCP server, the eval): list them once now
+            AppScanner::Instance().StartScanAsync();
+            AppScanner::Instance().WaitForInitialScan();
+            apps = AppScanner::Instance().SearchApps(name, 1);
+        }
         if (apps.empty()) {
             error = L"Couldn't find an app called “" + name + L"”.";
             return false;
@@ -597,7 +606,115 @@ bool WaitForControl(HWND hwnd, const std::wstring& name, int timeoutMs, std::wst
     return false;
 }
 
-bool ClickControl(HWND hwnd, const std::wstring& name, std::wstring& message) {
+std::vector<Mark> CollectMarks(HWND hwnd, int maxItems) {
+    std::vector<Mark> out;
+    ComScope com;
+    ComPtr<IUIAutomation> uia;
+    if (!hwnd || !CreateUia(uia)) return out;
+    std::vector<Control> controls;
+    if (!CollectControls(uia.p, hwnd, controls, 1500)) return out;   // the same scan as InspectControls: the same numbers
+    int number = 0;
+    for (const auto& l : LabelControls(controls, static_cast<size_t>(std::max(1, maxItems)))) {
+        Mark m;
+        m.number = ++number;
+        m.rect = controls[l.index].rect;
+        m.line = l.line;
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+FocusState FocusedControl() {
+    FocusState s;
+    ComScope com;
+    ComPtr<IUIAutomation> uia;
+    if (!CreateUia(uia)) return s;
+    ComPtr<IUIAutomationElement> el;
+    if (FAILED(uia->GetFocusedElement(&el)) || !el) return s;
+    // Wincast's own window holding the focus tells nothing about the app
+    int pid = 0;
+    if (SUCCEEDED(el->get_CurrentProcessId(&pid)) && static_cast<DWORD>(pid) == GetCurrentProcessId()) return s;
+    CONTROLTYPEID type = 0;
+    el->get_CurrentControlType(&type);
+    BSTR name = nullptr;
+    el->get_CurrentName(&name);
+    s.name = name ? Util::TrimW(std::wstring(name, SysStringLen(name))) : std::wstring();
+    if (name) SysFreeString(name);
+    if (s.name.size() > 80) s.name.resize(80);
+    for (auto& c : s.name) if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+    switch (type) {   // the kinds the checks tell apart; the rest are named like the inspect list
+        case UIA_PaneControlTypeId: s.type = L"Pane"; break;
+        case UIA_GroupControlTypeId: s.type = L"Group"; break;
+        case UIA_CustomControlTypeId: s.type = L"Custom"; break;
+        case UIA_WindowControlTypeId: s.type = L"Window"; break;
+        case UIA_ImageControlTypeId: s.type = L"Image"; break;
+        case UIA_TextControlTypeId: s.type = L"Text"; break;
+        case UIA_HeaderItemControlTypeId: s.type = L"Header"; break;
+        case UIA_SliderControlTypeId: s.type = L"Slider"; break;
+        case UIA_ListControlTypeId: s.type = L"List"; break;
+        default: s.type = TypeLabel(type); break;
+    }
+    s.known = true;
+    BOOL password = FALSE;
+    el->get_CurrentIsPassword(&password);
+    s.password = password != FALSE;
+    bool readOnly = true;
+    ComPtr<IUnknown> pattern;
+    if (SUCCEEDED(el->GetCurrentPattern(UIA_ValuePatternId, &pattern)) && pattern) {
+        ComPtr<IUIAutomationValuePattern> value;
+        if (SUCCEEDED(pattern->QueryInterface(IID_PPV_ARGS(&value))) && value) {
+            BOOL ro = TRUE;
+            if (SUCCEEDED(value->get_CurrentIsReadOnly(&ro))) readOnly = ro != FALSE;
+            BSTR v = nullptr;
+            if (!s.password && SUCCEEDED(value->get_CurrentValue(&v))) {
+                s.hasValue = true;
+                s.value = v ? std::wstring(v, SysStringLen(v)) : std::wstring();
+            }
+            if (v) SysFreeString(v);
+        }
+    }
+    if (!s.hasValue && !s.password && (type == UIA_DocumentControlTypeId || type == UIA_EditControlTypeId)) {
+        pattern.reset();   // a text area without a value: its text through the Text pattern (the first few thousand characters)
+        if (SUCCEEDED(el->GetCurrentPattern(UIA_TextPatternId, &pattern)) && pattern) {
+            ComPtr<IUIAutomationTextPattern> text;
+            ComPtr<IUIAutomationTextRange> range;
+            if (SUCCEEDED(pattern->QueryInterface(IID_PPV_ARGS(&text))) && text && SUCCEEDED(text->get_DocumentRange(&range)) && range) {
+                BSTR t = nullptr;
+                if (SUCCEEDED(range->GetText(4000, &t))) {
+                    s.hasValue = true;
+                    s.value = t ? std::wstring(t, SysStringLen(t)) : std::wstring();
+                }
+                if (t) SysFreeString(t);
+            }
+        }
+    }
+    if (s.value.size() > 4000) s.value = s.value.substr(s.value.size() - 4000);
+    s.editable = type == UIA_EditControlTypeId || type == UIA_DocumentControlTypeId || (type == UIA_ComboBoxControlTypeId && !readOnly) ||
+                 (s.hasValue && !readOnly);
+    return s;
+}
+
+bool WaitForOpenedWindow(HWND before, const std::wstring& beforeTitle, int timeoutMs, Target& out) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &pid);
+        if (fg && pid != GetCurrentProcessId() && !IsShellOverlay(fg)) {
+            wchar_t title[256] = {};
+            GetWindowTextW(fg, title, ARRAYSIZE(title));
+            if (fg != before || beforeTitle != title) {
+                Sleep(300);   // let the page or app settle its title and first paint
+                HWND now = GetForegroundWindow();
+                return TargetFromWindow(now && now != fg && IsWindow(now) ? now : fg, out);
+            }
+        }
+        if (GetTickCount64() - start >= static_cast<ULONGLONG>(std::max(0, timeoutMs))) return false;
+        Sleep(150);
+    }
+}
+
+bool ClickControl(HWND hwnd, const std::wstring& name, std::wstring& message, const std::wstring& expected) {
     const std::wstring wanted = Util::ToLowerW(Util::TrimW(name));
     if (wanted.empty()) {
         message = L"No control name given.";
@@ -626,6 +743,16 @@ bool ClickControl(HWND hwnd, const std::wstring& name, std::wstring& message) {
             return false;
         }
         bestIdx = static_cast<int>(labeled[static_cast<size_t>(number) - 1].index);
+        // The app changed since the model looked: the control it saw under that number, wherever it is now
+        if (!expected.empty() && labeled[static_cast<size_t>(number) - 1].line != expected) {
+            bestIdx = -1;
+            for (const auto& l : labeled) if (l.line == expected) { bestIdx = static_cast<int>(l.index); break; }
+            if (bestIdx < 0) {
+                message = L"The app changed since you looked: “" + expected + L"” isn't there now (number " + std::to_wstring(number) +
+                          L" is “" + labeled[static_cast<size_t>(number) - 1].line + L"”). Look again before clicking.";
+                return false;
+            }
+        }
     } else {
         bestIdx = BestByName(controls, wanted);
     }
@@ -988,6 +1115,23 @@ std::wstring BrowserAddress(HWND hwnd) {
     return {};
 }
 
+bool IsSessionLocked() {
+    // The lock screen app (or the sign-in screen) in front, or input going to another desktop (Winlogon, a UAC prompt)
+    if (HWND fg = GetForegroundWindow()) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        const std::wstring app = ExeStemOf(pid);
+        if (app == L"lockapp" || app == L"logonui") return true;
+    }
+    HDESK input = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    if (!input) return true;
+    wchar_t name[64] = {};
+    DWORD needed = 0;
+    const bool ok = GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name), &needed) != FALSE;
+    CloseDesktop(input);
+    return ok && _wcsicmp(name, L"Default") != 0;
+}
+
 bool IsProtectedWindow(HWND hwnd, std::wstring* why) {
     auto say = [&](const wchar_t* reason) { if (why) *why = reason; return true; };
     if (!hwnd || !IsWindow(hwnd)) return false;
@@ -1006,7 +1150,10 @@ bool IsProtectedWindow(HWND hwnd, std::wstring* why) {
         L"regedit", L"taskmgr", L"mmc", L"diskpart", L"msconfig", L"consent", L"systemreset", L"rstrui", L"gpedit", L"secpol",
         L"compmgmt", L"diskmgmt",
     };
+    // The lock and sign-in screens and Windows' password prompts: typing there is a sign-in attempt with the user's account
+    static const std::set<std::wstring> signIn = { L"lockapp", L"logonui", L"credentialuibroker", L"winlogon" };
     const std::wstring app = ExeStemOf(pid);
+    if (signIn.count(app)) return say(L"the lock screen or a Windows sign-in prompt");
     if (terminals.count(app)) return say(L"a terminal, where typed text can run commands");
     if (adminTools.count(app)) return say(L"a system tool that can change or erase important settings and disks");
 

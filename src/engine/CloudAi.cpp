@@ -1,4 +1,5 @@
 #include "engine/CloudAi.h"
+#include "engine/Harness.h"
 #include "engine/AiActions.h"
 #include "engine/SecretStore.h"
 #include "Config.h"
@@ -127,6 +128,24 @@ bool CurrentSettings(Settings& out) {
     return true;
 }
 
+bool SettingsFor(const std::wstring& providerId, Settings& out) {
+    const Provider* p = Find(providerId);
+    if (!p) return false;
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    out.provider = *p;
+    out.apiKey = SecretStore::GetKey(p->id);
+    out.model = cfg.aiProvider == p->id ? Util::TrimW(cfg.cloudModel) : std::wstring();
+    out.baseUrl = p->id == L"custom" && !cfg.cloudBaseUrl.empty() ? cfg.cloudBaseUrl : p->baseUrl;
+    return !p->needsKey || !out.apiKey.empty();
+}
+
+std::wstring GeminiNativeBase(const std::wstring& openAiBase) {
+    std::wstring b = openAiBase;
+    while (!b.empty() && b.back() == L'/') b.pop_back();
+    if (b.size() > 7 && b.compare(b.size() - 7, 7, L"/openai") == 0) b.resize(b.size() - 7);
+    return b;
+}
+
 std::wstring EffectiveModel(const Settings& s) {
     if (!s.model.empty()) {
         // OpenRouter's ":batch" variants only work through its batch API, never in a chat: use the model itself
@@ -177,6 +196,8 @@ std::wstring Headers(const Settings& s) {
     if (s.provider.protocol == Protocol::Anthropic) {
         h += L"x-api-key: " + s.apiKey + L"\r\n";
         h += L"anthropic-version: 2023-06-01\r\n";
+    } else if (s.provider.protocol == Protocol::Gemini) {
+        if (!s.apiKey.empty()) h += L"x-goog-api-key: " + s.apiKey + L"\r\n";
     } else if (!s.apiKey.empty()) {
         h += L"Authorization: Bearer " + s.apiKey + L"\r\n";
     }
@@ -336,6 +357,14 @@ std::wstring ErrorMessage(const Settings& s, int status, const std::string& body
                    L"until then pick another Gemini model in Settings › AI (each has its own daily allowance).";
         if (body.find("PerMinute") != std::string::npos)
             return L"Gemini's free tier takes only a few requests a minute for " + EffectiveModel(s) + L". Wait a minute and try again.";
+        // Another limit (Google Search grounding, a model with no free allowance): name it, Google's message says too little
+        if (const size_t q = body.find("\"quotaId\""); q != std::string::npos) {
+            const size_t open = body.find('"', body.find(':', q) + 1);
+            const size_t close = open == std::string::npos ? open : body.find('"', open + 1);
+            if (close != std::string::npos)
+                return L"Gemini refused " + EffectiveModel(s) + L": the free-tier limit “" + Util::ToWide(body.substr(open + 1, close - open - 1)) +
+                       L"” was reached (or is 0 for this model). Pick another Gemini model in Settings › AI.";
+        }
     }
     if (openRouter && status == 429 && lower.find(L"per-min") != std::wstring::npos)
         return L"Free OpenRouter models take 20 requests a minute. Wait a minute and try again.";
@@ -556,6 +585,159 @@ Json BuildAnthropicBody(const std::wstring& model, const std::wstring& systemPro
     return body;
 }
 
+namespace {
+// Gemini 3 wants each function call's thought signature back with it; it is kept with the call in either shape
+std::string ThoughtSignature(const Json& raw) {
+    if (raw["extra_content"]["google"]["thought_signature"].is_string()) return raw["extra_content"]["google"]["thought_signature"].as_string();
+    if (raw["thought_signature"].is_string()) return raw["thought_signature"].as_string();
+    return {};
+}
+
+// Gemini's schema dialect: the JSON schema subset of OpenAPI, and no empty "properties" object
+Json GeminiParameters(const Json& p) {
+    if (!p.is_object() || !p["properties"].is_object() || p["properties"].as_object().empty()) return Json();
+    Json out(Json::ObjectType{});
+    out["type"] = "object";
+    out["properties"] = p["properties"];
+    if (p["required"].is_array() && p["required"].size() > 0) out["required"] = p["required"];
+    return out;
+}
+} // namespace
+
+Json BuildGeminiBody(const std::wstring& systemPrompt, const std::vector<ChatMessage>& history, const std::string& toolsJson,
+                     double temperature, int maxTokens, bool grounding) {
+    Json::ArrayType contents;
+    auto append = [&](const char* role, Json part) {
+        if (!contents.empty() && contents.back()["role"].as_string() == role) contents.back()["parts"].as_array().push_back(std::move(part));
+        else {
+            Json::ObjectType c;
+            c["role"] = role;
+            Json::ArrayType parts;
+            parts.push_back(std::move(part));
+            c["parts"] = Json(parts);
+            contents.push_back(Json(c));
+        }
+    };
+    auto textPart = [](const std::string& t) { Json::ObjectType p; p["text"] = t; return Json(p); };
+    auto responsePart = [](const std::string& name, const std::string& text) {
+        Json::ObjectType resp;
+        resp["result"] = text.empty() ? std::string("(empty)") : text;
+        Json::ObjectType fr;
+        fr["name"] = name;
+        fr["response"] = Json(resp);
+        Json::ObjectType p;
+        p["functionResponse"] = Json(fr);
+        return Json(p);
+    };
+    std::deque<std::string> pending;   // names of calls that still need a result
+    auto closePending = [&]() {
+        while (!pending.empty()) { append("user", responsePart(pending.front(), "(not run)")); pending.pop_front(); }
+    };
+    for (size_t i = 0; i < history.size(); ++i) {
+        const ChatMessage& m = history[i];
+        if (m.role == L"system") continue;
+        const std::string text = Utf8(MessageText(m));
+        if (m.role == L"tool") {
+            if (pending.empty()) append("user", textPart("[Result of " + Utf8(m.toolName) + "]\n" + (text.empty() ? std::string("(empty)") : text)));
+            else { append("user", responsePart(pending.front(), text)); pending.pop_front(); }
+            continue;
+        }
+        closePending();
+        if (m.role == L"assistant") {
+            auto calls = CallsOf(m, i);
+            if (!text.empty()) append("model", textPart(text));
+            for (const auto& c : calls) {
+                Json::ObjectType fc;
+                fc["name"] = c.name;
+                fc["args"] = c.args;
+                Json::ObjectType p;
+                p["functionCall"] = Json(fc);
+                if (const std::string sig = ThoughtSignature(c.raw); !sig.empty()) p["thoughtSignature"] = sig;
+                append("model", Json(p));
+                pending.push_back(c.name);
+            }
+            continue;
+        }
+        for (const auto& img : m.images) {
+            Json::ObjectType data;
+            data["mime_type"] = ImageMime(img);
+            data["data"] = img;
+            Json::ObjectType p;
+            p["inline_data"] = Json(data);
+            append("user", Json(p));
+        }
+        if (!text.empty()) append("user", textPart(text));
+        else if (m.images.empty()) append("user", textPart("(empty)"));
+    }
+    closePending();
+    if (!contents.empty() && contents.front()["role"].as_string() != "user") {
+        Json::ObjectType first;
+        first["role"] = "user";
+        Json::ArrayType parts;
+        parts.push_back(textPart("(earlier messages were left out)"));
+        first["parts"] = Json(parts);
+        contents.insert(contents.begin(), Json(first));
+    }
+
+    Json body(Json::ObjectType{});
+    body["contents"] = Json(contents);
+    if (!systemPrompt.empty()) {
+        Json::ArrayType parts;
+        parts.push_back(textPart(Utf8(systemPrompt)));
+        Json::ObjectType sys;
+        sys["parts"] = Json(parts);
+        body["systemInstruction"] = Json(sys);
+    }
+    Json::ArrayType tools;
+    if (Json defs = ParseTools(toolsJson); defs.is_array()) {
+        Json::ArrayType decls;
+        for (size_t i = 0; i < defs.size(); ++i) {
+            const Json& fn = defs[i]["function"];
+            Json::ObjectType d;
+            d["name"] = fn["name"];
+            d["description"] = fn["description"];
+            if (Json params = GeminiParameters(fn["parameters"]); params.is_object()) d["parameters"] = params;
+            decls.push_back(Json(d));
+        }
+        Json::ObjectType t;
+        t["functionDeclarations"] = Json(decls);
+        tools.push_back(Json(t));
+    } else if (grounding) {
+        Json::ObjectType search;
+        search["google_search"] = Json(Json::ObjectType{});
+        tools.push_back(Json(search));
+        Json::ObjectType urls;
+        urls["url_context"] = Json(Json::ObjectType{});
+        tools.push_back(Json(urls));
+    }
+    if (!tools.empty()) body["tools"] = Json(tools);
+    Json::ObjectType gen;
+    if (temperature >= 0) gen["temperature"] = temperature;
+    if (maxTokens > 0) gen["maxOutputTokens"] = maxTokens;
+    if (!gen.empty()) body["generationConfig"] = Json(gen);
+    return body;
+}
+
+Grounded ParseGrounded(const std::string& responseJson) {
+    Grounded g;
+    auto parsed = Json::parse(responseJson);
+    if (!parsed || !(*parsed)["candidates"].is_array() || (*parsed)["candidates"].size() == 0) return g;
+    const Json& cand = (*parsed)["candidates"][0];
+    const Json& parts = cand["content"]["parts"];
+    for (size_t i = 0; parts.is_array() && i < parts.size(); ++i) {
+        if (parts[i]["thought"].as_bool(false)) continue;
+        if (parts[i]["text"].is_string()) g.answer += Util::ToWide(parts[i]["text"].as_string());
+    }
+    const Json& chunks = cand["groundingMetadata"]["groundingChunks"];
+    for (size_t i = 0; chunks.is_array() && i < chunks.size(); ++i) {
+        const Json& web = chunks[i]["web"];
+        if (!web["uri"].is_string()) continue;
+        g.sources.push_back({ Util::ToWide(web["title"].as_string()), Util::ToWide(web["uri"].as_string()) });
+    }
+    g.answer = Util::TrimW(g.answer);
+    return g;
+}
+
 // ---- Streaming -----------------------------------------------------------------------------------------------------------
 
 bool StreamParser::FeedLine(const std::string& rawLine) {
@@ -618,6 +800,44 @@ void StreamParser::Handle(const Json& d) {
             }
         }
         if (choice["finish_reason"].is_string()) m_stopReason = choice["finish_reason"].as_string();
+        return;
+    }
+    if (m_protocol == Protocol::Gemini) {
+        if (d["promptFeedback"]["blockReason"].is_string()) {
+            m_error = L"Gemini refused the request (" + Util::ToWide(d["promptFeedback"]["blockReason"].as_string()) + L").";
+            return;
+        }
+        if (d["usageMetadata"]["candidatesTokenCount"].is_number()) m_outputTokens = d["usageMetadata"]["candidatesTokenCount"].as_int64();
+        if (!d["candidates"].is_array() || d["candidates"].size() == 0) return;
+        const Json& cand = d["candidates"][0];
+        const Json& parts = cand["content"]["parts"];
+        for (size_t i = 0; parts.is_array() && i < parts.size(); ++i) {
+            const Json& part = parts[i];
+            if (part["functionCall"].is_object()) {   // a call arrives whole, in one chunk
+                Pending p;
+                p.name = part["functionCall"]["name"].as_string();
+                p.id = part["functionCall"]["id"].as_string();
+                p.args = part["functionCall"]["args"].is_object() ? part["functionCall"]["args"].serialize(false) : std::string("{}");
+                if (part["thoughtSignature"].is_string()) {
+                    Json::ObjectType google;
+                    google["thought_signature"] = part["thoughtSignature"];
+                    Json::ObjectType extra;
+                    extra["google"] = Json(google);
+                    p.extra = Json(Json::ObjectType{});
+                    p.extra["extra_content"] = Json(extra);
+                }
+                m_calls.push_back(std::move(p));
+            } else if (part["text"].is_string()) {
+                if (part["thought"].as_bool(false)) { m_thinking = true; m_thinkText += part["text"].as_string(); }
+                else m_text += part["text"].as_string();
+            }
+        }
+        if (cand["finishReason"].is_string()) {
+            std::string reason = cand["finishReason"].as_string();
+            for (auto& c : reason) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            m_stopReason = reason == "max_tokens" ? "length" : reason;
+            m_done = true;
+        }
         return;
     }
     // Anthropic
@@ -714,6 +934,11 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
                                    (env ? std::wstring(L" (or set ") + env + L")" : std::wstring()) + L", or switch the provider back to Ollama.");
         return;
     }
+    // Settings › AI › Gemini's own connection: Google's generateContent API instead of its OpenAI-compatible endpoint
+    if (s.provider.id == L"gemini" && s.provider.protocol == Protocol::OpenAi && ConfigManager::Instance().GetConfig().geminiNative) {
+        s.provider.protocol = Protocol::Gemini;
+        s.baseUrl = GeminiNativeBase(s.baseUrl);
+    }
     std::wstring model = EffectiveModel(s);
     if (model.empty()) {
         emit(AiEvent::Kind::Status, L"Asking " + s.provider.name + L" for its models");
@@ -733,15 +958,22 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     emit(AiEvent::Kind::ModelChanged, model);
 
     const bool toolMode = !opts.toolsJson.empty() && opts.systemPrompt.empty();
-    const std::wstring systemPrompt = (toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
-                                    : !opts.systemPrompt.empty() ? opts.systemPrompt : Ai::BuildSystemPrompt(false)) + opts.personal;
-    // Cloud models see much more than a local 8K window, but every token costs money: keep about 48K of history
-    const std::vector<ChatMessage> history = OllamaClient::TrimHistory(historyIn, 48000);
+    const Harness::Profile profile = Harness::ProfileFor(s.provider.id, model, true, OllamaClient::ContextSize());
+    std::wstring systemPrompt = (toolMode && !opts.toolSystemPrompt.empty() ? opts.toolSystemPrompt
+                              : !opts.systemPrompt.empty() ? opts.systemPrompt : Ai::BuildSystemPrompt(false)) + opts.personal + opts.extraSystem;
+    if (opts.finalRound) systemPrompt += L"\n- This is the task's last step: don't call any tools now. Answer with what you found and what is left to do.";
+    // Cloud models see much more than a local 8K window, but every token costs money: the profile says how much history
+    // goes along (about 48K for most; a custom local server gets what its context holds)
+    const size_t historyBudget = profile.historyTokens > 0 ? static_cast<size_t>(profile.historyTokens)
+                                                           : static_cast<size_t>(std::max(1024, profile.contextTokens - 600 - static_cast<int>(OllamaClient::EstimateTokens(systemPrompt) + opts.toolsJson.size() / 3)));
+    int dropped = 0;
+    const std::vector<ChatMessage> history = OllamaClient::TrimHistory(historyIn, historyBudget, true, &dropped);
+    if (dropped > 0) systemPrompt += L"\n- Older messages of this chat were left out; if the user refers to them, say so.";
     const std::string tools = toolMode ? opts.toolsJson : std::string();
 
-    Json body = s.provider.protocol == Protocol::Anthropic
-                    ? BuildAnthropicBody(model, systemPrompt, history, tools, opts.temperature, opts.maxTokens)
-                    : BuildOpenAiBody(model, systemPrompt, history, tools, opts.temperature, opts.maxTokens);
+    Json body = s.provider.protocol == Protocol::Anthropic ? BuildAnthropicBody(model, systemPrompt, history, tools, opts.temperature, opts.maxTokens)
+              : s.provider.protocol == Protocol::Gemini    ? BuildGeminiBody(systemPrompt, history, tools, -1.0, opts.maxTokens, false)
+                                                           : BuildOpenAiBody(model, systemPrompt, history, tools, opts.temperature, opts.maxTokens);
     if (s.provider.protocol == Protocol::OpenAi && (s.provider.id == L"openai" || s.provider.id == L"gemini")) {
         // Their reasoning models only take the default temperature, and OpenAI's newer ones want max_completion_tokens
         body.as_object().erase("temperature");
@@ -780,7 +1012,11 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
             if (route.front() != model) emit(AiEvent::Kind::ModelChanged, route.front());   // show which free model answers
         }
     }
-    const std::wstring url = s.baseUrl + (s.provider.protocol == Protocol::Anthropic ? L"/messages" : L"/chat/completions");
+    // Gemini's own API names the model in the address, so a stand-in model changes it
+    auto urlFor = [&]() {
+        if (s.provider.protocol == Protocol::Gemini) return s.baseUrl + L"/models/" + Util::UrlEncodeW(s.model) + L":streamGenerateContent?alt=sse";
+        return s.baseUrl + (s.provider.protocol == Protocol::Anthropic ? L"/messages" : L"/chat/completions");
+    };
     emit(AiEvent::Kind::Status, L"Asking " + Util::ToWide(Util::ToUtf8(model)));
 
     StreamParser parser(s.provider.protocol);
@@ -797,8 +1033,14 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         }
     };
     auto post = [&]() {
+        // A free tier's per-minute limit: wait for a free slot here instead of being refused (and burning a retry)
+        if (profile.perMinute > 0)
+            Harness::WaitCloudSlot(s.provider.id + L"|" + s.model, profile.perMinute, token, [&](int secs) {
+                emit(AiEvent::Kind::Status, L"Waiting " + std::to_wstring(secs) + L" s for " + s.provider.name + L"'s per-minute limit");
+            });
+        if (token.IsCancelled()) return Util::HttpStreamResult{};
         NoteRequest(s.provider.id);
-        return Util::HttpPostStreamWithHeaders(url, body.serialize(false), Headers(s), [&](std::string_view chunk) -> bool {
+        return Util::HttpPostStreamWithHeaders(urlFor(), body.serialize(false), Headers(s), [&](std::string_view chunk) -> bool {
             buffer.append(chunk);
             size_t nl;
             while ((nl = buffer.find('\n')) != std::string::npos) {
@@ -854,7 +1096,7 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
             emit(AiEvent::Kind::ModelChanged, standIn);
             model = standIn;
             s.model = standIn;
-            body["model"] = Util::ToUtf8(standIn);
+            if (s.provider.protocol != Protocol::Gemini) body["model"] = Util::ToUtf8(standIn);
             again();
         }
     }
@@ -867,6 +1109,12 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     if (!parser.Error().empty()) { emit(AiEvent::Kind::Error, s.provider.name + L": " + parser.Error()); return; }
 
     const std::string calls = toolMode ? parser.ToolCallsJson() : std::string();
+    // A stream that stopped without its end marker or a finish reason was cut off: its tool calls may be half written,
+    // so none of them run (and the broken reply isn't resent as if it were whole)
+    if (!calls.empty() && !parser.Done() && parser.StopReason().empty()) {
+        emit(AiEvent::Kind::Error, s.provider.name + L"'s answer was cut off before it finished, so none of its steps were run. Try again.");
+        return;
+    }
     if (!calls.empty()) emit(AiEvent::Kind::ToolCalls, Util::ToWide(calls));
     if (parser.OutputTokens() > 0) {
         const double secs = firstToken ? static_cast<double>(GetTickCount64() - firstToken) / 1000.0 : 0.0;
@@ -882,6 +1130,84 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         return;
     }
     emit(AiEvent::Kind::Done, L"");
+}
+
+// ---- One-off requests: the web helper and the planner ----
+
+namespace {
+// The model a helper uses: the chat's own when Gemini is the chat's provider, else a Flash-Lite from the list
+std::wstring HelperModel(Settings& s, Util::CancelToken& token, std::wstring& error) {
+    std::wstring model = EffectiveModel(s);
+    if (model.empty()) {
+        model = PickDefaultModel(s.provider.id, ListModels(s, error, &token));
+        if (model.empty()) return {};
+        std::lock_guard lock(g_modelMutex);
+        g_pickedModel[s.provider.id + L"|" + s.baseUrl] = model;
+    }
+    if (s.provider.id == L"gemini") {
+        std::lock_guard lock(g_modelMutex);
+        if (auto it = g_dailyStandIn.find(model); it != g_dailyStandIn.end() && it->second.second == PacificDay()) model = it->second.first;
+    }
+    return model;
+}
+
+// One streamed request, collected whole (the helpers don't show their words as they come)
+bool PostCollect(const Settings& s, const std::wstring& url, const Json& body, Util::CancelToken& token, std::string& out, std::wstring& error) {
+    const Harness::Profile profile = Harness::ProfileFor(s.provider.id, s.model, true, 0);
+    if (profile.perMinute > 0) Harness::WaitCloudSlot(s.provider.id + L"|" + s.model, profile.perMinute, token, {});
+    if (token.IsCancelled()) return false;
+    NoteRequest(s.provider.id);
+    auto r = Util::HttpPostStreamWithHeaders(url, body.serialize(false), Headers(s), [&](std::string_view chunk) {
+        if (out.size() < 4000000) out.append(chunk);
+        return !token.IsCancelled();
+    }, &token, 10000, 120000);
+    if (token.IsCancelled()) return false;
+    if (!r.transportOk) { error = L"Couldn't reach " + s.provider.name + L"."; return false; }
+    if (!r.ok()) { error = ErrorMessage(s, r.statusCode, r.errorBody); return false; }
+    return true;
+}
+} // namespace
+
+Grounded GroundedAnswer(const std::wstring& question, Util::CancelToken& token, std::wstring& error) {
+    Settings s;
+    if (!SettingsFor(L"gemini", s)) { error = L"No Gemini key."; return {}; }
+    s.provider.protocol = Protocol::Gemini;
+    s.baseUrl = GeminiNativeBase(s.baseUrl);
+    s.model = HelperModel(s, token, error);
+    if (s.model.empty()) { if (error.empty()) error = L"No Gemini model to use."; return {}; }
+    ChatMessage q;
+    q.role = L"user";
+    q.content = question;
+    const Json body = BuildGeminiBody(L"Answer the question with Google Search, in at most 150 words, plain text. Give numbers, dates and names "
+                                      L"exactly as the sources say. If the sources don't answer it, say so.",
+                                      { q }, std::string(), -1.0, 700, true);
+    std::string raw;
+    if (!PostCollect(s, s.baseUrl + L"/models/" + Util::UrlEncodeW(s.model) + L":generateContent", body, token, raw, error)) return {};
+    Grounded g = ParseGrounded(raw);
+    if (g.answer.empty()) error = L"Gemini gave no answer.";
+    return g;
+}
+
+std::wstring AskOnce(const Settings& sIn, const std::wstring& systemPrompt, const std::wstring& question, Util::CancelToken& token, std::wstring& error) {
+    Settings s = sIn;
+    if (s.provider.needsKey && s.apiKey.empty()) { error = L"No " + s.provider.name + L" key."; return {}; }
+    s.model = HelperModel(s, token, error);
+    if (s.model.empty()) { if (error.empty()) error = L"No model to use."; return {}; }
+    ChatOptions o;
+    o.systemPrompt = systemPrompt;
+    o.maxTokens = 900;
+    std::wstring text, failure;
+    bool done = false;
+    ChatMessage q;
+    q.role = L"user";
+    q.content = question;
+    RunChat(s, { q }, o, token, [&](AiEvent::Kind k, std::wstring t) {
+        if (k == AiEvent::Kind::Token) text += t;
+        else if (k == AiEvent::Kind::Error) failure = t;
+        else if (k == AiEvent::Kind::Done) done = true;
+    });
+    if (!done) { error = failure.empty() ? L"No answer." : failure; return {}; }
+    return Util::TrimW(text);
 }
 
 // ---- Requests per day (Settings > AI shows what is left of a free tier) ----

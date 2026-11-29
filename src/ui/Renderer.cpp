@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "engine/IconCache.h"
 #include "engine/AiActions.h"
+#include "engine/CloudAi.h"
 #include "utils/StringUtil.h"
 #include "Version.h"
 #include <dxgiformat.h>
@@ -57,6 +58,7 @@ constexpr wchar_t kGlyphPen = 0xE70F;
 constexpr wchar_t kGlyphReturn = 0xE751;
 constexpr wchar_t kGlyphChat = 0xE8BD;
 constexpr wchar_t kGlyphDelete = 0xE74D;
+constexpr wchar_t kGlyphWarning = 0xE7BA;
 
 template <class T>
 void SafeRelease(T** ppT) {
@@ -941,6 +943,10 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         const bool isLast = (i + 1 == messages.size());
 
         if (msg.role == L"user") {
+            if (msg.side) {   // a side question: labelled, so it doesn't read as the task's next request
+                addLabel(L"Side question", m_fmtAiLabel, D2D1::RectF(padX, y, width - padX, y + 16.0f), m_theme.textFaint);
+                y += 18.0f;
+            }
             // Your message: a quiet bubble on the right
             const float maxW = contentW * 0.74f;
             float textH = 0, textW = 0;
@@ -1112,7 +1118,8 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
                 D2D1_COLOR_F tone = m_theme.textDim;
                 if (mark == L'\u2713') { g = kGlyphCheck; tone = m_theme.success; }
                 else if (mark == L'\u2715') { g = kGlyphCancel; tone = m_theme.danger; }
-                const std::wstring text = (mark == L'\u2713' || mark == L'\u2715' || mark == L'\u25B6') ? Util::TrimW(line.substr(1)) : line;
+                else if (mark == L'\u26A0') { g = kGlyphWarning; tone = m_theme.warning; }
+                const std::wstring text = (mark == L'\u2713' || mark == L'\u2715' || mark == L'\u25B6' || mark == L'\u26A0') ? Util::TrimW(line.substr(1)) : line;
                 const bool open = isOpen(i, shownLine.index);
                 addToggleRow(g, tone, text, i, shownLine.index, open, padX + 24.0f);
                 y += 26.0f;
@@ -1136,6 +1143,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
             if (mark == L'✓') { g = kGlyphCheck; tone = m_theme.success; }
             else if (mark == L'✕') { g = kGlyphCancel; tone = m_theme.danger; }
             else if (mark == L'▶') { g = kGlyphChevronRight; tone = m_theme.accent; }
+            else if (mark == L'⚠') { g = kGlyphWarning; tone = m_theme.warning; }
             std::wstring text = line;
             if (g) {
                 text.erase(0, 1);
@@ -1149,6 +1157,8 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         // Under a finished answer (not under the notes written between steps): Copy, Read aloud, then model and speed
         if (!waiting && !msg.isAction && !msg.isError && !(isLast && vm.generating) && !msg.content.empty() && msg.toolCallsJson.empty()) {
             std::wstring meta = vm.model.empty() ? std::wstring() : Engine::OllamaClient::DisplayName(vm.model);
+            // Answered by another provider earlier in the chat (Gemini before the local model took over): name that one
+            if (!msg.provider.empty() && !vm.provider.empty() && msg.provider != vm.provider) meta = Engine::CloudAi::DisplayName(msg.provider);
             if (!msg.stats.empty()) meta += (meta.empty() ? L"" : L"  ·  ") + msg.stats;
             float x = padX - 5.0f;
             auto button = [&](wchar_t g, D2D1_COLOR_F tone, int item, bool on) {
@@ -1161,12 +1171,52 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
             const bool copied = vm.copied == i, speaking = vm.speaking == i;
             button(copied ? kGlyphCheck : kGlyphCopy, copied ? m_theme.success : m_theme.textFaint, kAiCopy, false);
             button(speaking ? kGlyphStopSquare : kGlyphVolume, speaking ? m_theme.accent : m_theme.textFaint, kAiSpeak, speaking);
-            const std::wstring label = copied ? L"Copied" : speaking ? L"Reading aloud" : meta;
+            if (msg.side) button(kGlyphAdd, m_theme.accent, kAiAddSide, false);   // the model sees this side answer from now on
+            const std::wstring label = copied ? L"Copied" : speaking ? L"Reading aloud" : msg.side ? std::wstring(L"Side answer · + adds it to the chat") : meta;
             if (!label.empty()) addLabel(label, m_fmtAiLabel, D2D1::RectF(x + 6.0f, y, width - padX, y + 18.0f),
                                          copied ? m_theme.success : m_theme.textFaint);
             y += 24.0f;
         }
         y += 10.0f;
+    }
+
+    // Side questions asked while the task works: under it, in a quiet card each
+    if (vm.side) {
+        const auto& side = *vm.side;
+        for (size_t k = 0; k < side.size(); ++k) {
+            const auto& msg = side[k];
+            if (msg.role == L"user") {
+                addLabel(L"Side question (the task keeps going)", m_fmtAiLabel, D2D1::RectF(padX, y, width - padX, y + 16.0f), m_theme.textFaint);
+                y += 18.0f;
+                const float maxW = contentW * 0.74f;
+                float textH = 0, textW = 0;
+                auto* layout = makeLayout(msg.content, m_fmtAiText, maxW - 28.0f, textH, &textW);
+                const float bubbleW = std::min(maxW, textW + 28.0f);
+                const float bx = width - padX - bubbleW;
+                addFill(D2D1::RectF(bx, y, bx + bubbleW, y + textH + 20.0f), m_theme.bubbleBg, false, {}, 11.0f);
+                addLayout(layout, bx + 14.0f, y + 10.0f, m_theme.text, textH);
+                y += textH + 20.0f + 10.0f;
+                continue;
+            }
+            const std::wstring visible = Util::TrimW(Engine::Ai::StripThinking(msg.content));
+            if (visible.empty() && vm.sideGenerating && k + 1 == side.size()) {
+                const float cy = y + 10.0f;
+                for (int d = 0; d < 3; ++d) {
+                    const float phase = static_cast<float>((vm.tick + 3 - d) % 3) / 2.0f;
+                    addFill(D2D1::RectF(padX + d * 11.0f, cy - 3.0f, padX + d * 11.0f + 6.0f, cy + 3.0f),
+                            WithAlpha(m_theme.textFaint, 0.35f + 0.65f * (1.0f - phase)), false, {}, 3.0f);
+                }
+                addLabel(L"Answering beside the task", m_fmtFooter, D2D1::RectF(padX + 42.0f, y, width - padX, y + 20.0f), m_theme.textDim);
+                y += 30.0f;
+                continue;
+            }
+            float h = 0;
+            auto* layout = makeLayout(visible.empty() ? std::wstring(L"(no answer)") : visible, m_fmtAiText, contentW - 24.0f, h);
+            addFill(D2D1::RectF(padX - 4.0f, y - 2.0f, width - padX + 4.0f, y + h + 18.0f), WithAlpha(m_theme.textFaint, 0.08f), true,
+                    WithAlpha(m_theme.textFaint, 0.20f));
+            addLayout(layout, padX + 8.0f, y + 8.0f, msg.isError ? m_theme.danger : m_theme.textDim, h);
+            y += h + 28.0f;
+        }
     }
 
     // Friendly empty state

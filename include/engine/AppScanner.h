@@ -38,6 +38,7 @@ public:
     void StartScanAsync();
     void RescanIfStale(std::chrono::minutes maxAge = std::chrono::minutes(5));
     void WaitForInitialScan();
+    bool HasScanned() const { return m_initialScanComplete; }
 
     // Applications, folders and indexed files ranked by match quality and usage.
     std::vector<SearchResultItem> Search(std::wstring_view query, size_t maxCount = 20);

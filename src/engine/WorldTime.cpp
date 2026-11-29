@@ -10,6 +10,11 @@ namespace Wincast::Engine::WorldTime {
 
 namespace {
 
+std::wstring Upper(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towupper(c));
+    return s;
+}
+
 struct Known { const wchar_t* place; const wchar_t* windowsId; const wchar_t* note; };
 
 // Lower-case names -> (shown name, Windows time zone id). Countries with several zones map to their capital's.
@@ -127,7 +132,7 @@ std::optional<Zone> Find(const std::wstring& placeIn) {
     const auto& places = Places();
     auto make = [&](const std::wstring& key, const Known& k) {
         Zone z;
-        z.place = *k.place ? k.place : (key.size() <= 3 ? Util::ToUpperW(key) : TitleCase(key));
+        z.place = *k.place ? k.place : (key.size() <= 3 ? Upper(key) : TitleCase(key));
         z.windowsId = k.windowsId;
         z.note = k.note;
         return z;
@@ -144,7 +149,7 @@ std::optional<Zone> Find(const std::wstring& placeIn) {
         int h = 0, m = 0;
         if (swscanf_s(p.c_str() + 4, L"%d:%d", &h, &m) >= 1 && h <= 14 && m < 60) {
             Zone z;
-            z.place = Util::ToUpperW(p.substr(0, 3)) + FormatOffset(sign * (h * 60 + m)).substr(3);
+            z.place = Upper(p.substr(0, 3)) + FormatOffset(sign * (h * 60 + m)).substr(3);
             z.fixedOffsetMinutes = sign * (h * 60 + m);
             return z;
         }

@@ -45,8 +45,32 @@ struct MenuShortcut { std::wstring group, name, accel; };
 std::vector<MenuShortcut> MenuShortcuts(HWND hwnd, size_t max = 400);
 
 // Clicks / activates / focuses a control: by its number from the list above ("3", "#3", "[3]"), or the
-// control whose name best matches `name`.
-bool ClickControl(HWND hwnd, const std::wstring& name, std::wstring& message);
+// control whose name best matches `name`. `expected` is the line the model was shown for that number ("Button: Send"):
+// when the app changed since and the number now means another control, the control with that line is used, or the
+// click is refused ("look again") when it is gone.
+bool ClickControl(HWND hwnd, const std::wstring& name, std::wstring& message, const std::wstring& expected = {});
+
+// The numbered controls of the inspect_app list with where they are on screen, for drawing them on a screenshot.
+// `number` is the same number inspect_app and click_control use; `rect` is empty for controls with no on-screen box.
+struct Mark {
+    int number = 0;
+    RECT rect{};
+    std::wstring line;       // "Button: Send"
+};
+std::vector<Mark> CollectMarks(HWND hwnd, int maxItems);
+
+// The control that has the keyboard focus right now: its kind, name and text (when the app shows it). For checking
+// what typing and clicks did. COM thread; cheap (one UI Automation query).
+struct FocusState {
+    bool known = false;
+    std::wstring type, name, value;
+    bool editable = false, hasValue = false, password = false;
+};
+FocusState FocusedControl();
+
+// After opening a page or a deep link: waits (up to timeoutMs) for the window in front to change from `before` (another
+// window, or the same one with a new title) and not to be Wincast's own. Fills `out` with it; false when nothing changed.
+bool WaitForOpenedWindow(HWND before, const std::wstring& beforeTitle, int timeoutMs, Target& out);
 
 // Waits (up to timeoutMs, clamped to 0.3-8 s) until a control with that name, or that number, exists.
 // Replaces guessing with fixed pauses after opening something.
@@ -101,6 +125,8 @@ std::wstring BrowserAddress(HWND hwnd);
 // the Run dialog, Registry Editor, Task Manager, Disk Management and other admin consoles, Wincast itself.
 // `why` gets a short reason for the user.
 bool IsProtectedWindow(HWND hwnd, std::wstring* why = nullptr);
+// The PC is locked (or a sign-in / UAC screen has the input): no tool may type, press keys, click or look then.
+bool IsSessionLocked();
 
 // File Explorer windows and the desktop, where Delete means deleting files.
 bool IsFileManagerWindow(HWND hwnd);

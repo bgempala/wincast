@@ -272,6 +272,9 @@ struct AppConfig {
     std::vector<std::wstring> aiBlocked;           // apps (exe) and sites (domain) the AI never touches
     std::wstring aiStepDetail = L"detailed";       // detailed / summary
     bool aiNotifyDone = true;                      // a notification when a task finishes while Wincast is hidden
+    bool aiWeb = true;                             // the AI may search the web and read pages (look_up, read_page)
+    bool aiPlanner = true;                         // a local model gets a short plan from Gemini first (needs a Gemini key)
+    bool geminiNative = true;                      // talk to Gemini through its own API instead of its OpenAI-compatible one
 };
 
 } // namespace Wincast

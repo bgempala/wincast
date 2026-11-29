@@ -82,6 +82,61 @@ bool CaptureWindow(HWND hwnd, int maxDim, Image& out) {
     return ok;
 }
 
+void DrawMarks(Image& image, const std::vector<std::pair<RECT, int>>& marks) {
+    if (marks.empty() || image.width <= 0 || image.height <= 0 || image.bgra.size() < static_cast<size_t>(image.width) * image.height * 4) return;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = image.width;
+    bi.bmiHeader.biHeight = -image.height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(dc);
+        return;
+    }
+    memcpy(bits, image.bgra.data(), static_cast<size_t>(image.width) * image.height * 4);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    // Magenta boxes and white-on-magenta numbers: a colour apps rarely use, readable on light and dark windows
+    const COLORREF color = RGB(230, 0, 140);
+    HPEN pen = CreatePen(PS_SOLID, 2, color);
+    HBRUSH badge = CreateSolidBrush(color);
+    HFONT font = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    for (const auto& [r, n] : marks) Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    for (const auto& [r, n] : marks) {   // the numbers last, so no box is drawn over one
+        const std::wstring text = std::to_wstring(n);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+        RECT b = { r.left, r.top, r.left + size.cx + 6, r.top + size.cy + 1 };
+        if (b.right > image.width) OffsetRect(&b, image.width - b.right, 0);
+        if (b.left < 0) OffsetRect(&b, -b.left, 0);
+        FillRect(dc, &b, badge);
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    GdiFlush();
+    memcpy(image.bgra.data(), bits, static_cast<size_t>(image.width) * image.height * 4);
+    for (size_t i = 3; i < image.bgra.size(); i += 4) image.bgra[i] = 255;
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBmp);
+    DeleteObject(font);
+    DeleteObject(badge);
+    DeleteObject(pen);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
 POINT MapToScreen(const RECT& source, int width, int height, double x, double y) {
     const double sw = static_cast<double>(source.right - source.left), sh = static_cast<double>(source.bottom - source.top);
     if (width <= 0 || height <= 0) return { source.left, source.top };

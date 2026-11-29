@@ -4,6 +4,7 @@
 #include "engine/IconCache.h"
 #include "engine/ShellIntegration.h"
 #include "engine/McpServer.h"
+#include "engine/RoundLog.h"
 #include "utils/PathUtil.h"
 #include "utils/StringUtil.h"
 #include "utils/Log.h"
@@ -79,6 +80,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR pCmd
     // The launcher itself: diagnostic log and crash capture first, so even a failed start leaves a trace
     const std::wstring localDir = Wincast::Util::GetLocalDataDir();
     Wincast::Log::Init(localDir + L"\\logs");
+    Wincast::Engine::RoundLog::SetFile(localDir + L"\\logs\\ai_rounds.jsonl");   // one line of numbers per AI request
     Wincast::Crash::Install(localDir + L"\\crashes");
     Wincast::Log::Info("startup", L"Wincast " WINCAST_VERSION_STRING L" starting" +
                                   std::wstring(cmdLine.find(L"--after-crash") != std::wstring_view::npos ? L" again after a crash" : L"") +

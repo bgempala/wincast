@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -20,6 +21,10 @@ POINT MapToScreen(const RECT& source, int width, int height, double x, double y)
 // Draws the window into a bitmap (PrintWindow, so Wincast's own window on top doesn't get in the way), scaled so
 // the longer side is at most maxDim pixels. Plain GDI: nothing extra is loaded.
 bool CaptureWindow(HWND hwnd, int maxDim, Image& out);
+
+// Draws numbered boxes on the picture (set-of-marks: the model names a control by its number instead of guessing
+// pixels). Rectangles are in picture pixels; each pair is (box, number). Plain GDI.
+void DrawMarks(Image& image, const std::vector<std::pair<RECT, int>>& marks);
 
 // Compresses the picture to JPEG in WincastOcr.exe (--jpeg), so the image encoder never loads into the launcher.
 // Blocks for a fraction of a second; call from a worker thread.

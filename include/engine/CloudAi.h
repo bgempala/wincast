@@ -13,7 +13,7 @@ namespace Wincast::Engine::CloudAi {
 // Google Gemini's OpenAI endpoint, LM Studio and other local servers) and Anthropic's Messages API. Same events and
 // the same tool calling as the Ollama path, so Wincast's tools and their safety rules work unchanged.
 
-enum class Protocol { OpenAi, Anthropic };
+enum class Protocol { OpenAi, Anthropic, Gemini };   // Gemini = Google's own generateContent API (search grounding, URL context)
 
 struct Provider {
     std::wstring id;            // "openai"
@@ -37,6 +37,20 @@ struct Settings {
 
 // Settings for the configured provider (key from SecretStore). False when the provider is Ollama or Claude Code.
 bool CurrentSettings(Settings& out);
+// Settings for one provider whether or not it is the chat's (a planner, a web helper). False when it has no key.
+bool SettingsFor(const std::wstring& providerId, Settings& out);
+// Gemini through Google's own API: the base URL without "/openai"
+std::wstring GeminiNativeBase(const std::wstring& openAiBase);
+
+// A question answered by Gemini with Google Search (the web helper): a short answer and its sources, in a fresh context
+// of its own. Uses one request of the Gemini key's allowance. Empty with `error` set when it can't.
+struct Grounded {
+    std::wstring answer;
+    std::vector<std::pair<std::wstring, std::wstring>> sources;   // title, address
+};
+Grounded GroundedAnswer(const std::wstring& question, Util::CancelToken& token, std::wstring& error);
+// A one-off answer from a provider with no tools (the planner): the whole text, or empty with `error` set
+std::wstring AskOnce(const Settings& s, const std::wstring& systemPrompt, const std::wstring& question, Util::CancelToken& token, std::wstring& error);
 
 // The model that will be used ("claude-sonnet-5-5"); empty when it will be picked from the list.
 std::wstring EffectiveModel(const Settings& s);
@@ -62,6 +76,11 @@ Util::JsonValue BuildOpenAiBody(const std::wstring& model, const std::wstring& s
                                 const std::string& toolsJson, double temperature, int maxTokens);
 Util::JsonValue BuildAnthropicBody(const std::wstring& model, const std::wstring& systemPrompt, const std::vector<ChatMessage>& history,
                                    const std::string& toolsJson, double temperature, int maxTokens);
+// Gemini's generateContent body. `grounding` adds Google Search and URL context (only without function tools).
+Util::JsonValue BuildGeminiBody(const std::wstring& systemPrompt, const std::vector<ChatMessage>& history, const std::string& toolsJson,
+                                double temperature, int maxTokens, bool grounding);
+// A generateContent answer's text and its grounding sources (title, address)
+Grounded ParseGrounded(const std::string& responseJson);
 std::wstring Headers(const Settings& s);
 std::wstring ErrorMessage(const Settings& s, int status, const std::string& body);
 // The longest reply asked of OpenRouter (it reserves credit for it up front)

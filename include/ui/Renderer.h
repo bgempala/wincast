@@ -110,6 +110,7 @@ struct AiViewModel {
     std::wstring icon = L"✨";
     std::wstring placeholder; // input box hint; empty = the chat default
     std::wstring model;
+    std::wstring provider;    // the chat's provider now: an answer from another one is labelled with that one
     std::wstring status;      // "Starting Ollama", "Loading model"...
     bool generating = false;
     bool showCursor = true;
@@ -119,6 +120,9 @@ struct AiViewModel {
     const std::set<std::pair<size_t, int>>* expanded = nullptr;
     size_t copied = static_cast<size_t>(-1);     // the answer just copied: its button shows a check for a moment
     size_t speaking = static_cast<size_t>(-1);   // the answer being read aloud: its button stops it
+    // Side questions (/btw) asked while the task runs: drawn under the chat until the task ends, then they join it
+    const std::vector<Engine::ChatMessage>* side = nullptr;
+    bool sideGenerating = false;
 };
 
 // ---- Settings panel -------------------------------------------------------------------------
@@ -323,7 +327,7 @@ public:
     float AiMaxScroll() const { return m_aiMaxScroll; }
     // The chat's foldable rows ("Thinking", "Ran a command") and an answer's buttons, as last drawn: which one is at a
     // window point. item: -1 thinking, n a step, kAiCopy / kAiSpeak an answer's Copy / Read aloud
-    static constexpr int kAiCopy = -2, kAiSpeak = -3;
+    static constexpr int kAiCopy = -2, kAiSpeak = -3, kAiAddSide = -4;   // kAiAddSide: a side answer's "Add to chat"
     bool AiToggleAt(float x, float y, size_t& message, int& item) const;
     std::vector<std::pair<size_t, int>> AiToggles() const;
 

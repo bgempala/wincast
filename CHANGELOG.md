@@ -2,6 +2,28 @@
 
 All notable changes to Wincast. Versions follow the Microsoft Store releases.
 
+## 0.9.3 — 29 Nov 2026
+
+A more dependable AI: it says what really happened, works inside apps more carefully, and keeps going when you hide Wincast.
+
+### The AI tells you what really happened
+- **Every step inside an app is checked.** After each click, typing or key press, Wincast looks at the app again and tells the AI what changed: the text arrived in the box, the box emptied after Enter (the message went), a new window opened, or nothing changed at all. The AI can no longer say "sent" when nothing was sent.
+- **Its final answer has to match its steps.** If the answer claims something no step showed, or something you said no to, it is sent back once to be put right, and Wincast adds a line under the answer saying which step didn't work or couldn't be confirmed. Steps that changed nothing show a warning sign instead of a tick.
+- **No typing into a button:** the AI clicks the text box first. A click that changed nothing isn't repeated blindly.
+- **Numbered controls on screenshots:** when the AI looks at an app, its buttons and boxes get numbered marks and the AI clicks them by number instead of guessing positions.
+- **The right window:** after opening a web page or an app link, the AI works in the window that opened. It only types once that app is really in front, and if an app fails to open it stops instead of typing into the window you were in.
+- **Never while the PC is locked:** nothing is typed, clicked or read off the screen on the lock screen or a Windows sign-in prompt.
+
+### Smarter, steadier AI
+- **Chats keep working when you hide Wincast.** Open it again to see the progress, a question waiting for your OK, or the answer. Messages you type while it works are sent with the next step.
+- **Reads the web to answer** (news, weather, prices) from Bing or DuckDuckGo and names its source; what it reads can't make it act without asking (Settings > AI > Let the AI read the web).
+- **Plan with Gemini:** with a local model and a Gemini key, Gemini writes a short plan for longer tasks first (Settings > AI). Gemini now uses Google's own connection.
+- **Moving a long Gemini chat to the local model** keeps its gist: Gemini sums it up first. Answers show which model wrote them.
+- **/btw** asks a quick side question while a task keeps running.
+- **Guard rails:** a task stops when it repeats the same step, keeps sending broken replies, or runs too long; free cloud quotas are paced per model.
+- **One question at a time:** when another AI app uses Wincast's tools while a chat is waiting for your OK, its question waits its turn and says which app is asking.
+- **Date maths in the search bar:** "days until 18 dec", "today + 3 weeks".
+
 ## 0.9.2 — 28 Nov 2026
 
 - **The welcome tour shows properly on a new install.** On the first start the window stayed the height of the search bar, so the tour (and the setup steps after it) were squeezed into one line. It now opens at full size.

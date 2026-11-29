@@ -620,6 +620,9 @@ std::vector<SettingsRow> SettingsController::BuildAiAll() {
     }
     rows.push_back(SchemaRowFor("ai_step_detail"));
     rows.push_back(SchemaRowFor("ai_notify_done"));
+    rows.push_back(SchemaRowFor("ai_web"));
+    rows.push_back(SchemaRowFor("ai_planner"));
+    rows.push_back(SchemaRowFor("gemini_native"));
 
     // ---- Connectors: other apps' tools for Wincast's AI
     rows.push_back(Row(RowKind::Header, 0, L"Connectors"));
