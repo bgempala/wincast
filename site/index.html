@@ -50,6 +50,20 @@
       </div>
       <p class="muted small">Free and open source (GPL-3.0). Windows 11. About 10 MB of memory. No account, no telemetry.<br>Designed and directed by Bharath Gempala, built with AI.</p>
 
+      <figure class="trailer">
+        <video id="trailer" src="media/wincast-demo.mp4" poster="media/wincast-demo-poster.jpg" controls muted loop playsinline preload="metadata" width="1280" height="720" aria-describedby="trailer-cap"></video>
+        <figcaption id="trailer-cap" class="muted small">Wincast in 23 seconds: the launcher, the controller (wheel, app switcher, on-screen keyboard) and the AI. Real Wincast screens with sample data, sped up. Turn the sound on for music.</figcaption>
+      </figure>
+      <script>
+        (function () {
+          var v = document.getElementById('trailer');
+          if (!v || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches)) return;
+          v.autoplay = true;
+          var p = v.play();
+          if (p && p.catch) p.catch(function () {});
+        })();
+      </script>
+
       <div class="demo" aria-hidden="true">
         <div class="demo-input">The controller, out of the box</div>
         <ul>

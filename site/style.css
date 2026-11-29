@@ -118,6 +118,14 @@ kbd {
 .btn-secondary { background: var(--surface); color: var(--text); border-color: var(--border); }
 .btn-secondary:hover { background: var(--surface-2); }
 
+/* Demo video in the hero */
+.trailer { margin: 28px 0 8px; }
+.trailer video {
+  display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
+  background: #0d0f14; border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+}
+.trailer figcaption { margin-top: 8px; }
+
 /* Mock search box on the home page */
 .demo {
   margin: 32px 0 8px; max-width: 560px;

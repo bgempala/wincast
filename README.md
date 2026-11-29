@@ -4,9 +4,9 @@ Use your whole Windows PC from a game controller. Free, open source, about 10 MB
 
 It's also a keyboard launcher for Windows 11 (press one key, type, press **Enter**) with an optional AI that can run privately on your PC.
 
-<!-- TODO: demo GIF. Record it (docs/marketing/drafts/demo_video_shotlist.md), save it as docs/media/demo.gif, then uncomment the line below.
-![Wincast: switching apps and typing with a game controller](docs/media/demo.gif)
--->
+[![Wincast: plugging in a controller, switching apps, the wheel and typing with the sticks](docs/media/demo.gif)](https://bgempala.github.io/wincast/#trailer)
+
+[Watch the 23-second demo with sound](https://bgempala.github.io/wincast/#trailer) (real Wincast screens with sample data, sped up).
 
 - **Game controller:** point, click, scroll, switch apps, type on a radial keyboard and use each app's own shortcuts from an Xbox-compatible, PlayStation (DualShock 4, DualSense) or Switch Pro controller. Nothing extra to install, and it steps aside while a game runs.
 - **Launcher and tools:** apps, files, Settings pages and system actions, maths and currency, web search, window layouts, clipboard history, writing tools and reading text on screen.
