@@ -3,9 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wincast – a keyboard launcher for Windows 11</title>
-<meta name="description" content="Wincast is a free, open-source keyboard launcher for Windows 11: find apps and files, do maths, arrange windows, rewrite text and ask a local or cloud AI. Works with a game controller too.">
+<title>Wincast – use your Windows PC from a game controller</title>
+<meta name="description" content="Use your whole Windows PC from a game controller. Free, open source, about 10 MB. Wincast is also a keyboard launcher for Windows 11 with an optional AI that can run on your PC.">
 <meta name="color-scheme" content="light dark">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Wincast">
+<meta property="og:title" content="Wincast – use your Windows PC from a game controller">
+<meta property="og:description" content="Use your whole Windows PC from a game controller. Free, open source, about 10 MB. Also a keyboard launcher with an optional private AI.">
+<meta property="og:url" content="https://bgempala.github.io/wincast/">
+<meta property="og:image" content="https://bgempala.github.io/wincast/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Wincast logo, a controller wheel and the line: Use your whole Windows PC from a game controller.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Wincast – use your Windows PC from a game controller">
+<meta name="twitter:description" content="Use your whole Windows PC from a game controller. Free, open source, about 10 MB. Also a keyboard launcher with an optional private AI.">
+<meta name="twitter:image" content="https://bgempala.github.io/wincast/og.png">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -29,25 +42,47 @@
 <main id="main">
   <div class="wrap">
     <section class="hero">
-      <h1>Type it. Press Enter. Done.</h1>
-      <p class="lead">Wincast is a keyboard launcher for Windows 11. Open it with one key, type a few letters, and it finds your apps and files, does the maths, arranges your windows, rewrites text and asks an AI, either on your own PC or with a cloud provider you choose. You can also drive it, and the rest of Windows, from a game controller.</p>
+      <h1>Use your whole Windows PC from a game controller.</h1>
+      <p class="lead">Wincast turns an Xbox, PlayStation or Switch Pro controller into a way of using Windows 11: point and click, scroll, switch apps, type on a radial keyboard and use each app's own shortcuts, from the couch or a handheld. Press <kbd>Menu</kbd> and there's a keyboard launcher behind it, with an optional AI that can run on your own PC.</p>
       <div class="actions">
-        <a class="btn btn-primary" href="https://apps.microsoft.com/detail/9N3SW138BSC0">Get it from Microsoft Store</a>
-            <a class="btn btn-secondary" href="https://github.com/bgempala/wincast">Source on GitHub</a>
+        <a class="btn btn-primary" href="https://apps.microsoft.com/detail/9N3SW138BSC0?cid=site">Get it from Microsoft Store</a>
+        <a class="btn btn-secondary" href="https://github.com/bgempala/wincast">Source on GitHub</a>
       </div>
-      <p class="muted small">Free and open source (GPL-3.0). Windows 11. No account, no telemetry.</p>
+      <p class="muted small">Free and open source (GPL-3.0). Windows 11. About 10 MB of memory. No account, no telemetry.<br>Designed and directed by Bharath Gempala, built with AI.</p>
 
       <div class="demo" aria-hidden="true">
-        <div class="demo-input">15% of 2340<span class="caret"></span></div>
+        <div class="demo-input">The controller, out of the box</div>
         <ul>
-          <li class="sel"><span>= 351</span><span>Calculator</span></li>
-          <li><span>Search the web for “15% of 2340”</span><span>Web</span></li>
-          <li><span>Ask AI about “15% of 2340”</span><span>Tab</span></li>
+          <li class="sel"><span>Move the pointer</span><span>Left stick</span></li>
+          <li><span>Click</span><span>A or RT</span></li>
+          <li><span>Switch apps</span><span>Hold LB + left / right</span></li>
+          <li><span>Paste</span><span>Hold RB + A</span></li>
+          <li><span>Type</span><span>Hold R3</span></li>
+          <li><span>Open Wincast</span><span>Menu</span></li>
         </ul>
       </div>
     </section>
 
-    <h2>What it does</h2>
+    <h2>Made for the couch and handhelds</h2>
+    <ul>
+      <li>Works with Xbox-compatible controllers, and with DualShock 4, DualSense and Switch Pro controllers over USB or Bluetooth. Nothing extra to install.</li>
+      <li>When you connect a controller, Wincast asks before it takes control. Hold <span class="chord"><kbd>View</kbd>+<kbd>Menu</kbd></span> for a second to take control or hand it back.</li>
+      <li>The default map is small: the pointer, clicks, arrow keys, switching apps, copy and paste, and sound. A small card shows what each button does while you hold LB or RB.</li>
+      <li>Give an app its own buttons by picking from that app's shortcuts. Every button can be changed, and no default binding deletes anything or shuts down the PC.</li>
+      <li>Wincast steps aside while a game is running.</li>
+      <li>On an ROG Ally, use Gamepad mode. The <a href="help.html#controller">help page</a> explains why, and has the full button map.</li>
+    </ul>
+
+    <h2>Also a keyboard launcher</h2>
+    <p>Open Wincast with one key, type a few letters, and it finds your apps and files, does the maths, arranges your windows, rewrites text and asks an AI, either on your own PC or with a cloud provider you choose.</p>
+    <div class="demo" aria-hidden="true">
+      <div class="demo-input">15% of 2340<span class="caret"></span></div>
+      <ul>
+        <li class="sel"><span>= 351</span><span>Calculator</span></li>
+        <li><span>Search the web for “15% of 2340”</span><span>Web</span></li>
+        <li><span>Ask AI about “15% of 2340”</span><span>Tab</span></li>
+      </ul>
+    </div>
     <div class="grid">
       <div class="card">
         <h3>Find apps and files</h3>
@@ -73,18 +108,10 @@
         <h3>Read text on screen</h3>
         <p>Press <span class="chord"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></span>, drag a box around any text, even in a picture or video, then copy, translate or explain it.</p>
       </div>
-      <div class="card">
-        <h3>An AI assistant that can act</h3>
-        <p>Chat with a local model through Ollama or a cloud provider. Let it open and arrange apps, sort files, control music or set timers, within hard safety limits.</p>
-      </div>
-      <div class="card">
-        <h3>Game controller control</h3>
-        <p>Run your PC from the couch. The layout is built around what you want to do (point, go somewhere, edit, control, ask) rather than button codes to memorise.</p>
-      </div>
     </div>
 
     <h2>An AI with limits that live in the code</h2>
-    <p>The assistant can use your PC, so Wincast decides what it may do, not the model. These rules hold for every model and provider:</p>
+    <p>Chat with a local model through Ollama or a cloud provider, and let it open and arrange apps, sort files, control music or set timers. The assistant can use your PC, so Wincast decides what it may do, not the model. These rules hold for every model and provider:</p>
     <ul>
       <li>There is no delete tool. Files are moved, renamed, copied or created, never deleted or overwritten, and the last change can be undone.</li>
       <li>File changes only happen in your personal folders, never in Windows, program folders or code repositories. Bigger changes ask first.</li>

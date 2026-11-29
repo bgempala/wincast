@@ -11,6 +11,9 @@ The public website for Wincast: plain HTML pages and one stylesheet, served by G
 | `support.html` | Feedback, email, GitHub issues (the support URL for the Store listing) |
 | `licenses.html` | GPL-3.0, name/logo, third-party note |
 | `style.css` | Shared styles for every page |
+| `og.png` | The 1200 x 630 link preview image (Open Graph / Twitter card tags in `index.html`), made by `python packaging/make-og-image.py` |
+
+Store links on the site carry `?cid=site`, so Partner Center counts visits that came from the site (Acquisitions > App page views and conversions by campaign ID).
 
 The header and footer are copied into every page (there is no templating). When you change a nav link, change it in all six files.
 
