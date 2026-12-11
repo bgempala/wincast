@@ -1,5 +1,8 @@
 # Publishes site/ to GitHub Pages (https://bgempala.github.io/wincast/) whenever it changes on main.
 # One-time setup on GitHub: Settings > Pages > Build and deployment > Source: GitHub Actions.
+# Upload and deploy are separate jobs (GitHub's own template): in one job, deploy-pages sometimes asked for the
+# artifact a second after the upload and was told there was none ("No artifacts named github-pages"), three runs
+# in a row on 11 Dec 2026. A failed deploy can now be re-run on its own, without uploading a second artifact.
 name: Pages
 on:
   push:
@@ -12,13 +15,17 @@ permissions:
   id-token: write
 concurrency: { group: pages, cancel-in-progress: true }
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment: { name: github-pages, url: "${{ steps.deployment.outputs.page_url }}" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with: { path: site }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.deployment.outputs.page_url }}" }
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
