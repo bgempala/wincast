@@ -25,28 +25,37 @@ std::vector<Command> BuiltinMenu();
 std::vector<Command> Menu();
 const Command* FindById(const std::vector<Command>& menu, const std::wstring& id);
 
-// Small models do best with one narrow job and a strict output format. One prompt for the whole session: a TASK or
-// CHANGE gets only the resulting text back, a QUESTION gets a short answer.
+// Text too long for one reply of the main AI is worked on part by part, one narrow TASK per part: small models do best
+// with one job and a strict output format (only the resulting text back, or a short answer for Explain).
 std::wstring SystemPrompt();
 // "TASK: ... TEXT: <<< ... >>>". With no selection the model writes from scratch.
 std::wstring TaskMessage(const std::wstring& instruction, const std::wstring& text, bool hasSelection);
 
-// Long text is cut at paragraph / sentence boundaries so every piece fits the model's context.
-size_t MaxChunkChars(int numCtx);
+// Long text is cut at paragraph / sentence boundaries so every piece fits the model's context, and comes back within
+// its reply limit (`replyTokens`, 0 = none but the context).
+size_t MaxChunkChars(int numCtx, int replyTokens = 0);
 std::vector<std::wstring> SplitIntoChunks(const std::wstring& text, size_t maxChars);
 
-// ---- The writing session as a conversation ----
-// A follow-up that asks for a new version ("make it shorter", "in French") / one that asks about the text ("why this word?")
-std::wstring ChangeMessage(const std::wstring& request);
-std::wstring QuestionMessage(const std::wstring& question);
-// Is a follow-up a question about the text (answered in words) rather than a request for a new version?
-bool WantsAnswer(const std::wstring& followUp);
+// ---- The writing chat: the main AI, with the text attached ----
+// One AI: in a Writing tools or Screen text chat the main AI (tools, Personal, the whole chat) answers every message. It
+// answers a change with a version to paste between <version> tags, a question in words, and does what is asked with
+// its tools. Added to its instructions. `whole`: the latest text fits one reply; when it doesn't, it never writes a
+// version (it may have only part of the text) and points to the part-by-part "Change all of it".
+std::wstring WritingAddendum(bool hasText, bool whole);
+// The version a reply carries between <version> and </version> (to the end when the closing tag never came: `closed`
+// says which). False when there is none, or it is empty.
+bool ExtractVersion(const std::wstring& reply, std::wstring& version, bool* closed = nullptr);
+// A reply as it is shown while it streams: the tags taken out, also one still arriving at the end ("<vers")
+std::wstring HideVersionTags(const std::wstring& text);
+// A version as the model reads it in later turns: in the same tags it was asked to write
+std::wstring VersionForModel(const std::wstring& version);
+// The longest text (characters) the main AI is given whole: the room the model profile gives, less its instructions and
+// tools, half of the rest left for a version as long, and no longer than its reply limit. Longer text is worked on part
+// by part.
+size_t WholeTextChars(int roomTokens, int replyTokens);
 // Follow-ups Wincast handles itself, without the model: 1 = "undo" / "go back" (the previous version), 2 = "original" /
 // "start over" (the text the session started from), 0 = anything else
 int LocalStep(const std::wstring& followUp);
-// What the model sees of a session: each user bubble's modelText (or its content), each reply; errors and an empty last
-// reply are left out
-std::vector<ChatMessage> ConversationHistory(const std::vector<ChatMessage>& messages);
 // The pasteable versions of a session, oldest first (replies that aren't answers or errors)
 std::vector<std::wstring> Versions(const std::vector<ChatMessage>& messages);
 

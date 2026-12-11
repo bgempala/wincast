@@ -1,4 +1,6 @@
 #include "engine/Actions.h"
+#include "engine/WindowManager.h"
+#include "hotkey/HotkeyRules.h"
 #include "utils/InputTag.h"
 #include "utils/PathUtil.h"
 #include "utils/StringUtil.h"
@@ -23,6 +25,8 @@ const std::vector<Action> kCatalog = {
     { L"wincast_clipboard", L"Clipboard history",            L"Wincast", Kind::Instant, L"", L"Shows what you copied recently, to paste again" },
     { L"wincast_ocr",       L"Copy text from the screen",    L"Wincast", Kind::Instant, L"", L"Select an area of the screen and copy its text" },
     { L"wincast_settings",  L"Wincast settings",             L"Wincast", Kind::Instant, L"", L"Opens Wincast's settings" },
+    { L"wincast_emoji",     L"Emoji and symbols",            L"Wincast", Kind::Instant, L"", L"Opens Wincast's emoji search, to paste one" },
+    { L"wincast_folder_jump", L"Jump to an open folder",     L"Wincast", Kind::Instant, L"", L"In an Open or Save box: go to a folder open in File Explorer" },
     // Windows
     { L"start",          L"Start menu",               L"Windows", Kind::Instant, L"lwin",           L"Opens the Windows Start menu" },
     { L"task_view",      L"All windows",              L"Windows", Kind::Instant, L"win+tab",        L"Shows every open window and your desktops" },
@@ -122,48 +126,13 @@ INPUT KeyInput(WORD vk, bool up) {
     return in;
 }
 
+// Modifier names here; every other key name comes from the one shared table (Hotkey::KeyFromName)
 WORD KeyFromName(const std::wstring& n) {
-    if (n.size() == 1) {
-        wchar_t c = n[0];
-        if (c >= L'a' && c <= L'z') return static_cast<WORD>(L'A' + (c - L'a'));
-        if (c >= L'0' && c <= L'9') return static_cast<WORD>(c);
-        if (c == L'=' || c == L'+') return VK_OEM_PLUS;
-        if (c == L'-') return VK_OEM_MINUS;
-        if (c == L',') return VK_OEM_COMMA;
-        if (c == L'.') return VK_OEM_PERIOD;
-        if (c == L'/') return VK_OEM_2;
-        if (c == L'\\') return VK_OEM_5;
-        if (c == L'[') return VK_OEM_4;
-        if (c == L']') return VK_OEM_6;
-        if (c == L';') return VK_OEM_1;
-        if (c == L'\'') return VK_OEM_7;
-        if (c == L'`') return VK_OEM_3;
-    }
-    // the number pad ("num4", "numplus"): apps such as Resolve and Blender give it keys of its own
-    if (n.size() == 4 && n.rfind(L"num", 0) == 0 && n[3] >= L'0' && n[3] <= L'9') return static_cast<WORD>(VK_NUMPAD0 + (n[3] - L'0'));
-    if (n == L"numplus") return VK_ADD;
-    if (n == L"numminus") return VK_SUBTRACT;
-    if (n == L"numstar") return VK_MULTIPLY;
-    if (n == L"numslash") return VK_DIVIDE;
-    if (n == L"numdot") return VK_DECIMAL;
-    if (n.size() >= 2 && n.size() <= 3 && n[0] == L'f') {
-        int f = _wtoi(n.c_str() + 1);
-        if (f >= 1 && f <= 24) return static_cast<WORD>(VK_F1 + f - 1);
-    }
-    struct Named { const wchar_t* name; WORD vk; };
-    static const Named kNames[] = {
-        { L"ctrl", VK_CONTROL }, { L"control", VK_CONTROL }, { L"shift", VK_SHIFT }, { L"alt", VK_MENU },
-        { L"win", VK_LWIN }, { L"lwin", VK_LWIN }, { L"enter", VK_RETURN }, { L"return", VK_RETURN },
-        { L"esc", VK_ESCAPE }, { L"escape", VK_ESCAPE }, { L"tab", VK_TAB }, { L"space", VK_SPACE },
-        { L"backspace", VK_BACK }, { L"delete", VK_DELETE }, { L"del", VK_DELETE }, { L"insert", VK_INSERT },
-        { L"home", VK_HOME }, { L"end", VK_END }, { L"pageup", VK_PRIOR }, { L"pgup", VK_PRIOR },
-        { L"pagedown", VK_NEXT }, { L"pgdn", VK_NEXT }, { L"left", VK_LEFT }, { L"right", VK_RIGHT },
-        { L"up", VK_UP }, { L"down", VK_DOWN }, { L"plus", VK_OEM_PLUS }, { L"equals", VK_OEM_PLUS },
-        { L"minus", VK_OEM_MINUS }, { L"comma", VK_OEM_COMMA }, { L"period", VK_OEM_PERIOD },
-        { L"slash", VK_OEM_2 }, { L"backslash", VK_OEM_5 }, { L"apps", VK_APPS }, { L"menu", VK_APPS },
-    };
-    for (const auto& k : kNames) if (n == k.name) return k.vk;
-    return 0;
+    if (n == L"ctrl" || n == L"control") return VK_CONTROL;
+    if (n == L"shift") return VK_SHIFT;
+    if (n == L"alt") return VK_MENU;
+    if (n == L"win" || n == L"lwin" || n == L"windows" || n == L"super" || n == L"meta" || n == L"cmd") return VK_LWIN;
+    return static_cast<WORD>(Hotkey::KeyFromName(n));
 }
 
 // The brightness helper runs as its own short process (WMI stays out of the launcher); one at a time
@@ -203,8 +172,74 @@ void SetMacroNames(const std::vector<std::pair<std::wstring, std::wstring>>& mac
     g_macroNames = macros;
 }
 
+std::wstring ParamPrefix(const std::wstring& id) {
+    for (const wchar_t* p : kParamPrefixes) if (id.rfind(p, 0) == 0) return p;
+    return {};
+}
+
+std::wstring ParamValue(const std::wstring& id) {
+    const std::wstring prefix = ParamPrefix(id);
+    return prefix.empty() ? std::wstring() : Util::TrimW(id.substr(prefix.size()));
+}
+
+bool IsKnown(const std::wstring& id) {
+    if (id.empty() || Find(id)) return true;
+    if (id.rfind(L"keys:", 0) == 0) return !ParseChord(id.substr(5)).empty();
+    if (id.rfind(L"macro:", 0) == 0) return id.size() > 6;
+    const std::wstring prefix = ParamPrefix(id), value = ParamValue(id);
+    if (prefix.empty() || value.empty()) return false;
+    WindowSnapType snap;
+    return prefix != L"snap:" || WindowManager::TryParsePosition(value, snap);
+}
+
+std::wstring FromLegacyBinding(const std::wstring& type, const std::wstring& targetIn) {
+    const std::wstring target = Util::TrimW(targetIn);
+    if (type == L"ask_ai") return target.empty() ? L"wincast_ai" : L"ai:" + target;
+    if (type == L"search") return target.empty() ? L"wincast_open" : L"search:" + target;
+    if (target.empty()) return {};
+    if (type == L"open_app") return L"app:" + target;
+    if (type == L"open_item") return L"open:" + target;
+    if (type == L"snap_window") return L"snap:" + target;
+    return {};
+}
+
+namespace {
+// "youtube.com/watch…" for a link, "Report.pdf" for a file, the folder's name for a folder
+std::wstring ShortTarget(const std::wstring& target) {
+    std::wstring t = target;
+    const std::wstring lower = Util::ToLowerW(t);
+    for (const wchar_t* scheme : { L"https://", L"http://" }) {
+        if (lower.rfind(scheme, 0) == 0) {
+            t = t.substr(wcslen(scheme));
+            if (t.rfind(L"www.", 0) == 0) t = t.substr(4);
+            while (!t.empty() && t.back() == L'/') t.pop_back();
+            return t.size() > 40 ? t.substr(0, 39) + L"…" : t;
+        }
+    }
+    std::wstring trimmed = t;
+    while (trimmed.size() > 3 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) trimmed.pop_back();
+    const size_t slash = trimmed.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? trimmed : trimmed.substr(slash + 1);
+    if (name.empty()) name = trimmed;
+    return name.size() > 40 ? name.substr(0, 39) + L"…" : name;
+}
+
+std::wstring Quoted(const std::wstring& text, size_t max = 40) {
+    return L"“" + (text.size() > max ? text.substr(0, max - 1) + L"…" : text) + L"”";
+}
+} // namespace
+
 std::wstring Title(const std::wstring& id) {
     if (id.empty()) return L"Nothing";
+    if (const std::wstring prefix = ParamPrefix(id); !prefix.empty()) {
+        const std::wstring v = ParamValue(id);
+        if (prefix == L"app:") return L"Open " + v;
+        if (prefix == L"open:") return L"Open " + ShortTarget(v);
+        if (prefix == L"ai:") return L"Ask the AI: " + Quoted(v);
+        if (prefix == L"search:") return L"Search " + Quoted(v);
+        if (prefix == L"skill:") return L"Skill: " + v;
+        if (prefix == L"snap:") return L"Window: " + v;
+    }
     if (id.rfind(L"macro:", 0) == 0) {
         std::lock_guard g(g_macroLock);
         for (const auto& [mid, name] : g_macroNames) if (L"macro:" + mid == id) return L"Macro: " + name;
@@ -217,6 +252,15 @@ std::wstring Title(const std::wstring& id) {
 
 std::wstring Description(const std::wstring& id) {
     if (id.empty()) return L"Leaves this empty: nothing happens";
+    if (const std::wstring prefix = ParamPrefix(id); !prefix.empty()) {
+        const std::wstring v = ParamValue(id);
+        if (prefix == L"app:") return L"Opens " + v + L", or switches to it; again while it's in front minimizes it";
+        if (prefix == L"open:") return L"Opens " + v;
+        if (prefix == L"ai:") return L"Sends this to Wincast's AI: " + v;
+        if (prefix == L"search:") return L"Opens Wincast with “" + v + L"” typed in";
+        if (prefix == L"skill:") return L"Runs your skill “" + v + L"”";
+        if (prefix == L"snap:") return L"Moves the window in front: " + v;
+    }
     if (id.rfind(L"macro:", 0) == 0) return L"Runs your macro, step by step";
     if (id.rfind(L"keys:", 0) == 0) return L"Presses " + id.substr(5);
     if (const Action* a = Find(id)) return a->description;
@@ -225,6 +269,12 @@ std::wstring Description(const std::wstring& id) {
 
 std::wstring Group(const std::wstring& id) {
     if (id.rfind(L"macro:", 0) == 0) return L"Macros";
+    if (const std::wstring prefix = ParamPrefix(id); !prefix.empty()) {
+        if (prefix == L"app:") return L"Apps";
+        if (prefix == L"open:") return L"Links and files";
+        if (prefix == L"snap:") return L"Windows";
+        return L"Wincast";
+    }
     if (const Action* a = Find(id)) return a->group;
     return L"";
 }
@@ -295,7 +345,13 @@ std::vector<WORD> ParseChord(const std::wstring& chordIn) {
         // "ctrl++" means ctrl and the plus key
         if (plus == start && plus != std::wstring::npos && plus + 1 == chord.size()) { keys.push_back(VK_OEM_PLUS); break; }
         std::wstring part = Util::TrimW(chord.substr(start, plus == std::wstring::npos ? std::wstring::npos : plus - start));
-        if (!part.empty()) {
+        if (part == L"hyper" || part == L"meh") {   // the same Hyper key meaning as keyboard shortcuts
+            const UINT hm = part == L"meh" ? (Hotkey::kModCtrl | Hotkey::kModAlt | Hotkey::kModShift) : Hotkey::HyperMods();
+            if (hm & Hotkey::kModCtrl) mods.push_back(VK_CONTROL);
+            if (hm & Hotkey::kModAlt) mods.push_back(VK_MENU);
+            if (hm & Hotkey::kModShift) mods.push_back(VK_SHIFT);
+            if (hm & Hotkey::kModWin) mods.push_back(VK_LWIN);
+        } else if (!part.empty()) {
             WORD vk = KeyFromName(part);
             if (!vk) return {};
             if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN) mods.push_back(vk);
@@ -310,7 +366,7 @@ std::vector<WORD> ParseChord(const std::wstring& chordIn) {
     return mods;
 }
 
-bool IsWincastAction(const std::wstring& id) { return id.rfind(L"wincast_", 0) == 0; }
+bool IsWincastAction(const std::wstring& id) { return id.rfind(L"wincast_", 0) == 0 || !ParamPrefix(id).empty(); }
 
 void KeyChord(const std::vector<WORD>& vks) {
     if (vks.empty()) return;

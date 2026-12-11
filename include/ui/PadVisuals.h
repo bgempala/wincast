@@ -84,6 +84,24 @@ void DrawPointerRing(ID2D1RenderTarget* rt, const ThemeColors& theme, float alph
 // ---- The gamepad drawing on its own (Settings' button test): `lit` = Pad::Button bits to light up ----
 void DrawGamepad(ID2D1RenderTarget* rt, const ThemeColors& theme, D2D1_RECT_F box, float draw, float fill, unsigned lit, float alpha);
 
+// ---- The task card: the AI working while Wincast is hidden (background mode, stages 3-4) ----
+// Working: the app, a picture of its window (once a second), what it's doing and the last steps; Take over · Stop.
+// Waiting: a step needs the screen and the user is busy; the line fills while they stay still; Go now · Stop.
+struct TaskCardView {
+    bool waiting = false;
+    std::wstring app;                    // "WhatsApp" ("" = no app window yet)
+    std::wstring status;                 // "Thinking", "Clicked “Send”"
+    std::vector<std::wstring> steps;     // the last few step lines ("✓ Opened WhatsApp")
+    ID2D1Bitmap* picture = nullptr;      // the app's window (made for the render target); null = none yet
+    bool hasPicture = false;             // a picture box is shown (an app is being worked in), even before the first one
+    float wait = 0.0f;                   // waiting: 0 .. 1 of the pause reached
+    int hover = -1;                      // the button under the mouse (0 Take over / Go now, 1 Stop)
+};
+constexpr float kTaskW = 320.0f;
+D2D1_SIZE_F TaskCardSize(const TaskCardView& v);
+D2D1_RECT_F TaskCardButton(const TaskCardView& v, int index);   // in card DIPs, for mouse hits
+void DrawTaskCard(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const TaskCardView& v, float alpha);
+
 // High contrast: the system's own colours instead of the theme
 ThemeColors HighContrastTheme();
 bool HighContrastOn();

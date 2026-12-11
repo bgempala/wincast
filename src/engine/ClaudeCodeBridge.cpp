@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 
@@ -36,8 +37,9 @@ std::wstring AgentFolder() {
     return dir;
 }
 
-std::wstring Clip(std::wstring s, size_t n) {
-    for (auto& c : s) if (c == L'\r' || c == L'\n') c = L' ';
+// One line per turn, unless its lines matter (a writing version, text the user attached)
+std::wstring Clip(std::wstring s, size_t n, bool keepLines = false) {
+    if (!keepLines) for (auto& c : s) if (c == L'\r' || c == L'\n') c = L' ';
     if (s.size() > n) s = s.substr(0, n) + L"…";
     return s;
 }
@@ -80,12 +82,26 @@ std::wstring ExecutablePath() {
     return {};
 }
 
-std::wstring BuildCommandLine(const std::wstring& exe, const std::wstring& mcpConfig, bool withTools) {
+std::wstring BuildCommandLine(const std::wstring& exe, const Launch& l) {
     // --tools "" switches off every built-in tool (shell, file edits, web); dontAsk refuses anything not allowed below
     std::wstring cmd = L"\"" + exe + L"\" -p --output-format stream-json --verbose --permission-mode dontAsk --tools \"\" --strict-mcp-config";
-    if (withTools) cmd += L" --mcp-config \"" + mcpConfig + L"\" --allowedTools \"mcp__wincast__*\"";
-    cmd += L" --append-system-prompt \"" + std::wstring(kGuidance) + L"\"";
+    if (!l.mcpConfig.empty()) cmd += L" --mcp-config \"" + l.mcpConfig + L"\" --allowedTools \"mcp__wincast__*\"";
+    if (!l.systemPromptFile.empty()) cmd += L" --system-prompt-file \"" + l.systemPromptFile + L"\"";
+    else if (!l.appendPromptFile.empty()) cmd += L" --append-system-prompt-file \"" + l.appendPromptFile + L"\"";
+    if (!l.model.empty()) {
+        std::wstring model;
+        for (wchar_t c : l.model) if (iswalnum(c) || c == L'-' || c == L'.' || c == L'_' || c == L'[' || c == L']') model += c;   // a name, nothing else
+        if (!model.empty()) cmd += L" --model " + model;
+    }
+    if (!l.keepSession) cmd += L" --no-session-persistence";
     return cmd;
+}
+
+std::wstring ChatPrompt(const ChatOptions& options) {
+    std::wstring p = kGuidance;
+    if (!Util::TrimW(options.personal).empty()) p += L"\n\n" + options.personal;
+    if (!Util::TrimW(options.extraSystem).empty()) p += L"\n\n" + options.extraSystem;
+    return p;
 }
 
 std::string BuildPrompt(const std::vector<ChatMessage>& history) {
@@ -94,18 +110,30 @@ std::string BuildPrompt(const std::vector<ChatMessage>& history) {
         if (history[i].role == L"user" && !history[i].hidden) { last = i; break; }
     }
     if (last == history.size()) return {};
+    // Claude's context is large: the last 40 turns, each up to 4000 characters, and the chat's notes (a summary of an
+    // earlier part, a new plan) where they were written. A turn reads as the other providers send it: the model's own
+    // view of it (modelText) when there is one, else its words with what came with them. A writing version and text the
+    // user attached go whole (up to the writing limit), or a follow-up couldn't work on them.
+    auto said = [](const ChatMessage& m) {
+        if (!m.modelText.empty()) return m.modelText;
+        return m.context.empty() ? m.content : m.content + L"\n\n" + m.context;
+    };
     std::wstring earlier;
     size_t turns = 0;
-    for (size_t i = last; i-- > 0 && turns < 12;) {
+    for (size_t i = last; i-- > 0 && turns < 40;) {
         const ChatMessage& m = history[i];
-        if (m.hidden || m.isError || (m.role != L"user" && m.role != L"assistant") || m.content.empty()) continue;
-        earlier = (m.role == L"user" ? L"User: " : L"Assistant: ") + Clip(m.content, 1500) + L"\n" + earlier;
+        if (m.isError || (m.role != L"user" && m.role != L"assistant") || (m.content.empty() && m.modelText.empty())) continue;
+        if (m.hidden) {
+            if (m.role == L"user" && m.images.empty()) earlier = L"[Note] " + Clip(m.content, 4000) + L"\n" + earlier;
+            continue;
+        }
+        const bool whole = !m.modelText.empty() || m.outside;
+        earlier = (m.role == L"user" ? L"User: " : L"Assistant: ") + Clip(said(m), whole ? 100000 : 4000, whole) + L"\n" + earlier;
         ++turns;
     }
     std::wstring prompt;
     if (!earlier.empty()) prompt += L"[Earlier in this chat]\n" + earlier + L"\n[Now]\n";
-    prompt += history[last].content;
-    if (!history[last].context.empty()) prompt += L"\n\n" + history[last].context;
+    prompt += said(history[last]);
     return Util::ToUtf8(prompt);
 }
 
@@ -191,41 +219,27 @@ bool HandleStreamLine(const std::string& line, const Emit& emit, bool& sawText) 
     return false;
 }
 
-void RunChat(const std::vector<ChatMessage>& history, const ChatOptions& options, HWND origin,
-             Util::CancelToken& token, const Emit& emit) {
-    const std::wstring exe = ExecutablePath();
-    if (exe.empty()) {
-        emit(AiEvent::Kind::Error, L"Claude Code isn't installed (claude.exe wasn't found). Install it, set claude_code_path in the "
-                                   L"settings file, or pick another provider in Settings › AI.");
-        return;
-    }
-    const std::string prompt = BuildPrompt(history);
-    if (prompt.empty()) { emit(AiEvent::Kind::Error, L"Nothing to ask."); return; }
+namespace {
 
-    const std::wstring folder = AgentFolder();
-    const std::wstring mcpFile = folder + L"\\wincast-mcp.json";
-    const bool withTools = !options.toolsJson.empty();
-    {
-        Json::ObjectType server;
-        server["type"] = "stdio";
-        // Wincast.exe next to this program (the eval tool runs this code from its own exe)
-        const std::wstring wincast = Util::GetExeDir() + L"\\Wincast.exe";
-        server["command"] = Util::ToUtf8(FileExists(wincast) ? wincast : Util::GetExePath());
-        Json::ArrayType args;
-        args.emplace_back("--mcp");
-        server["args"] = Json(args);
-        Json::ObjectType env;
-        env["WINCAST_ORIGIN_HWND"] = std::to_string(reinterpret_cast<INT_PTR>(origin));
-        server["env"] = Json(env);
-        Json::ObjectType servers;
-        servers["wincast"] = Json(server);
-        Json::ObjectType root;
-        root["mcpServers"] = Json(servers);
-        std::ofstream out(std::filesystem::path(mcpFile), std::ios::binary | std::ios::trunc);
-        const std::string body = Json(root).serialize(true);
+// A prompt file for one run (several can run at once: the chat, a planner, a check); removed when the run ends
+struct PromptFile {
+    std::wstring path;
+    PromptFile(const std::wstring& folder, const wchar_t* kind, const std::wstring& text) {
+        static std::atomic<unsigned> counter{ 0 };
+        path = folder + L"\\" + kind + L"-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++counter) + L".txt";
+        std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        const std::string body = Util::ToUtf8(text);
         out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        if (!out) path.clear();
     }
+    ~PromptFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
+    PromptFile(const PromptFile&) = delete;
+    PromptFile& operator=(const PromptFile&) = delete;
+};
 
+// Starts claude.exe with `cmd` in the agent folder, writes the prompt to it and turns its stream into events
+void RunProcess(const std::wstring& exe, std::wstring cmd, const std::wstring& folder, const std::string& prompt, HWND origin,
+                Util::CancelToken& token, const Emit& emit) {
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE outRead = nullptr, outWrite = nullptr, inRead = nullptr, inWrite = nullptr;
     if (!CreatePipe(&outRead, &outWrite, &sa, 0) || !CreatePipe(&inRead, &inWrite, &sa, 0)) {
@@ -242,7 +256,6 @@ void RunChat(const std::vector<ChatMessage>& history, const ChatOptions& options
     si.hStdOutput = outWrite;
     si.hStdError = outWrite;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = BuildCommandLine(exe, mcpFile, withTools);
     std::wstring env = EnvironmentWith(L"WINCAST_ORIGIN_HWND", std::to_wstring(reinterpret_cast<INT_PTR>(origin)));
     // A job: stopping the request ends Claude Code and the Wincast tool server it started, nothing else
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -313,6 +326,70 @@ void RunChat(const std::vector<ChatMessage>& history, const ChatOptions& options
         if (detail.size() > 300) detail = detail.substr(detail.size() - 300);
         emit(AiEvent::Kind::Error, L"Claude Code stopped without an answer" + (detail.empty() ? std::wstring(L".") : L": " + detail));
     }
+}
+
+bool FindClaude(std::wstring& exe, const Emit& emit) {
+    exe = ExecutablePath();
+    if (!exe.empty()) return true;
+    emit(AiEvent::Kind::Error, L"Claude Code isn't installed (claude.exe wasn't found). Install it, set claude_code_path in the "
+                               L"settings file, or pick another AI in Settings › AI.");
+    return false;
+}
+
+} // namespace
+
+void RunChat(const std::vector<ChatMessage>& history, const ChatOptions& options, HWND origin,
+             Util::CancelToken& token, const Emit& emit) {
+    std::wstring exe;
+    if (!FindClaude(exe, emit)) return;
+    const std::string prompt = BuildPrompt(history);
+    if (prompt.empty()) { emit(AiEvent::Kind::Error, L"Nothing to ask."); return; }
+
+    const std::wstring folder = AgentFolder();
+    Launch launch;
+    if (!options.toolsJson.empty()) {
+        launch.mcpConfig = folder + L"\\wincast-mcp.json";
+        Json::ObjectType server;
+        server["type"] = "stdio";
+        // Wincast.exe next to this program (the eval tool runs this code from its own exe)
+        const std::wstring wincast = Util::GetExeDir() + L"\\Wincast.exe";
+        server["command"] = Util::ToUtf8(FileExists(wincast) ? wincast : Util::GetExePath());
+        Json::ArrayType args;
+        args.emplace_back("--mcp");
+        server["args"] = Json(args);
+        Json::ObjectType env;
+        env["WINCAST_ORIGIN_HWND"] = std::to_string(reinterpret_cast<INT_PTR>(origin));
+        server["env"] = Json(env);
+        Json::ObjectType servers;
+        servers["wincast"] = Json(server);
+        Json::ObjectType root;
+        root["mcpServers"] = Json(servers);
+        std::ofstream out(std::filesystem::path(launch.mcpConfig), std::ios::binary | std::ios::trunc);
+        const std::string body = Json(root).serialize(true);
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    }
+    // Wincast's guidance, Personal settings and memory: the same parts every other AI gets
+    const PromptFile append(folder, L"chat", ChatPrompt(options));
+    if (append.path.empty()) { emit(AiEvent::Kind::Error, L"Couldn't write Claude Code's prompt file in " + folder + L"."); return; }
+    launch.appendPromptFile = append.path;
+    RunProcess(exe, BuildCommandLine(exe, launch), folder, prompt, origin, token, emit);
+}
+
+void RunHelper(const std::vector<ChatMessage>& history, const ChatOptions& options, Util::CancelToken& token, const Emit& emit) {
+    std::wstring exe;
+    if (!FindClaude(exe, emit)) return;
+    const std::string prompt = BuildPrompt(history);
+    if (prompt.empty()) { emit(AiEvent::Kind::Error, L"Nothing to ask."); return; }
+    const std::wstring folder = AgentFolder();
+    std::wstring system = options.systemPrompt;
+    if (!Util::TrimW(options.extraSystem).empty()) system += L"\n\n" + options.extraSystem;
+    const PromptFile file(folder, L"helper", system);
+    if (file.path.empty()) { emit(AiEvent::Kind::Error, L"Couldn't write Claude Code's prompt file in " + folder + L"."); return; }
+    Launch launch;
+    launch.systemPromptFile = file.path;
+    launch.model = options.model;
+    launch.keepSession = false;
+    RunProcess(exe, BuildCommandLine(exe, launch), folder, prompt, nullptr, token, emit);
 }
 
 } // namespace Wincast::Engine::ClaudeCodeBridge

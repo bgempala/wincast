@@ -22,6 +22,7 @@ namespace Wincast::UI {
 struct ThemeColors {
     bool dark = true;
     bool solid = false;          // never drawn on the frosted backdrop (high contrast: legibility first)
+    bool festive = false;        // a Christmas theme: snow and fairy lights may be drawn over it (Settings > Appearance)
 
     D2D1_COLOR_F windowBg;       // solid background (no frosted backdrop)
     D2D1_COLOR_F windowTint;     // laid over the frosted backdrop Windows draws behind the window

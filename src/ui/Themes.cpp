@@ -53,8 +53,50 @@ const std::vector<Seed>& Seeds() {
         { L"sage", L"Sage", L"Soft green light", false,
           Rgb(238, 243, 238), Rgb(31, 42, 34), Rgb(93, 107, 96), Rgb(46, 125, 82),
           Rgb(36, 120, 70), Rgb(150, 100, 0), Rgb(190, 55, 45), true, 0.72f, Rgb(248, 251, 248) },
+        // Christmas (0.9.4); the exact colours of the approved designs are set in Christmas() below
+        { kEvergreen, L"Evergreen", L"Christmas: pine green and cranberry, with snow", true,
+          Rgb(15, 36, 28), Rgb(241, 245, 240), Rgb(162, 184, 171), Rgb(240, 96, 106),
+          Rgb(127, 209, 160), Rgb(232, 194, 122), Rgb(255, 138, 128), false, 0.84f, Rgb(0, 0, 0) },
+        { kSnowfall, L"Snowfall", L"Christmas: winter white and deep red, with snow", false,
+          Rgb(247, 249, 252), Rgb(24, 32, 46), Rgb(85, 97, 115), Rgb(179, 38, 46),
+          Rgb(31, 107, 74), Rgb(154, 103, 0), Rgb(179, 38, 46), false, 0.80f, Rgb(255, 255, 255) },
     };
     return seeds;
+}
+
+ThemeColors FromSeed(const Seed& s);
+
+// The tokens the derivation can't hit exactly: the designs were drawn and checked colour by colour
+ThemeColors Christmas(const Seed& s) {
+    ThemeColors t = FromSeed(s);
+    t.festive = true;
+    if (s.dark) {
+        t.border = Rgb(31, 59, 48);
+        t.hairline = Rgb(255, 255, 255, 0.07f);
+        t.textFaint = Rgb(141, 166, 152);
+        t.placeholder = Rgb(141, 166, 152);
+        t.icon = Rgb(201, 216, 207);
+        t.hintText = Rgb(203, 215, 207);
+        t.keycapText = Rgb(220, 230, 223);
+        t.keycapBg = Rgb(255, 255, 255, 0.09f);
+        t.rowSelected = Rgb(255, 255, 255, 0.075f);
+        t.rowHover = Rgb(255, 255, 255, 0.035f);
+        t.onAccent = Rgb(15, 36, 28);
+    } else {
+        t.border = Rgb(211, 220, 231);
+        t.hairline = Rgb(15, 30, 60, 0.09f);
+        t.textFaint = Rgb(93, 105, 123);
+        t.placeholder = Rgb(93, 105, 123);
+        t.icon = Rgb(58, 69, 86);
+        t.hintText = Rgb(58, 69, 86);
+        t.keycapText = Rgb(58, 69, 86);
+        t.keycapBg = Rgb(15, 30, 60, 0.07f);
+        t.rowSelected = Rgb(20, 40, 80, 0.06f);
+        t.rowHover = Rgb(20, 40, 80, 0.03f);
+        t.panelBorder = Rgb(15, 30, 60, 0.12f);
+        t.shadow = Rgb(30, 50, 80, 0.045f);
+    }
+    return t;
 }
 
 ThemeColors FromSeed(const Seed& s) {
@@ -191,7 +233,10 @@ ThemeColors BuiltIn(const std::wstring& id, bool darkFallback) {
     if (id == L"graphite-dark") return ThemeColors::Dark();
     if (id == L"graphite-light") return ThemeColors::Light();
     if (id == L"high-contrast") return HighContrast();
-    for (const auto& s : Seeds()) if (id == s.id) return FromSeed(s);
+    for (const auto& s : Seeds()) {
+        if (id != s.id) continue;
+        return id == kEvergreen || id == kSnowfall ? Christmas(s) : FromSeed(s);
+    }
     return darkFallback ? ThemeColors::Dark() : ThemeColors::Light();
 }
 
@@ -302,6 +347,44 @@ ThemeColors Build(const std::wstring& id, const std::wstring& accent, const D2D1
 
 std::wstring Folder() { return Util::GetDataDir() + L"\\themes"; }
 
+std::wstring ActiveId(const AppConfig& c, bool light) {
+    if (c.christmasTheme) return light ? kSnowfall : kEvergreen;
+    return light ? c.lightTheme : c.darkTheme;
+}
+
+bool InChristmasSeason(int year, int month, int day) {
+    (void)year;
+    return month == 12 || (month == 1 && day <= 6);
+}
+
+bool ApplyChristmasSeason(AppConfig& c, int year, int month, int day, std::wstring* note) {
+    if (InChristmasSeason(year, month, day)) {
+        const int season = month == 12 ? year : year - 1;   // a season is named by its December
+        if (c.christmasOffered == season) return false;
+        c.christmasOffered = season;
+        // Everyone, new or updating, gets it once a season (the user's call, 11 Dec 2026). Their own theme picks stay
+        // in the config and come back when it's off: turned off in Settings, or on 7 January.
+        if (!c.christmasTheme) {
+            c.christmasTheme = true;
+            const bool ownPick = !IsGraphite(c.darkTheme) || !IsGraphite(c.lightTheme);
+            if (note)
+                *note = ownPick ? L"Merry Christmas! Your theme is back on 7 January · Settings › Appearance"
+                                : L"Merry Christmas! Change it in Settings › Appearance";
+        }
+        return true;
+    }
+    // After the season (even a year or more later, if Wincast wasn't run): switch back once, as "After Christmas" says
+    if (c.christmasOffered > 0 && c.christmasEnded < c.christmasOffered) {
+        c.christmasEnded = c.christmasOffered;
+        if (c.christmasTheme && c.afterChristmas != L"keep") {
+            c.christmasTheme = false;
+            if (note) *note = L"Christmas is over, so your usual theme is back";
+        }
+        return true;
+    }
+    return false;
+}
+
 void EnsureSample() {
     std::error_code ec;
     std::filesystem::create_directories(Folder(), ec);
@@ -324,7 +407,7 @@ void EnsureSample() {
          "    \"rowSelected\": \"#FF7A592E\"\r\n"
          "  }\r\n"
          "}\r\n\r\n"
-         "Bases: graphite-dark, midnight, aurora, fjord, espresso, high-contrast, graphite-light, paper, sage.\r\n\r\n"
+         "Bases: graphite-dark, midnight, aurora, fjord, espresso, evergreen, high-contrast, graphite-light, paper, sage, snowfall.\r\n\r\n"
          "Colours you can set:\r\n";
     for (const auto& name : TokenNames()) r << "  " << Util::ToUtf8(name) << "\r\n";
 }

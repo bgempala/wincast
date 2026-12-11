@@ -138,6 +138,10 @@ private:
     std::vector<SettingsRow> BuildPicker();
     void PickerFilterChanged();
     bool ActivatePicker(const SettingsRow& row);
+    // The picker's "Open an app…" / "Run a skill…" / "Move the window…": a second list for the same slot
+    void OpenSubPicker(const std::wstring& title, std::vector<PickExtra> extras, const std::wstring& note);
+    static const wchar_t* TypedPickPrefix(int rowId);   // "app:" for kPickApp...; nullptr for other rows
+    static bool IsPickRow(int rowId);                   // a row that picks something (Enter applies it)
 
     void Activate(int rowIndex, int direction);
     void BeginTextEdit(int id, const std::wstring& current);
@@ -200,7 +204,6 @@ private:
     int m_macroIndex = -1;           // -1 = new
     Engine::Pad::Macros::Macro m_macroDraft;
     int m_macroWaitMs = 500;
-    size_t m_macroActionPick = 0;    // index into the actions a macro can run
     bool m_captureForMacro = false;  // the key recorder adds a macro step
     // AI layout
     bool m_layoutBusy = false;
@@ -254,6 +257,7 @@ private:
     float m_contentWidth = 0.0f;     // the rows' width at the last draw (hint wrapping)
     ULONGLONG m_resetPageUntil = 0;  // "Reset this page" pressed once
     ULONGLONG m_clearClipUntil = 0;  // "Clear clipboard history" pressed once
+    ULONGLONG m_forgetGrantsUntil = 0;   // AI > Permissions: "Forget all remembered OKs" pressed once
 
     std::wstring m_toast;
     ULONGLONG m_toastUntil = 0;

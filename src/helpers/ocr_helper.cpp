@@ -6,9 +6,6 @@
 //   argv  : optional  --lang <tag>   (for example en-US); default: the languages of the Windows profile
 //   stdout: the recognised text as UTF-8, one line per text line; on failure a short reason
 //   exit  : 0 text read (possibly none) | 2 no OCR language available | 3 unusable input | 4 Windows refused
-//
-// --jpeg <quality 30-95> turns the same input into a JPEG on stdout instead (a screenshot the launcher hands to a
-// vision model), so the image encoder never loads into the launcher either.
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
@@ -102,44 +99,16 @@ int main(int argc, char** argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 
     std::string lang;
-    int jpegQuality = 0;
     bool boxes = false;   // --boxes: every line and word with its position (for clicking on text)
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--boxes") boxes = true;
         if (i + 1 >= argc) continue;
         if (std::string(argv[i]) == "--lang") lang = argv[i + 1];
-        if (std::string(argv[i]) == "--jpeg") jpegQuality = atoi(argv[i + 1]);
     }
 
     uint32_t header[2] = {};
     if (!ReadAll(header, sizeof(header))) return Fail(3, "No picture was received.");
     const uint32_t width = header[0], height = header[1];
-
-    if (jpegQuality > 0) {
-        if (width < 4 || height < 4 || width > 8192 || height > 8192) return Fail(3, "The picture is too small or too large.");
-        std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
-        if (!ReadAll(pixels.data(), pixels.size())) return Fail(3, "The picture was cut short.");
-        try {
-            init_apartment();
-            InMemoryRandomAccessStream stream;
-            BitmapPropertySet props;
-            const float q = static_cast<float>(jpegQuality < 30 ? 30 : jpegQuality > 95 ? 95 : jpegQuality) / 100.0f;
-            props.Insert(L"ImageQuality", BitmapTypedValue(box_value(q), Windows::Foundation::PropertyType::Single));
-            BitmapEncoder encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId(), stream, props).get();
-            encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, width, height, 96.0, 96.0,
-                                 array_view<const uint8_t>(pixels.data(), pixels.data() + pixels.size()));
-            encoder.FlushAsync().get();
-            const uint32_t size = static_cast<uint32_t>(stream.Size());
-            DataReader reader(stream.GetInputStreamAt(0));
-            reader.LoadAsync(size).get();
-            std::vector<uint8_t> jpeg(size);
-            reader.ReadBytes(jpeg);
-            fwrite(jpeg.data(), 1, jpeg.size(), stdout);
-            return 0;
-        } catch (...) {
-            return Fail(4, "Windows couldn't compress the picture.");
-        }
-    }
 
     const uint32_t maxSide = OcrEngine::MaxImageDimension();
     if (width < 4 || height < 4 || width > maxSide || height > maxSide) return Fail(3, "The picture is too small or too large to read.");

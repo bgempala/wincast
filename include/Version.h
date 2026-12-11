@@ -5,7 +5,7 @@
 
 #define WINCAST_VERSION_MAJOR 0
 #define WINCAST_VERSION_MINOR 9
-#define WINCAST_VERSION_PATCH 3
+#define WINCAST_VERSION_PATCH 4
 #define WINCAST_VERSION_BUILD 0
 
 // Public pages (GitHub Pages from the repo's site/ folder)

@@ -3,6 +3,7 @@
 #include "engine/Automation.h"
 #include "engine/PadEngine.h"
 #include "engine/PadMacros.h"
+#include "utils/Log.h"
 #include "Config.h"
 #include <atomic>
 #include <thread>
@@ -12,7 +13,14 @@ namespace Wincast::Engine::ActionRunner {
 namespace {
 std::atomic<bool> g_macroRunning{ false };
 
-void PostWincast(const std::wstring& id) {
+bool ModifiersDown() {
+    for (int vk : { VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN })
+        if (GetAsyncKeyState(vk) & 0x8000) return true;
+    return false;
+}
+} // namespace
+
+void PostToMainWindow(const std::wstring& id) {
     PadEngine::UiEvent press;
     press.kind = PadEngine::UiEvent::Kind::Wincast;
     press.action = id;
@@ -24,33 +32,34 @@ void PostWincast(const std::wstring& id) {
     release.value = 0;
     PadEngine::PostUiEvent(std::move(release));
 }
-} // namespace
+
+bool MacroRunning() { return g_macroRunning.load(); }
+
+bool StartMacro(const Pad::Macros::Macro& macro, std::function<bool()> cancelled) {
+    if (g_macroRunning.exchange(true)) return false;   // one macro at a time, whatever started it
+    std::thread([macro, cancelled = std::move(cancelled)]() {
+        Pad::Macros::Runner r;
+        r.keys = [](const std::wstring& chord) { Actions::KeyChord(Actions::ParseChord(chord)); };
+        r.type = [](const std::wstring& text) { std::wstring err; Automation::TypeText(text, err); };
+        r.action = [](const std::wstring& a) { if (a.rfind(L"macro:", 0) != 0) RunOnce(a); };   // never a macro inside a macro
+        r.cancelled = cancelled ? cancelled : std::function<bool()>([]() { return false; });
+        Pad::Macros::Run(macro, r);
+        g_macroRunning = false;
+    }).detach();
+    return true;
+}
 
 bool RunOnce(const std::wstring& id) {
     if (id.empty()) return false;
     if (Actions::IsWincastAction(id)) {
-        PostWincast(id);
+        if (!Actions::IsKnown(id)) return false;
+        PostToMainWindow(id);
         return true;
     }
     if (id.rfind(L"macro:", 0) == 0) {
         const auto macros = Pad::Macros::Parse(ConfigManager::Instance().GetConfig().controllerMacrosJson);
         const Pad::Macros::Macro* found = Pad::Macros::Find(macros, id.substr(6));
-        if (!found || g_macroRunning.exchange(true)) return false;
-        std::thread([macro = *found]() {
-            Pad::Macros::Runner r;
-            r.keys = [](const std::wstring& chord) { Actions::KeyChord(Actions::ParseChord(chord)); };
-            r.type = [](const std::wstring& text) { std::wstring err; Automation::TypeText(text, err); };
-            r.action = [](const std::wstring& a) {
-                if (Actions::IsWincastAction(a)) { PostWincast(a); return; }
-                const Actions::Action* act = Actions::Find(a);
-                Actions::Perform(a, true);
-                if (act && act->kind == Actions::Kind::Held) Actions::Perform(a, false);
-            };
-            r.cancelled = []() { return false; };
-            Pad::Macros::Run(macro, r);
-            g_macroRunning = false;
-        }).detach();
-        return true;
+        return found && StartMacro(*found, nullptr);
     }
     if (id == L"alt_tab_next" || id == L"alt_tab_prev") {
         Actions::KeyChord({ VK_MENU, VK_TAB });   // a tap: back to the window used before
@@ -63,6 +72,18 @@ bool RunOnce(const std::wstring& id) {
         return true;
     }
     return Actions::Perform(id, true);
+}
+
+void RunAfterKeysUp(const std::wstring& id) {
+    if (id.empty()) return;
+    std::thread([id]() {
+        const ULONGLONG until = GetTickCount64() + 2000;
+        while (ModifiersDown()) {
+            if (GetTickCount64() > until) { Log::Info("actions", L"shortcut keys still held: not running " + id); return; }
+            Sleep(15);
+        }
+        if (!RunOnce(id)) Log::Info("actions", L"nothing ran for " + id);
+    }).detach();
 }
 
 } // namespace Wincast::Engine::ActionRunner

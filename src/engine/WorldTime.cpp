@@ -222,4 +222,175 @@ std::wstring Format(const Reading& r) {
     return std::wstring(buf) + L" (" + zone + L")";
 }
 
+namespace {
+
+std::wstring StripEnd(std::wstring p) {
+    while (!p.empty() && (p.back() == L'?' || p.back() == L'.' || p.back() == L' ')) p.pop_back();
+    return p;
+}
+
+bool EndsWith(const std::wstring& s, const wchar_t* suffix) {
+    const size_t n = wcslen(suffix);
+    return s.size() > n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+// "5pm", "5 pm", "5:30pm", "17:30", "5 p.m.", "noon", "midnight" at the start of `s`: minutes after midnight. A bare
+// number ("5 london") is not a time.
+bool LeadingClock(const std::wstring& s, int& minutes, size_t& used) {
+    for (auto [word, value] : { std::pair{ L"noon", 12 * 60 }, std::pair{ L"midday", 12 * 60 }, std::pair{ L"midnight", 0 } }) {
+        const size_t n = wcslen(word);
+        if (s.compare(0, n, word) == 0 && (s.size() == n || s[n] == L' ')) { minutes = value; used = n; return true; }
+    }
+    size_t i = 0;
+    int h = 0, m = 0, hd = 0;
+    while (i < s.size() && iswdigit(s[i]) && hd < 2) { h = h * 10 + (s[i] - L'0'); ++i; ++hd; }
+    if (hd == 0 || (i < s.size() && iswdigit(s[i]))) return false;
+    bool colon = false;
+    if (i + 2 < s.size() && (s[i] == L':' || s[i] == L'.') && iswdigit(s[i + 1]) && iswdigit(s[i + 2]) &&
+        (i + 3 == s.size() || !iswdigit(s[i + 3]))) {
+        m = (s[i + 1] - L'0') * 10 + (s[i + 2] - L'0');
+        i += 3;
+        colon = true;
+    }
+    size_t j = i;
+    while (j < s.size() && s[j] == L' ') ++j;
+    int half = 0;   // 1 = am, 2 = pm
+    for (auto [word, which] : { std::pair{ L"a.m.", 1 }, std::pair{ L"p.m.", 2 }, std::pair{ L"am", 1 }, std::pair{ L"pm", 2 } }) {
+        const size_t n = wcslen(word);
+        if (s.compare(j, n, word) == 0 && (j + n == s.size() || !iswalpha(s[j + n]))) { half = which; j += n; break; }
+    }
+    if (!half && !colon) return false;
+    if (m > 59) return false;
+    if (half) {
+        if (h < 1 || h > 12) return false;
+        h = h % 12 + (half == 2 ? 12 : 0);
+        used = j;
+    } else {
+        if (h > 23) return false;
+        used = i;
+    }
+    minutes = h * 60 + m;
+    return true;
+}
+
+std::wstring HowFar(int diffMinutes) {
+    if (diffMinutes == 0) return L"same time as you";
+    const int a = diffMinutes < 0 ? -diffMinutes : diffMinutes;
+    std::wstring s = std::to_wstring(a / 60) + L" h";
+    if (a % 60) s += L" " + std::to_wstring(a % 60) + L" min";
+    if (a < 60) s = std::to_wstring(a) + L" min";
+    return s + (diffMinutes > 0 ? L" ahead of you" : L" behind you");
+}
+
+} // namespace
+
+std::wstring FormatClock(int minutes) {
+    const int h = minutes / 60, m = minutes % 60;
+    const int h12 = h % 12 == 0 ? 12 : h % 12;
+    wchar_t buf[32];
+    swprintf_s(buf, L"%02d:%02d (%d:%02d %s)", h, m, h12, m, h < 12 ? L"AM" : L"PM");
+    return buf;
+}
+
+int ShiftClock(int minutes, int fromOffset, int toOffset, int& dayShift) {
+    int t = minutes - fromOffset + toOffset;
+    dayShift = 0;
+    while (t < 0) { t += 1440; --dayShift; }
+    while (t >= 1440) { t -= 1440; ++dayShift; }
+    return t;
+}
+
+std::optional<TimeQuery> ParseQuery(const std::wstring& text) {
+    std::wstring p = StripEnd(Util::ToLowerW(Util::TrimW(text)));
+    if (p.size() < 4 || p.size() > 80) return std::nullopt;
+    TimeQuery q;
+    // Now, somewhere: "time in tokyo", "what time is it in london"
+    for (const wchar_t* lead : { L"what time is it in ", L"what's the time in ", L"whats the time in ", L"what is the time in ",
+                                 L"current time in ", L"the time in ", L"time in ", L"time at ", L"now in " }) {
+        if (p.rfind(lead, 0) != 0) continue;
+        q.to = Util::TrimW(p.substr(wcslen(lead)));
+        if (!Find(q.to)) return std::nullopt;
+        return q;
+    }
+    // "tokyo time", "tokyo time now"
+    for (const wchar_t* suffix : { L" time now", L" time" }) {
+        if (!EndsWith(p, suffix)) continue;
+        const std::wstring place = Util::TrimW(p.substr(0, p.size() - wcslen(suffix)));
+        if (place.empty() || !Find(place)) return std::nullopt;
+        q.to = place;
+        return q;
+    }
+    // A clock time: "5pm london in tokyo", "9am in tokyo", "3pm tokyo"
+    size_t used = 0;
+    if (!LeadingClock(p, q.minutes, used)) return std::nullopt;
+    q.now = false;
+    std::wstring rest = Util::TrimW(p.substr(used));
+    if (rest.empty()) return std::nullopt;
+    for (const wchar_t* lead : { L"in ", L"to " }) {   // here -> there
+        if (rest.rfind(lead, 0) != 0) continue;
+        q.to = Util::TrimW(rest.substr(wcslen(lead)));
+        if (!Find(q.to)) return std::nullopt;
+        return q;
+    }
+    for (const wchar_t* join : { L" in ", L" to " }) {   // there -> elsewhere
+        const size_t at = rest.rfind(join);
+        if (at == std::wstring::npos) continue;
+        std::wstring from = Util::TrimW(rest.substr(0, at));
+        if (EndsWith(from, L" time")) from = Util::TrimW(from.substr(0, from.size() - 5));
+        const std::wstring to = Util::TrimW(rest.substr(at + wcslen(join)));
+        if (!Find(from) || !Find(to)) return std::nullopt;
+        q.from = from;
+        q.to = to;
+        return q;
+    }
+    if (EndsWith(rest, L" time")) rest = Util::TrimW(rest.substr(0, rest.size() - 5));
+    if (!Find(rest)) return std::nullopt;   // there -> here
+    q.from = rest;
+    return q;
+}
+
+std::optional<Answer> AnswerQuery(const std::wstring& text) {
+    auto q = ParseQuery(text);
+    if (!q) return std::nullopt;
+    const Reading here = LocalNow();
+    if (!here.ok) return std::nullopt;
+    auto zoneOf = [](const std::wstring& place) { return Find(place); };
+    Answer a;
+    if (q->now) {
+        auto zone = zoneOf(q->to);
+        if (!zone) return std::nullopt;
+        const Reading r = Now(*zone);
+        if (!r.ok) return std::nullopt;
+        static const wchar_t* days[] = { L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday" };
+        static const wchar_t* months[] = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun", L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
+        const int minutes = r.hour * 60 + r.minute;
+        a.title = zone->place + L"  " + FormatClock(minutes);
+        a.subtitle = std::wstring(days[r.weekday % 7]) + L" " + std::to_wstring(r.day) + L" " + months[(r.month + 11) % 12] + L" · " +
+                     r.zoneName + L", " + FormatOffset(r.offsetMinutes) + L" · " + HowFar(r.offsetMinutes - here.offsetMinutes) +
+                     (zone->note.empty() ? L"" : L" · " + zone->note);
+        a.copy = FormatClock(minutes).substr(0, 5);
+        return a;
+    }
+    std::optional<Zone> from, to;
+    if (!q->from.empty() && !(from = zoneOf(q->from))) return std::nullopt;
+    if (!q->to.empty() && !(to = zoneOf(q->to))) return std::nullopt;
+    const Reading fr = from ? Now(*from) : here;
+    const Reading tr = to ? Now(*to) : here;
+    if (!fr.ok || !tr.ok) return std::nullopt;
+    int shift = 0;
+    const int there = ShiftClock(q->minutes, fr.offsetMinutes, tr.offsetMinutes, shift);
+    const std::wstring fromName = from ? from->place : L"your time";
+    const std::wstring toName = to ? to->place : L"your time";
+    auto twelve = [](int minutes) {   // "5:00 PM"
+        const std::wstring c = FormatClock(minutes);
+        return c.substr(7, c.size() - 8);
+    };
+    a.title = FormatClock(q->minutes).substr(0, 5) + L" " + fromName + L" = " + FormatClock(there).substr(0, 5) + L" " + toName +
+              (shift > 0 ? L" (next day)" : shift < 0 ? L" (day before)" : L"");
+    a.subtitle = twelve(q->minutes) + L" → " + twelve(there) + L" · " + fromName + L" " + FormatOffset(fr.offsetMinutes) + L", " +
+                 toName + L" " + FormatOffset(tr.offsetMinutes);
+    a.copy = FormatClock(there).substr(0, 5);
+    return a;
+}
+
 } // namespace Wincast::Engine::WorldTime

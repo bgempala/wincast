@@ -3,6 +3,7 @@
 #include "engine/PadInput.h"
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 
 namespace Wincast::UI::PadVisuals {
 
@@ -352,6 +353,113 @@ void DrawCard(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& them
     SafeRelease(badge);
     SafeRelease(button);
     rt->SetTransform(old);
+}
+
+// ---- Task card ----
+namespace {
+constexpr float kTaskPicH = 162.0f;      // 16:9 at the card's inner width (288)
+constexpr float kTaskButtonsH = 32.0f;
+float TaskPanelHeight(const TaskCardView& v) {
+    if (v.waiting) return 14.0f + 20.0f + 6.0f + 24.0f + 4.0f + 36.0f + 12.0f + 4.0f + 14.0f + kTaskButtonsH + 14.0f;
+    const float steps = static_cast<float>(std::min<size_t>(v.steps.size(), 3));
+    return 14.0f + 20.0f + 8.0f + (v.hasPicture ? kTaskPicH + 10.0f : 0.0f) + 22.0f + 18.0f * steps + 12.0f + kTaskButtonsH + 14.0f;
+}
+} // namespace
+
+D2D1_SIZE_F TaskCardSize(const TaskCardView& v) { return D2D1::SizeF(kTaskW + 2 * kCardMargin, TaskPanelHeight(v) + 2 * kCardMargin); }
+
+D2D1_RECT_F TaskCardButton(const TaskCardView& v, int index) {
+    const float bottom = kCardMargin + TaskPanelHeight(v) - 14.0f;
+    const float right = kCardMargin + kTaskW - 16.0f;
+    const float stopW = 72.0f, firstW = v.waiting ? 88.0f : 100.0f;
+    if (index == 1) return D2D1::RectF(right - stopW, bottom - kTaskButtonsH, right, bottom);
+    return D2D1::RectF(right - stopW - 8.0f - firstW, bottom - kTaskButtonsH, right - stopW - 8.0f, bottom);
+}
+
+void DrawTaskCard(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ThemeColors& theme, const TaskCardView& v, float alpha) {
+    if (alpha <= 0.0f) return;
+    const D2D1_RECT_F panel = D2D1::RectF(kCardMargin, kCardMargin, kCardMargin + kTaskW, kCardMargin + TaskPanelHeight(v));
+    Panel(rt, theme, panel, 14.0f, alpha);
+    IDWriteTextFormat* label = MakeFormat(dw, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    IDWriteTextFormat* big = MakeFormat(dw, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    IDWriteTextFormat* status = MakeFormat(dw, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    IDWriteTextFormat* line = MakeFormat(dw, 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    IDWriteTextFormat* body = MakeFormat(dw, 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
+    IDWriteTextFormat* button = MakeFormat(dw, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (body) body->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    const float x0 = panel.left + 16.0f, x1 = panel.right - 16.0f;
+    float y = panel.top + 14.0f;
+    auto upper = [](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towupper(c)); return s; };
+
+    if (v.waiting) {
+        Text(rt, label, L"WINCAST NEEDS THE SCREEN", D2D1::RectF(x0, y, x1, y + 20), WithAlpha(theme.accent, alpha));
+        y += 26.0f;
+        // Held per group of steps since 0.9.4: a moment, and the user's window comes back right after
+        Text(rt, big, v.app.empty() ? std::wstring(L"For a moment") : L"For a moment, in " + v.app, D2D1::RectF(x0, y, x1, y + 24), WithAlpha(theme.text, alpha));
+        y += 28.0f;
+        Text(rt, body, L"It starts when you pause for a second. Your window comes back right after.",
+             D2D1::RectF(x0, y, x1, y + 36), WithAlpha(theme.textDim, alpha));
+        y += 48.0f;
+        // the pause filling up
+        FillRound(rt, D2D1::RectF(x0, y, x1, y + 4), 2.0f, WithAlpha(theme.keycapBg, alpha));
+        if (v.wait > 0.0f) FillRound(rt, D2D1::RectF(x0, y, x0 + (x1 - x0) * std::clamp(v.wait, 0.0f, 1.0f), y + 4), 2.0f, WithAlpha(theme.accent, alpha));
+    } else {
+        Text(rt, label, v.app.empty() ? std::wstring(L"WINCAST IS WORKING") : L"WORKING IN " + upper(v.app), D2D1::RectF(x0, y, x1, y + 20),
+             WithAlpha(theme.accent, alpha));
+        y += 28.0f;
+        if (v.hasPicture) {
+            const D2D1_RECT_F box = D2D1::RectF(x0, y, x1, y + kTaskPicH);
+            FillRound(rt, box, 8.0f, WithAlpha(theme.keycapBg, alpha));
+            if (v.picture) {
+                // the whole window, letterboxed in the box
+                const D2D1_SIZE_F s = v.picture->GetSize();
+                const float bw = box.right - box.left, bh = box.bottom - box.top;
+                const float k = s.width > 0 && s.height > 0 ? std::min(bw / s.width, bh / s.height) : 1.0f;
+                const float w = s.width * k, h = s.height * k;
+                const D2D1_RECT_F dst = D2D1::RectF(box.left + (bw - w) / 2, box.top + (bh - h) / 2, box.left + (bw + w) / 2, box.top + (bh + h) / 2);
+                // clipped to the box's round corners
+                ID2D1Factory* factory = nullptr;
+                rt->GetFactory(&factory);
+                ID2D1RoundedRectangleGeometry* clip = nullptr;
+                if (factory) factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(box, 8.0f, 8.0f), &clip);
+                ID2D1Layer* layer = nullptr;
+                if (clip && SUCCEEDED(rt->CreateLayer(nullptr, &layer)))
+                    rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clip), layer);
+                rt->DrawBitmap(v.picture, dst, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (layer) rt->PopLayer();
+                SafeRelease(layer);
+                SafeRelease(clip);
+                SafeRelease(factory);
+            } else {
+                Text(rt, line, L"Picture of the app in a moment", D2D1::RectF(x0 + 12, box.top, x1 - 12, box.bottom), WithAlpha(theme.textFaint, alpha));
+            }
+            StrokeRound(rt, box, 8.0f, WithAlpha(theme.hairline, alpha), 1.0f);
+            y += kTaskPicH + 10.0f;
+        }
+        Text(rt, status, v.status.empty() ? std::wstring(L"Working") : v.status, D2D1::RectF(x0, y, x1, y + 22), WithAlpha(theme.text, alpha));
+        y += 22.0f;
+        const size_t first = v.steps.size() > 3 ? v.steps.size() - 3 : 0;
+        for (size_t i = first; i < v.steps.size(); ++i) {
+            Text(rt, line, v.steps[i], D2D1::RectF(x0, y, x1, y + 18), WithAlpha(theme.textDim, alpha));
+            y += 18.0f;
+        }
+    }
+
+    const wchar_t* labels[2] = { v.waiting ? L"Go now" : L"Take over", L"Stop" };
+    for (int i = 0; i < 2; ++i) {
+        const D2D1_RECT_F r = TaskCardButton(v, i);
+        const bool primary = v.waiting && i == 0;
+        FillRound(rt, r, 8.0f, WithAlpha(primary ? WithAlpha(theme.accent, 0.22f) : theme.controlBg, alpha));
+        if (v.hover == i) FillRound(rt, r, 8.0f, WithAlpha(theme.rowSelected, alpha));
+        StrokeRound(rt, r, 8.0f, WithAlpha(primary ? WithAlpha(theme.accent, 0.6f) : theme.controlBorder, alpha), 1.0f);
+        Text(rt, button, labels[i], r, WithAlpha(theme.text, alpha));
+    }
+    SafeRelease(label);
+    SafeRelease(big);
+    SafeRelease(status);
+    SafeRelease(line);
+    SafeRelease(body);
+    SafeRelease(button);
 }
 
 D2D1_SIZE_F HintsSize(size_t items) {

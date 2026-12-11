@@ -80,33 +80,81 @@ std::wstring Fold(const std::wstring& s) {
 
 } // namespace
 
-bool FindText(const Result& ocr, const std::wstring& phrase, int occurrence, Box& out) {
+namespace {
+
+// The box around words [first, first + count) of one line
+Box Around(const std::vector<Box>& words, size_t first, size_t count, const std::wstring& text) {
+    int x0 = words[first].x, y0 = words[first].y, x1 = words[first].x + words[first].w, y1 = words[first].y + words[first].h;
+    for (size_t k = 1; k < count; ++k) {
+        const Box& w = words[first + k];
+        x0 = std::min(x0, w.x); y0 = std::min(y0, w.y); x1 = std::max(x1, w.x + w.w); y1 = std::max(y1, w.y + w.h);
+    }
+    return { text, x0, y0, x1 - x0, y1 - y0 };
+}
+
+} // namespace
+
+bool FindText(const Result& ocr, const std::wstring& phrase, int occurrence, Box& out, std::vector<Box>* candidates) {
+    if (candidates) candidates->clear();
     const std::wstring want = Fold(phrase);
     if (want.empty()) return false;
     std::vector<std::wstring> wantWords = Util::SplitW(want, L' ');
-    int seen = 0;
-    // Whole words in sequence, inside one line
-    for (size_t li = 0; li < ocr.words.size(); ++li) {
-        const auto& words = ocr.words[li];
-        for (size_t i = 0; i + wantWords.size() <= words.size(); ++i) {
-            bool match = true;
-            for (size_t k = 0; k < wantWords.size() && match; ++k) match = Fold(words[i + k].text) == wantWords[k];
-            if (!match || ++seen < std::max(1, occurrence)) continue;
-            int x0 = words[i].x, y0 = words[i].y, x1 = words[i].x + words[i].w, y1 = words[i].y + words[i].h;
-            for (size_t k = 1; k < wantWords.size(); ++k) {
-                const Box& w = words[i + k];
-                x0 = std::min(x0, w.x); y0 = std::min(y0, w.y); x1 = std::max(x1, w.x + w.w); y1 = std::max(y1, w.y + w.h);
+    auto wordsAt = [&](const std::vector<Box>& words, size_t i) {
+        for (size_t k = 0; k < wantWords.size(); ++k) if (Fold(words[i + k].text) != wantWords[k]) return false;
+        return true;
+    };
+    if (occurrence > 0) {
+        // The match the model counted to: whole words in sequence inside one line first, then a line that contains it
+        int seen = 0;
+        for (const auto& words : ocr.words) {
+            for (size_t i = 0; i + wantWords.size() <= words.size(); ++i) {
+                if (!wordsAt(words, i) || ++seen < occurrence) continue;
+                out = Around(words, i, wantWords.size(), phrase);
+                return true;
             }
-            out = { phrase, x0, y0, x1 - x0, y1 - y0 };
+        }
+        seen = 0;
+        for (const auto& line : ocr.lines) {
+            if (Fold(line.text).find(want) == std::wstring::npos || ++seen < occurrence) continue;
+            out = line;
             return true;
         }
+        return false;
     }
-    // A line that contains it (part of a word, or punctuation in between)
-    seen = 0;
-    for (const auto& line : ocr.lines) {
-        if (Fold(line.text).find(want) == std::wstring::npos || ++seen < std::max(1, occurrence)) continue;
-        out = line;
-        return true;
+    // None given: the best fit, and only when one thing fits that well. Taking the first whole-word match clicked "Mom work"
+    // (drawn above) when "Mom" was asked for.
+    std::vector<Box> found[4];   // the whole line; the line starts with it; its words inside a line; inside a line
+    for (size_t li = 0; li < ocr.lines.size(); ++li) {
+        const std::wstring line = Fold(ocr.lines[li].text);
+        if (line.find(want) == std::wstring::npos) continue;
+        if (line == want) {
+            found[0].push_back(ocr.lines[li]);
+            continue;
+        }
+        bool asWords = false;
+        if (li < ocr.words.size()) {
+            const auto& words = ocr.words[li];
+            for (size_t i = 0; i + wantWords.size() <= words.size(); ++i) {
+                if (!wordsAt(words, i)) continue;
+                found[i == 0 ? 1 : 2].push_back(Around(words, i, wantWords.size(), ocr.lines[li].text));   // (its line, to tell them apart)
+                asWords = true;
+            }
+        }
+        if (!asWords) {
+            // No word boxes, or punctuation splits it: the line's own box
+            const bool atStart = line.rfind(want + L" ", 0) == 0;
+            const bool asWord = (L" " + line + L" ").find(L" " + want + L" ") != std::wstring::npos;
+            found[atStart ? 1 : asWord ? 2 : 3].push_back(ocr.lines[li]);
+        }
+    }
+    for (const auto& level : found) {
+        if (level.empty()) continue;
+        if (level.size() == 1) {
+            out = level[0];
+            return true;
+        }
+        if (candidates) *candidates = level;
+        return false;
     }
     return false;
 }

@@ -1,5 +1,6 @@
 #include "hotkey/HotkeyRules.h"
 #include "utils/StringUtil.h"
+#include "Config.h"
 #include <algorithm>
 #include <cwctype>
 #include <cstdlib>
@@ -15,6 +16,7 @@ struct NamedKey {
     UINT vk;
 };
 
+// Canonical names: what KeyName writes (capitalised) and what the shortcut readers emit
 const NamedKey kNamedKeys[] = {
     { L"space", VK_SPACE },       { L"enter", VK_RETURN },     { L"tab", VK_TAB },
     { L"esc", VK_ESCAPE },        { L"backspace", VK_BACK },   { L"delete", VK_DELETE },
@@ -24,17 +26,30 @@ const NamedKey kNamedKeys[] = {
     { L"plus", VK_OEM_PLUS },     { L"minus", VK_OEM_MINUS },  { L"comma", VK_OEM_COMMA },  { L"period", VK_OEM_PERIOD },
     { L"slash", VK_OEM_2 },       { L"semicolon", VK_OEM_1 },  { L"quote", VK_OEM_7 },      { L"lbracket", VK_OEM_4 },
     { L"rbracket", VK_OEM_6 },    { L"backslash", VK_OEM_5 },  { L"backtick", VK_OEM_3 },
-    { L"numadd", VK_ADD },        { L"numsub", VK_SUBTRACT },  { L"nummul", VK_MULTIPLY },  { L"numdiv", VK_DIVIDE },
+    { L"num0", VK_NUMPAD0 }, { L"num1", VK_NUMPAD1 }, { L"num2", VK_NUMPAD2 }, { L"num3", VK_NUMPAD3 }, { L"num4", VK_NUMPAD4 },
+    { L"num5", VK_NUMPAD5 }, { L"num6", VK_NUMPAD6 }, { L"num7", VK_NUMPAD7 }, { L"num8", VK_NUMPAD8 }, { L"num9", VK_NUMPAD9 },
+    { L"numplus", VK_ADD },       { L"numminus", VK_SUBTRACT }, { L"numstar", VK_MULTIPLY }, { L"numslash", VK_DIVIDE },
+    { L"numdot", VK_DECIMAL },    { L"menu", VK_APPS },
     { L"printscreen", VK_SNAPSHOT }, { L"pause", VK_PAUSE },   { L"scrolllock", VK_SCROLL },
 };
 
-// Alternative spellings accepted when parsing
+// Alternative spellings accepted when parsing (older Wincast versions wrote numadd/numsub/nummul/numdiv)
 const NamedKey kAliases[] = {
     { L"return", VK_RETURN },  { L"escape", VK_ESCAPE }, { L"bksp", VK_BACK },   { L"del", VK_DELETE },
     { L"ins", VK_INSERT },     { L"pgup", VK_PRIOR },     { L"pgdn", VK_NEXT },   { L"=", VK_OEM_PLUS },
+    { L"+", VK_OEM_PLUS },
     { L"-", VK_OEM_MINUS },    { L",", VK_OEM_COMMA },    { L".", VK_OEM_PERIOD },{ L"/", VK_OEM_2 },
     { L";", VK_OEM_1 },        { L"'", VK_OEM_7 },        { L"[", VK_OEM_4 },     { L"]", VK_OEM_6 },
     { L"\\", VK_OEM_5 },       { L"`", VK_OEM_3 },        { L"equals", VK_OEM_PLUS }, { L"prtsc", VK_SNAPSHOT },
+    { L"numadd", VK_ADD },     { L"numsub", VK_SUBTRACT }, { L"nummul", VK_MULTIPLY }, { L"numdiv", VK_DIVIDE },
+    { L"numdecimal", VK_DECIMAL }, { L"apps", VK_APPS },  { L"contextmenu", VK_APPS },
+    { L"arrowup", VK_UP },     { L"arrowdown", VK_DOWN }, { L"arrowleft", VK_LEFT }, { L"arrowright", VK_RIGHT },
+    { L"pgdown", VK_NEXT },
+    // how VS Code and its forks write the number pad in keybindings.json
+    { L"numpad0", VK_NUMPAD0 }, { L"numpad1", VK_NUMPAD1 }, { L"numpad2", VK_NUMPAD2 }, { L"numpad3", VK_NUMPAD3 }, { L"numpad4", VK_NUMPAD4 },
+    { L"numpad5", VK_NUMPAD5 }, { L"numpad6", VK_NUMPAD6 }, { L"numpad7", VK_NUMPAD7 }, { L"numpad8", VK_NUMPAD8 }, { L"numpad9", VK_NUMPAD9 },
+    { L"numpad_add", VK_ADD }, { L"numpad_subtract", VK_SUBTRACT }, { L"numpad_multiply", VK_MULTIPLY }, { L"numpad_divide", VK_DIVIDE },
+    { L"numpad_decimal", VK_DECIMAL },
 };
 
 bool IsModifierVk(UINT vk) {
@@ -87,6 +102,19 @@ const wchar_t* CtrlShiftLetterUse(UINT vk) {
 
 } // namespace
 
+UINT KeyFromName(std::wstring_view tok) {
+    for (const auto& k : kNamedKeys) if (tok == k.name) return k.vk;
+    for (const auto& k : kAliases) if (tok == k.name) return k.vk;
+    if (tok.size() == 1 && ((tok[0] >= L'a' && tok[0] <= L'z') || (tok[0] >= L'0' && tok[0] <= L'9')))
+        return static_cast<UINT>(towupper(tok[0]));
+    if (tok.size() >= 2 && tok.size() <= 3 && tok[0] == L'f' &&
+        std::all_of(tok.begin() + 1, tok.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; })) {
+        const int n = _wtoi(std::wstring(tok.substr(1)).c_str());
+        if (n >= 1 && n <= 24) return static_cast<UINT>(VK_F1 + n - 1);
+    }
+    return 0;
+}
+
 bool ParseChord(std::wstring_view text, UINT& outMods, UINT& outVk) {
     UINT mods = 0;
     UINT vk = 0;
@@ -113,23 +141,15 @@ bool ParseChord(std::wstring_view text, UINT& outMods, UINT& outVk) {
         std::wstring tok = Util::TrimW(raw);
         if (tok.empty()) continue;
         if (tok == L"ctrl" || tok == L"control") { mods |= kModCtrl; continue; }
-        if (tok == L"alt" || tok == L"menu") { mods |= kModAlt; continue; }
+        if (tok == L"alt") { mods |= kModAlt; continue; }   // "menu" is the context-menu key, as everywhere else
         if (tok == L"shift") { mods |= kModShift; continue; }
-        if (tok == L"win" || tok == L"windows" || tok == L"super") { mods |= kModWin; continue; }
+        if (tok == L"win" || tok == L"windows" || tok == L"super" || tok == L"meta" || tok == L"cmd") { mods |= kModWin; continue; }
+        if (tok == L"hyper") { mods |= HyperMods(); continue; }   // Caps Lock held (Settings > Shortcuts > Hyper key)
+        if (tok == L"meh") { mods |= kModCtrl | kModAlt | kModShift; continue; }
 
         if (vk != 0) return false; // two main keys
 
-        UINT found = 0;
-        for (const auto& k : kNamedKeys) if (tok == k.name) found = k.vk;
-        for (const auto& k : kAliases) if (tok == k.name) found = k.vk;
-        if (!found && tok.size() == 1 && ((tok[0] >= L'a' && tok[0] <= L'z') || (tok[0] >= L'0' && tok[0] <= L'9'))) {
-            found = static_cast<UINT>(towupper(tok[0]));
-        }
-        if (!found && tok.size() >= 2 && tok[0] == L'f') {
-            int n = _wtoi(tok.c_str() + 1);
-            bool digitsOnly = std::all_of(tok.begin() + 1, tok.end(), [](wchar_t c) { return iswdigit(c); });
-            if (digitsOnly && n >= 1 && n <= 24) found = static_cast<UINT>(VK_F1 + n - 1);
-        }
+        const UINT found = KeyFromName(tok);
         if (!found) return false;
         vk = found;
     }
@@ -153,10 +173,16 @@ std::wstring KeyName(UINT vk) {
             if (n == L"Scrolllock") return L"ScrollLock";
             if (n == L"Lbracket") return L"LBracket";
             if (n == L"Rbracket") return L"RBracket";
+            if (n.rfind(L"Num", 0) == 0 && n.size() > 4) n[3] = static_cast<wchar_t>(towupper(n[3]));   // NumPlus, NumDot
             return n;
         }
     }
     return {};
+}
+
+UINT HyperMods() {
+    return ConfigManager::Instance().GetConfig().hyperKey == L"meh" ? kModCtrl | kModAlt | kModShift
+                                                                     : kModCtrl | kModAlt | kModShift | kModWin;
 }
 
 std::wstring FormatChord(UINT mods, UINT vk) {
@@ -165,6 +191,13 @@ std::wstring FormatChord(UINT mods, UINT vk) {
         if (!out.empty()) out += L"+";
         out += part;
     };
+    // With the Hyper key on, its modifiers are written as one word ("Hyper+K"), which follows the setting if it changes
+    if (ConfigManager::Instance().GetConfig().hyperKey != L"off" && (mods & (kModCtrl | kModAlt | kModShift | kModWin)) == HyperMods()) {
+        add(L"Hyper");
+        std::wstring key = KeyName(vk);
+        if (!key.empty()) add(key.c_str());
+        return out;
+    }
     if (mods & kModCtrl) add(L"Ctrl");
     if (mods & kModAlt) add(L"Alt");
     if (mods & kModShift) add(L"Shift");
@@ -182,8 +215,14 @@ ChordCheck CheckChord(UINT mods, UINT vk) {
     if (vk == 0 || IsModifierVk(vk)) {
         return Blocked(L"Press a normal key together with the modifiers (for example Ctrl+Shift+W).");
     }
-    if (mods & kModWin) {
+    const UINT all = kModCtrl | kModAlt | kModShift | kModWin;
+    if ((mods & kModWin) && mods != all) {
         return Blocked(L"Shortcuts that use the Windows key are reserved for Windows.");
+    }
+    if (mods == all) {   // the Hyper key: Windows keeps only the Office app keys of this combination
+        if (vk == 'W' || vk == 'X' || vk == 'P' || vk == 'O' || vk == 'T' || vk == 'N' || vk == 'D' || vk == 'L' || vk == 'Y' || vk == VK_SPACE)
+            return Warn(L"Windows uses Ctrl+Alt+Shift+Win+" + KeyName(vk) + L" to open an Office app, so it may not work here. Pick another key.");
+        if (IsLetter(vk) || IsDigit(vk) || IsFunctionKey(vk, 1, 24)) return {};
     }
     if (vk == VK_F12) {
         return Blocked(L"F12 is reserved by Windows for debuggers.");

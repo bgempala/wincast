@@ -62,6 +62,7 @@ Profile ProfileFor(const std::wstring& provider, const std::wstring& model, bool
     const std::wstring m = Util::ToLowerW(model);
     if (p.provider == L"ollama") {
         p.contextTokens = numCtx > 0 ? numCtx : 8192;
+        p.replyTokens = p.contextTokens / 2;   // no reply limit of its own: the window is shared by question and reply
         p.limit = Limit::Vram;
         p.fullToolList = p.contextTokens >= 32768;
         const double b = ParamBillions(m);
@@ -74,6 +75,7 @@ Profile ProfileFor(const std::wstring& provider, const std::wstring& model, bool
     }
     if (p.provider == L"claude_code") {
         p.contextTokens = 200000;
+        p.replyTokens = 32000;   // Claude Code's own default reply limit
         p.limit = Limit::Requests;
         p.fullToolList = true;
         p.vision = true;
@@ -81,10 +83,15 @@ Profile ProfileFor(const std::wstring& provider, const std::wstring& model, bool
         return p;
     }
     p.limit = Limit::Requests;
-    p.fullToolList = true;
+    // Cloud models get packs too (speed plan, item 3): the full list is about 5K tokens on every round. A pack set always
+    // gives the same bytes in the same order, so the provider's prefix cache keeps hitting; a missing group comes with
+    // more_tools.
+    p.fullToolList = false;
     p.historyTokens = 48000;   // cloud models see far more, but every token costs money and time
+    p.toolRoundTokens = 16000;
     if (p.provider == L"gemini") {
         p.contextTokens = 1000000;
+        p.replyTokens = 8192;   // no maxOutputTokens is sent; the smallest default among the Gemini models
         p.nativeWeb = true;
         p.vision = true;
         p.trust = 2;
@@ -93,22 +100,28 @@ Profile ProfileFor(const std::wstring& provider, const std::wstring& model, bool
         else if (m.find(L"flash") != std::wstring::npos) { p.perMinute = 5; p.perDay = 20; }
     } else if (p.provider == L"openai") {
         p.contextTokens = 128000;
+        p.replyTokens = 16384;   // no limit is sent; the smaller models' maximum
         p.vision = true;
         p.trust = 2;
     } else if (p.provider == L"anthropic") {
         p.contextTokens = 200000;
+        p.replyTokens = 4096;   // the max_tokens Wincast asks Anthropic for
         p.vision = true;
         p.trust = 2;
     } else if (p.provider == L"openrouter") {
         const bool free = m.empty() || m == L"openrouter/free" || (m.size() > 5 && m.compare(m.size() - 5, 5, L":free") == 0);
         p.contextTokens = 32768;
         p.historyTokens = 24000;
+        p.toolRoundTokens = 12000;
+        p.replyTokens = 8192;   // kOpenRouterMaxTokens
         if (free) { p.perMinute = 20; p.perDay = 50; }
         p.trust = 1;   // free models vary a lot
     } else {
         // A custom OpenAI-compatible server is usually a local one (LM Studio, llama.cpp): treat it like a local model
         p.contextTokens = numCtx > 0 ? numCtx : 8192;
         p.historyTokens = 0;
+        p.toolRoundTokens = 0;
+        p.replyTokens = p.contextTokens / 2;
         p.limit = Limit::Vram;
         p.fullToolList = false;
         p.trust = 1;
@@ -271,8 +284,9 @@ unsigned PackOf(const std::wstring& tool) {
         { L"convert_currency", kEveryday }, { L"world_time", kEveryday }, { L"open_settings", kEveryday }, { L"system_action", kEveryday },
         { L"copy_to_clipboard", kEveryday }, { L"get_clipboard", kEveryday }, { L"remember", kEveryday }, { L"run_skill", kEveryday },
         { L"run_command", kCommand }, { L"save_work_files", kCommand },
-        { L"controller_explain", kController }, { L"controller_set_binding", kController },
+        { L"controller_explain", kController }, { L"controller_set_binding", kController }, { L"hotkey_set_binding", kController },
         { L"read_page", kWeb },
+        { L"task_done", kCore }, { L"more_tools", kCore },
     };
     if (auto it = packs.find(tool); it != packs.end()) return it->second;
     if (tool.find(L"__") != std::wstring::npos) return kConnectors;
@@ -293,11 +307,12 @@ unsigned PacksFor(const std::wstring& request, unsigned already, int trust, bool
     if (AnyWord(r, { L"file", L"folder", L"download", L"document", L"desktop", L"picture", L"photo", L"video", L"image", L"screenshot",
                      L"sort", L"organi", L"move", L"rename", L"pdf", L"mp4", L"mp3", L"jpg", L"png", L"txt", L"csv", L"biggest", L"largest",
                      L"smallest", L"size", L"explorer", L"path", L"drive", L"backup", L"zip", L"duplicate", L"clean up", L"old ", L"this folder",
-                     L"that folder", L"read the", L"open the" })) p |= kFiles;
+                     L"that folder", L"read the", L"open the", L"note", L"save", L"store it", L"keep it" })) p |= kFiles;
     if (AnyWord(r, { L"click", L"type ", L"typing", L"press", L"write in", L"send", L"message", L"whatsapp", L"telegram", L"discord", L"slack",
                      L"reply", L"email", L"mail", L"window", L"snap", L"maximi", L"minimi", L"close", L"tab", L"button", L"inside", L"fill",
                      L"notepad", L"word", L"excel", L"powerpoint", L"in the app", L"menu", L"dialog", L"scroll", L"drag", L"switch to",
-                     L"go to", L"select", L"chat with", L"post", L"search in" })) p |= kApps;
+                     L"go to", L"select", L"chat with", L"post", L"search in", L"youtube", L"chrome", L"browser", L"firefox",
+                     L"text him", L"text her", L"tell him", L"tell her" })) p |= kApps;
     if ((p & kApps) && trust >= 2) p |= kMouse;
     if (AnyWord(r, { L"timer", L"remind", L"alarm", L"music", L"song", L"play", L"pause", L"resume", L"volume", L"mute", L"louder",
                      L"quieter", L"next track", L"skip", L"convert", L"currency", L"dollar", L"euro", L"rupee", L"pound", L"usd", L"eur",
@@ -312,7 +327,8 @@ unsigned PacksFor(const std::wstring& request, unsigned already, int trust, bool
                                     L"extract", L"resize", L"encode", L"convert the video", L"convert this video", L"audio from", L"9:16",
                                     L"16:9", L"batch", L"curl", L"terminal" }))
         p |= kCommand | kFiles;
-    if (AnyWord(r, { L"controller", L"gamepad", L"joystick", L"xbox", L"paddle", L"evofox", L"button map", L"remap" })) p |= kController;
+    if (AnyWord(r, { L"controller", L"gamepad", L"joystick", L"xbox", L"paddle", L"evofox", L"button map", L"remap", L"shortcut", L"hotkey",
+                     L"key combination", L"keybind" })) p |= kController;
     if (workspace && AnyWord(r, { L"project", L"code", L"build", L"bug", L"fix", L"test", L"repo", L"function", L"compile", L"commit",
                                   L"refactor", L"error", L"crash", L"feature", L"implement", L"class", L"todo", L"run it", L"app i'm" }))
         p |= kCode | kFiles;
@@ -339,22 +355,45 @@ std::string FilterDefinitions(const std::string& definitionsJson, unsigned packs
     return Json(std::move(kept)).serialize(false);
 }
 
-std::wstring LeftOutLine(unsigned packs, unsigned allowed) {
-    struct Named { unsigned pack; const wchar_t* text; };
-    static const Named names[] = {
-        { kFiles, L"files (list_folder, find_files, read_file, sort_files, organize_files, move_items, rename_item, create_text_file)" },
-        { kApps, L"inside apps (inspect_app, click_control, type_text, press_keys, window_control, look_at_screen)" },
-        { kMouse, L"mouse (click_at, click_text, scroll, drag)" },
-        { kEveryday, L"everyday (media_control, set_timer, set_reminder, convert_currency, world_time, open_settings, copy_to_clipboard, remember)" },
-        { kWeb, L"web (read_page)" },
-        { kController, L"game controller (controller_explain, controller_set_binding)" },
-    };
-    std::wstring list;
-    for (const auto& n : names) {
+namespace {
+// The packs a model can be told about by name (more_tools' groups), with the tools each holds
+struct NamedPack { unsigned pack; const wchar_t* group; const wchar_t* label; const wchar_t* tools; };
+const NamedPack kNamedPacks[] = {
+    { kFiles, L"files", L"files", L"list_folder, find_files, read_file, sort_files, organize_files, move_items, rename_item, create_text_file" },
+    { kApps, L"apps", L"inside apps", L"inspect_app, click_control, type_text, press_keys, window_control, look_at_screen" },
+    { kMouse, L"mouse", L"mouse", L"click_at, click_text, scroll, drag" },
+    { kEveryday, L"everyday", L"everyday", L"media_control, set_timer, set_reminder, convert_currency, world_time, open_settings, copy_to_clipboard, remember" },
+    { kWeb, L"web", L"web", L"read_page" },
+    { kController, L"controller", L"controller and keyboard shortcuts", L"controller_explain, controller_set_binding, hotkey_set_binding" },
+    { kCommand, L"command", L"command line", L"run_command, save_work_files" },
+    { kCode, L"project", L"project work", L"open_project, read, glob, grep, edit, multi_edit, write, run, run_output, todo" },
+};
+}
+
+unsigned PackNamed(const std::wstring& group) {
+    const std::wstring g = Util::ToLowerW(Util::TrimW(group));
+    for (const auto& n : kNamedPacks)
+        if (g == n.group) return n.pack;
+    return 0;
+}
+
+std::wstring PackTools(unsigned pack) {
+    for (const auto& n : kNamedPacks)
+        if (n.pack == pack) return n.tools;
+    return {};
+}
+
+std::wstring LeftOutLine(unsigned packs, unsigned allowed, bool listedOnly) {
+    std::wstring list, groups;
+    for (const auto& n : kNamedPacks) {
         if ((packs & n.pack) || !(allowed & n.pack)) continue;
-        list += (list.empty() ? L"" : L"; ") + std::wstring(n.text);
+        list += (list.empty() ? L"" : L"; ") + std::wstring(listedOnly ? n.group : n.label) + L" (" + n.tools + L")";
+        groups += (groups.empty() ? L"" : L", ") + std::wstring(n.group);
     }
     if (list.empty()) return {};
+    if (listedOnly)
+        return L"\n- More tools exist but aren't listed, to keep requests small: " + list + L". If the task needs one, call more_tools "
+               L"with its group (" + groups + L") and use them in your next answer.";
     return L"\n- More tools exist but aren't listed to save memory: " + list + L". If the task needs one, call it by that exact name "
            L"with the obvious arguments.";
 }

@@ -34,7 +34,10 @@ set(COMMON_SOURCES
     src/Config.cpp
     src/SettingsSchema.cpp
     src/ui/Themes.cpp
+    src/ui/Snow.cpp
     src/engine/Calculator.cpp
+    src/engine/Units.cpp
+    src/engine/Emoji.cpp
     src/engine/ResultGroups.cpp
     src/engine/CurrencyConverter.cpp
     src/engine/WebSearch.cpp
@@ -46,6 +49,7 @@ set(COMMON_SOURCES
     src/engine/RoundLog.cpp
     src/engine/Harness.cpp
     src/engine/WebRead.cpp
+    src/engine/HeadlessBrowser.cpp
     src/engine/WorldTime.cpp
     src/engine/AiActions.cpp
     src/engine/UsageStore.cpp
@@ -74,6 +78,8 @@ set(COMMON_SOURCES
     src/engine/Media.cpp
     src/engine/Timers.cpp
     src/engine/ScreenCapture.cpp
+    src/engine/ScreenBorrow.cpp
+    src/engine/Permissions.cpp
     src/engine/FolderJump.cpp
     src/engine/Ocr.cpp
     src/engine/Snippets.cpp
@@ -97,6 +103,7 @@ set(COMMON_SOURCES
     src/engine/PadHop.cpp
     src/engine/PadLayoutAi.cpp
     src/engine/AppShortcuts.cpp
+    src/engine/AppKnowledge.cpp
     src/engine/PadHaptics.cpp
     src/engine/PadKeyboard.cpp
     src/engine/PadHid.cpp
@@ -120,12 +127,14 @@ set(UI_SOURCES
     src/ui/SnipOverlay.cpp
     src/ui/Renderer.cpp
     src/ui/RendererTour.cpp
+    src/ui/RendererSnow.cpp
     src/ui/Tour.cpp
     src/ui/MainWindow.cpp
     src/ui/SettingsController.cpp
     src/ui/SettingsPages.cpp
     src/ui/PadVisuals.cpp
     src/ui/PadOverlay.cpp
+    src/ui/TaskCard.cpp
     src/ui/DesktopWheel.cpp
     src/ui/Accessibility.cpp
 )
@@ -160,7 +169,7 @@ add_executable(WincastStart WIN32 src/helpers/start_stub.cpp src/res/WincastStar
 target_link_libraries(WincastOcr PRIVATE windowsapp)
 
 # Unit and Regression Test Suite (Console)
-add_executable(wincast_tests tests/test_main.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/Tour.cpp ${COMMON_SOURCES})
+add_executable(wincast_tests tests/test_main.cpp tests/test_permissions.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/Tour.cpp src/ui/PadVisuals.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_tests PRIVATE ${WIN32_LIBS})
 
 # AI evaluation: runs sample requests against the installed Ollama model (needs Ollama running)
@@ -172,8 +181,27 @@ add_executable(wincast_bench tests/ai_bench.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_bench PRIVATE ${WIN32_LIBS})
 
 # Offscreen screenshots of every screen in both themes (checks the look without opening the window)
-add_executable(wincast_snap tests/snap_main.cpp src/ui/Renderer.cpp src/ui/RendererTour.cpp src/ui/Tour.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/PadVisuals.cpp src/ui/PadOverlay.cpp ${COMMON_SOURCES})
+add_executable(wincast_snap tests/snap_main.cpp src/ui/Renderer.cpp src/ui/RendererTour.cpp src/ui/RendererSnow.cpp src/ui/Tour.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/PadVisuals.cpp src/ui/PadOverlay.cpp ${COMMON_SOURCES})
 target_link_libraries(wincast_snap PRIVATE ${WIN32_LIBS} windowscodecs)
+add_executable(wincast_film tests/film_main.cpp src/ui/Renderer.cpp src/ui/RendererTour.cpp src/ui/RendererSnow.cpp src/ui/Tour.cpp src/ui/SettingsController.cpp src/ui/SettingsPages.cpp src/ui/PadVisuals.cpp src/ui/PadOverlay.cpp ${COMMON_SOURCES})
+target_link_libraries(wincast_film PRIVATE ${WIN32_LIBS} windowscodecs)
+
+# Shortcut probe: runs the real shortcut readers on every open app window and checks every built-in shortcut (read-only)
+add_executable(wincast_shortcut_probe tests/shortcut_probe.cpp ${COMMON_SOURCES})
+target_link_libraries(wincast_shortcut_probe PRIVATE ${WIN32_LIBS})
+
+# Background probe: what Chromium, Edge and WebView2 pages do through UI Automation while covered (its own windows only)
+add_executable(wincast_background_probe tests/background_probe.cpp)
+target_link_libraries(wincast_background_probe PRIVATE ${WIN32_LIBS})
+
+# Post-Enter probe (0.9.4): does Enter posted to a window (no real input, no focus change) work? Its own windows only
+add_executable(wincast_postenter_probe tests/postenter_probe.cpp)
+target_link_libraries(wincast_postenter_probe PRIVATE ${WIN32_LIBS})
+
+# App-driving bench: Wincast's real click / type tools (no model) against test windows of its own that imitate hard cases
+# (names in child elements, near-duplicates, scrolled-away rows, lists that change, labelled boxes, covered and drawn windows)
+add_executable(wincast_app_bench tests/app_bench.cpp ${COMMON_SOURCES})
+target_link_libraries(wincast_app_bench PRIVATE ${WIN32_LIBS} uiautomationcore comctl32)
 
 enable_testing()
 add_test(NAME wincast_tests COMMAND wincast_tests)

@@ -38,7 +38,13 @@ struct Observation {
     std::wstring title;              // its title
     Focus focus;
     std::vector<uint8_t> thumb;      // kThumbW x kThumbH grey levels of the work window; empty when it couldn't be captured
+    // The same kind of picture of the text box being typed into (apps that don't show their text, such as WhatsApp,
+    // still show it on screen): empty when there is no box or it couldn't be captured
+    std::vector<uint8_t> box;
 };
+// Whether the two looks differ in a way a check would count (the window in front, its title, the focus, the focused
+// text, part of the picture or of the text box)
+bool LooksChanged(const Observation& before, const Observation& after);
 
 // A picture (top-down BGRA) -> its grey thumbnail (each cell the average of the pixels under it)
 std::vector<uint8_t> Thumb(const uint8_t* bgra, int width, int height);
@@ -57,9 +63,14 @@ struct Effect {
     std::wstring note;         // short, for the chat line ("nothing changed"); empty when it worked
 };
 
+// The focused control shows the typed text (compared loosely: case, line breaks and runs of spaces don't matter)
+bool HasTyped(const Focus& focus, const std::wstring& typed);
+
 Effect AfterClick(const Observation& before, const Observation& after);
 Effect AfterTyping(const Observation& before, const Observation& after, const std::wstring& typed);
-Effect AfterKeys(const Observation& before, const Observation& after, const std::wstring& keys);
+// `emptyBox`: the text box's picture from before the typing that came ahead of these keys (Context::Box), so Enter in an
+// app that hides its text can still be checked: the box looking as it did before the typing = the text went
+Effect AfterKeys(const Observation& before, const Observation& after, const std::wstring& keys, const std::vector<uint8_t>& emptyBox = {});
 
 bool IsEnterKey(const std::wstring& keys);   // "enter", "Return", "ctrl+enter"
 
@@ -81,7 +92,12 @@ std::vector<size_t> Unresolved(const std::vector<Step>& steps);
 bool AdmitsTrouble(const std::wstring& answer);
 // The line shown under the answer for such a step: "⚠ Nothing changed after: Clicked “Send”"
 std::wstring FactLine(const Step& step);
+// A success the answer claims that no step backs: "Sent" with no step that pressed Enter or a Send button, "Playing" with
+// no step that started anything. Says what is missing; empty when the claim is backed, absent, or the answer owns up.
+std::wstring UnbackedClaim(const std::wstring& answer, const std::vector<Step>& steps);
 // The hidden note asking the model to make its answer match the steps (one extra round, only on a mismatch)
-std::wstring SelfCheckNote(const std::vector<Step>& steps, const std::vector<size_t>& unresolved);
+std::wstring SelfCheckNote(const std::vector<Step>& steps, const std::vector<size_t>& unresolved, const std::wstring& claimGap = {});
+// What the user reads instead of an answer the steps don't back (or of one stopped halfway): plain, no claim of success
+std::wstring HonestAnswer(const std::vector<Step>& steps, const std::vector<size_t>& unresolved, const std::wstring& claimGap, bool stopped);
 
 } // namespace Wincast::Engine::StepCheck

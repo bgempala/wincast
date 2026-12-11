@@ -112,6 +112,33 @@ under-declare to get a lower rating (policy 11.11).
 
 **What's new in this version:** First release.
 
+**What's new in 0.9.4** (paste into the submission's release notes; the field takes 1500 characters at most):
+
+> CHRISTMAS THEME
+> - Snow falls and settles on buttons, rows and keys, blows when you type and moves as you go between options. Fairy lights along the top.
+> - On for everyone until 6 January; your own theme comes back on 7 January. Turn it off in Settings > Appearance > Christmas.
+>
+> AN AI THAT LANDS ITS CLICKS, IN ANY APP
+> - Finds the right button or chat by name, never guesses between two, and finds a chat again if the list moved.
+> - Typing stops the moment another app comes to the front.
+> - Answers are checked against what each step showed, so "sent" means sent.
+>
+> ASKS LESS, WAITS LESS
+> - "Always allow this" for opening an app or messaging a person; it asks again when anything is different or riskier. See and revoke them in Settings > AI > Permissions.
+> - Uses the screen only when it must and gives it straight back; some steps run behind your windows.
+> - Faster tasks, and simple requests done without the AI.
+>
+> ONE AI
+> - Writing tools and screen text can act too: "save this to my notes".
+> - A running task is never cut off by opening something else.
+>
+> SEARCH BAR
+> - Units, time zones, and emoji and symbols.
+>
+> FIXES
+> - New installs no longer flash and vanish on first start.
+> - Local AI tasks work on a new install; plain messages instead of technical errors.
+
 **Product features** (up to 20, one line each):
 - Tap the Windows key to search apps, files and settings
 - Maths and currency as you type

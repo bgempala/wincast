@@ -392,9 +392,16 @@ void Collect(const std::wstring& folder, const Filter& filter, bool includeFolde
     for (const auto& sub : subfolders) Collect(sub, filter, includeFolders, readMedia, depth + 1, out, scanned, limit);
 }
 
-void SortEntries(std::vector<Entry>& v) {
-    std::sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) {
-        if (a.folder != b.folder) return a.folder;
+void SortEntries(std::vector<Entry>& v, const std::wstring& by) {
+    std::stable_sort(v.begin(), v.end(), [&](const Entry& a, const Entry& b) {
+        if (by == L"largest" || by == L"smallest") {
+            if (a.folder != b.folder) return !a.folder;   // sizes are about files: folders after them
+            if (a.bytes != b.bytes) return by == L"largest" ? a.bytes > b.bytes : a.bytes < b.bytes;
+        } else if (by == L"newest" || by == L"oldest") {
+            if (a.modified != b.modified) return by == L"newest" ? a.modified > b.modified : a.modified < b.modified;
+        } else if (a.folder != b.folder) {
+            return a.folder;
+        }
         return _wcsicmp(a.path.c_str(), b.path.c_str()) < 0;
     });
 }
@@ -414,7 +421,7 @@ Listing List(const std::wstring& folder, const Filter& filter, size_t maxEntries
         ++out.kindCounts[e.kind];
         if (!e.folder) out.totalBytes += e.bytes;
     }
-    SortEntries(all);
+    SortEntries(all, filter.sortBy);
     if (all.size() > maxEntries) all.resize(maxEntries);
     if (readMedia) {
         for (auto& e : all) {

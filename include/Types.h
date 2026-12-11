@@ -16,7 +16,8 @@ enum class ItemType {
     OllamaPrompt,
     SystemCommand,
     AiChat,          // a saved AI chat (listed under /ai); executionArg = its id
-    ClipboardEntry   // clipboard history ("clip"); id = "clip:<time>", executionArg = the text
+    ClipboardEntry,  // clipboard history ("clip"); id = "clip:<time>", executionArg = the text
+    Emoji            // an emoji or symbol ("emoji heart", ":fire"); executionArg = the character(s), pasted on Enter
 };
 
 enum class WindowSnapType {
@@ -78,11 +79,12 @@ struct SearchResultItem {
     }
 };
 
-// A user-defined global shortcut, e.g. Ctrl+Shift+W -> open WhatsApp.
+// A user-defined global shortcut, e.g. Ctrl+Shift+W -> open WhatsApp. The action is an id from the one action
+// catalogue (engine/Actions.h), the same ids a controller button holds: "app:WhatsApp", "open:https://...",
+// "ai:summarize my clipboard", "volume_up", "macro:m1", "keys:ctrl+b"...
 struct HotkeyBinding {
     std::wstring keys;    // "Ctrl+Shift+W"
-    std::wstring type;    // "open_app", "open_item", "snap_window", "ask_ai" or "search"
-    std::wstring target;  // app name, path / URL, snap position, AI prompt or prefilled query
+    std::wstring action;  // "app:WhatsApp"
     std::wstring label;   // optional display name
 };
 
@@ -115,8 +117,8 @@ struct AppConfig {
     bool ollamaAutoStart = true;         // Launch `ollama serve` when the endpoint is local and down
     bool ollamaGpuOnly = true;           // Offload every layer to the GPU (num_gpu = 999); CPU inference is far too slow
     bool ollamaThink = false;            // Let reasoning models "think" before answering (slower)
-    int ollamaNumCtx = 4096;             // Context window in tokens; chat history is trimmed to fit
-    int ollamaKeepAliveMinutes = 3;      // How long Ollama keeps the model in memory after the last answer (0 = unload at once)
+    int ollamaNumCtx = 8192;             // Context window in tokens; chat history is trimmed to fit. Never under 8K: the tool prompt alone is ~4.5K
+    int ollamaKeepAliveMinutes = 10;     // How long Ollama keeps the model in memory after the last answer (0 = unload at once)
     bool enableAiActions = true;         // Let the AI perform tasks (open apps, snap windows...)
     // "auto": does what you ask and asks first only before serious steps (sending, deleting, anything after it read
     // text you didn't write); "always": every step that changes something waits for your Enter. Reading never asks.
@@ -229,6 +231,14 @@ struct AppConfig {
     std::wstring accentColor = L"auto";            // auto / windows / theme / blue / violet / ... / #RRGGBB
     std::wstring interfaceSize = L"medium";        // small / medium / large / larger: everything scales together
     std::wstring reduceMotion = L"system";         // system / on / off
+    // Christmas (Themes::ApplyChristmasSeason turns it on for the season for people still on Graphite)
+    bool christmasTheme = false;                   // Evergreen while dark, Snowfall while light; the picks above come back when off
+    bool snow = true;                              // flakes fall and settle (only over a Christmas theme)
+    std::wstring snowAmount = L"medium";           // light / medium / heavy
+    bool fairyLights = true;                       // twinkling lights along the top of the window
+    std::wstring afterChristmas = L"switch";       // switch (back on 7 January) / keep
+    int christmasOffered = 0;                      // the last season (its December's year) the theme was offered
+    int christmasEnded = 0;                        // the last season switched back after 6 January
     // Opening Wincast
     std::wstring openOnScreen = L"active";         // active (the app you were in) / mouse / primary
     int freshAfterSeconds = 0;                     // reopening within this keeps the last search; 0 = always fresh, -1 = never
@@ -236,7 +246,11 @@ struct AppConfig {
     // Search
     bool searchApps = true, searchFiles = true, searchCalculator = true, searchCurrency = true;
     bool searchSettingsPages = true, searchSystemCommands = true;
-    bool filesFirst = false;                       // files before apps in the results
+    bool searchEmoji = true;                       // "emoji heart", ":fire", "symbol arrow"
+    // Hyper key: Caps Lock held acts as several modifiers at once, so "Hyper+K" shortcuts can't clash with apps
+    std::wstring hyperKey = L"off";                // off / all (Ctrl+Alt+Shift+Win) / meh (Ctrl+Alt+Shift)
+    std::wstring hyperTap = L"caps_lock";          // Caps Lock pressed alone: caps_lock (toggles it as before) / escape / none
+    bool filesFirst = false;                      // files before apps in the results
     std::vector<std::wstring> fallbackActions = { L"web", L"ai" };   // offered when nothing matches, in order
     bool searchHistory = true;                     // Up arrow in an empty box brings back recent searches
     std::vector<std::wstring> indexExcludes = { L"node_modules", L".git", L"*.tmp" };
@@ -253,7 +267,6 @@ struct AppConfig {
     std::wstring snippetExpand = L"immediately";   // immediately / space (after a space or punctuation)
     // Writing tools
     std::wstring writingEnter = L"replace";        // replace (the selection) / copy
-    std::wstring writingModel;                     // empty = the chat's model
     // Window snapping
     int snapGap = 0;                               // pixels between snapped windows
     int snapEdgeGap = 0;                           // pixels from the screen edge
@@ -272,9 +285,13 @@ struct AppConfig {
     std::vector<std::wstring> aiBlocked;           // apps (exe) and sites (domain) the AI never touches
     std::wstring aiStepDetail = L"detailed";       // detailed / summary
     bool aiNotifyDone = true;                      // a notification when a task finishes while Wincast is hidden
+    bool aiBackground = true;                      // clicks and filled-in boxes go into apps behind the user's windows (UI Automation)
+    bool aiProgressCard = true;                    // the task card in the corner while the AI works with Wincast hidden
     bool aiWeb = true;                             // the AI may search the web and read pages (look_up, read_page)
-    bool aiPlanner = true;                         // a local model gets a short plan from Gemini first (needs a Gemini key)
+    bool aiPlanner = true;                         // the helper AI writes a short plan for longer tasks first (needs a helper AI apart from the chat's)
+    std::wstring aiHelper;                         // the helper AI (planner, controller layouts): "" = the chat's own AI; "provider" or "provider:model"
     bool geminiNative = true;                      // talk to Gemini through its own API instead of its OpenAI-compatible one
+    std::wstring geminiThinking = L"low";          // Gemini's thinking level: low / medium / high, or auto (the model's own default)
 };
 
 } // namespace Wincast

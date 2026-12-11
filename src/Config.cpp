@@ -6,6 +6,7 @@
 #include "Version.h"
 #include "engine/AiTools.h"
 #include "engine/Actions.h"
+#include "engine/SecretStore.h"
 #include "engine/Wheel.h"
 #include <algorithm>
 #include <fstream>
@@ -90,6 +91,8 @@ bool ConfigManager::Load() {
     flag("ollama_gpu_only", m_config.ollamaGpuOnly);
     flag("ollama_think", m_config.ollamaThink);
     num("ollama_num_ctx", m_config.ollamaNumCtx);
+    // 4K was the default before 0.9.4 and is saved in old configs, but Wincast's tool prompt alone is ~4.5K tokens
+    if (m_config.ollamaNumCtx < 8192) m_config.ollamaNumCtx = 8192;
     num("ollama_keep_alive_minutes", m_config.ollamaKeepAliveMinutes);
     flag("ai_actions", m_config.enableAiActions);
     if (root.contains("ai_permission")) {
@@ -102,6 +105,8 @@ bool ConfigManager::Load() {
     flag("ai_command_line", m_config.aiCommandLine);
     flag("welcome_done", m_config.welcomeDone);
     str("last_version", m_config.lastVersion);
+    num("christmas_offered", m_config.christmasOffered);   // Themes::ApplyChristmasSeason's memory
+    num("christmas_ended", m_config.christmasEnded);
     Engine::Ai::Tools::SetCommandLineEnabled(m_config.aiCommandLine);
     if (root.contains("ai_folders") && root["ai_folders"].is_array()) {
         m_config.aiFolders.clear();
@@ -244,10 +249,12 @@ bool ConfigManager::Load() {
             const auto& item = root["hotkeys"][i];
             HotkeyBinding b;
             b.keys = Util::ToWide(item["keys"].as_string());
-            b.type = Util::ToWide(item["type"].as_string());
-            b.target = Util::ToWide(item["target"].as_string());
+            b.action = Util::ToWide(item["action"].as_string());
+            // saved by an older Wincast: a type and a target, converted to the action they meant
+            if (b.action.empty())
+                b.action = Engine::Actions::FromLegacyBinding(Util::ToWide(item["type"].as_string()), Util::ToWide(item["target"].as_string()));
             b.label = Util::ToWide(item["label"].as_string());
-            if (!b.keys.empty() && !b.type.empty()) m_config.hotkeys.push_back(std::move(b));
+            if (!b.keys.empty() && !b.action.empty()) m_config.hotkeys.push_back(std::move(b));
         }
     }
 
@@ -266,6 +273,10 @@ bool ConfigManager::Load() {
     }
 
     Schema::Load(root, m_config);
+
+    // 0.9.4: "Plan with Gemini" (a local chat only) became the helper AI. Whoever had it working keeps Gemini writing plans.
+    if (!root.contains("ai_helper") && m_config.aiPlanner && m_config.aiProvider == L"ollama" && !Engine::SecretStore::GetKey(L"gemini").empty())
+        m_config.aiHelper = L"gemini";
 
     // Keep hand-edited values sane
     m_config.windowWidth = std::clamp(m_config.windowWidth, 480, 1600);
@@ -314,6 +325,8 @@ bool ConfigManager::Save() {
     root["ai_command_line"] = m_config.aiCommandLine;
     root["welcome_done"] = m_config.welcomeDone;
     root["last_version"] = Util::ToUtf8(m_config.lastVersion);
+    root["christmas_offered"] = m_config.christmasOffered;
+    root["christmas_ended"] = m_config.christmasEnded;
     {
         Util::JsonValue::ArrayType aiFolders;
         for (const auto& f : m_config.aiFolders) aiFolders.emplace_back(Util::ToUtf8(f));
@@ -425,8 +438,7 @@ bool ConfigManager::Save() {
     for (const auto& b : m_config.hotkeys) {
         Util::JsonValue::ObjectType o;
         o["keys"] = Util::ToUtf8(b.keys);
-        o["type"] = Util::ToUtf8(b.type);
-        o["target"] = Util::ToUtf8(b.target);
+        o["action"] = Util::ToUtf8(b.action);
         o["label"] = Util::ToUtf8(b.label);
         hotkeysArr.emplace_back(o);
     }

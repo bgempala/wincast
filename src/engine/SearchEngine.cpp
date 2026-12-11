@@ -6,6 +6,8 @@
 #include "engine/Automation.h"
 #include <map>
 #include "engine/CurrencyConverter.h"
+#include "engine/Emoji.h"
+#include "engine/WorldTime.h"
 #include "engine/WebSearch.h"
 #include "engine/WindowManager.h"
 #include "engine/AppScanner.h"
@@ -81,14 +83,15 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
         item.score = 2000;
         results.push_back(std::move(item));
 
-        // Saved conversations in three sections (chats and projects, screen text, writing tools): the latest of each for
-        // "/ai", the ones mentioning the words typed after it otherwise
-        for (const auto& chat : ChatStore::Grouped(ChatStore::List(), prompt, prompt.empty() ? 5 : 4)) {
+        // Saved conversations, one list newest first (screen text and writing tools sessions are chats like any other: the
+        // kind is named in the subtitle): the latest for "/ai", the ones mentioning the words typed after it otherwise
+        for (const auto& chat : ChatStore::Match(ChatStore::List(), prompt, prompt.empty() ? 12 : 10)) {
             SearchResultItem c;
             c.id = L"chat:" + chat.id;
             c.type = ItemType::AiChat;
             c.title = chat.title;
-            c.subtitle = ChatStore::FormatWhen(chat.updatedMs) + L" · " + std::to_wstring(chat.messages) +
+            c.subtitle = (chat.kind == L"chat" ? std::wstring() : ChatStore::SectionName(chat.kind) + L" · ") +
+                         ChatStore::FormatWhen(chat.updatedMs) + L" · " + std::to_wstring(chat.messages) +
                          (chat.messages == 1 ? L" message" : L" messages");
             c.accessory = chat.kind == L"writing" ? L"Writing" : chat.kind == L"screen" ? L"Screen" : L"Chat";
             c.section = ChatStore::SectionName(chat.kind);
@@ -130,6 +133,39 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
                 item.accessory = L"Clipboard";
                 item.iconGlyph = L"📋";
                 item.score = 1500;
+                results.push_back(std::move(item));
+            }
+            return results;
+        }
+    }
+
+    // 1a'. Emoji and symbols: "emoji heart", "emoji" (popular ones), ":fire", "symbol arrow"
+    {
+        std::wstring words;
+        Emoji::Kind kind = Emoji::Kind::Emoji;
+        if (config.searchEmoji && Emoji::IsQuery(q, &words, &kind)) {
+            results.clear();
+            int rank = 0;
+            for (auto& m : Emoji::Search(words, kind, 48)) {
+                SearchResultItem item;
+                item.id = L"emoji:" + m.text;
+                item.type = ItemType::Emoji;
+                item.title = m.name.empty() ? m.text : m.name;
+                item.accessory = m.symbol ? L"Symbol" : L"Emoji";
+                item.iconGlyph = m.text;
+                item.executionArg = m.text;
+                item.score = 1400 - rank++;
+                results.push_back(std::move(item));
+            }
+            if (results.empty()) {
+                SearchResultItem item;
+                item.id = L"emoji_none";
+                item.type = ItemType::SystemCommand;
+                item.title = L"No emoji or symbol matches “" + words + L"”";
+                item.subtitle = L"Try another word: emoji heart, emoji lol, symbol arrow, :fire";
+                item.accessory = L"Emoji";
+                item.iconGlyph = L"🔎";
+                item.score = 1400;
                 results.push_back(std::move(item));
             }
             return results;
@@ -225,6 +261,22 @@ std::vector<SearchResultItem> SearchEngine::Query(std::wstring_view searchText) 
         item.accessory = L"Calculation";
         item.iconGlyph = L"🧮";
         item.executionArg = calc->displayValue;
+        item.score = 1100;
+        seenIds.insert(item.id);
+        results.push_back(std::move(item));
+    }
+
+    // 3b. Time zones ("time in tokyo", "5pm london in new york"), from Windows' own zone data
+    if (config.searchCalculator)
+    if (auto time = WorldTime::AnswerQuery(q)) {
+        SearchResultItem item;
+        item.id = L"time_result";
+        item.type = ItemType::MathResult;   // Enter copies the time
+        item.title = time->title;
+        item.subtitle = time->subtitle;
+        item.accessory = L"Time";
+        item.iconGlyph = L"🕒";
+        item.executionArg = time->copy;
         item.score = 1100;
         seenIds.insert(item.id);
         results.push_back(std::move(item));

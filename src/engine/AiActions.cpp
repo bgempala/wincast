@@ -694,6 +694,12 @@ int ApprovalAnswer(const std::wstring& userText) {
     static const std::set<std::wstring> no = {
         L"n", L"no", L"nope", L"nah", L"no thanks", L"no thank you", L"cancel", L"stop", L"don't", L"dont", L"do not", L"don't do it",
         L"dont do it", L"skip", L"skip it", L"never mind", L"nevermind", L"no don't", L"no dont", L"wait", L"hold on", L"not now", L"nahi" };
+    // "Always allow this": yes, and remember it (only offered where a remembered OK can cover the step)
+    static const std::set<std::wstring> always = {
+        L"always", L"always allow", L"always allow this", L"allow always", L"yes always", L"always yes", L"ok always", L"always ok",
+        L"don't ask again", L"dont ask again", L"yes don't ask again", L"yes dont ask again", L"remember", L"remember this",
+        L"yes remember", L"yes and remember", L"always do it", L"always send" };
+    if (always.count(t)) return 2;
     if (yes.count(t)) return 1;
     if (no.count(t)) return -1;
     return 0;

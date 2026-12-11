@@ -2,6 +2,52 @@
 
 All notable changes to Wincast. Versions follow the Microsoft Store releases.
 
+## 0.9.4 — 11 Dec 2026
+
+A Christmas theme with real falling snow, an AI that lands its clicks in any app and asks you less, and one AI everywhere.
+
+### Christmas theme
+- **Snow that reacts to you.** Flakes fall and settle on the search bar, rows, buttons, switches and keys. Typing blows a gust from the caret, Backspace blows it back, the snow rides along as you move between options, a key you press shakes off its snow, and the mouse pushes flakes and brushes snow away. Fairy lights twinkle along the top of the window.
+- **Evergreen** (pine and cranberry) while Wincast is dark, **Snowfall** (white and deep red) while it's light.
+- **On for everyone from 1 December to 6 January.** Your own theme is kept, and comes back on 7 January, or as soon as you turn Christmas off. Choose "Keep" under After Christmas to stay festive.
+- **Turn it off, or tune it,** in Settings › Appearance › Christmas: snow on or off, how much snow, fairy lights.
+- **Light on your PC:** about 1.5 ms of drawing per frame, nothing while Wincast is hidden, and the snow holds still with Reduce motion, on battery saver and while a full-screen app or presentation runs.
+
+### The AI lands its clicks, in any app
+- **The right control, or none.** Buttons and chat rows are matched by name with a ranking, and when two fit equally well the AI is told both names instead of clicking a guess. Chat rows without a name are recognised by their texts.
+- **Lists that moved are handled.** If a chat list reorders between looking and clicking, Wincast finds the same row again instead of clicking whatever is there now, and checks the row once more just before acting.
+- **Aimed clicks:** the mouse aims at the part of a control that is actually showing, scaled for your display, and clicking text on screen never takes the first of several matches.
+- **Typing stops the moment another app comes to the front,** checked before every piece of text and every shortcut, so keys never land in the wrong window.
+- On Wincast's own test windows it now gets every step right (49 of 49; before these changes, 24 of 43), with no wrong clicks and steps more than twice as fast.
+
+### Asks less, waits less
+- **Remembered OKs.** For opening an app or messaging a person in a chat app, choose **Always allow this** (Ctrl+Enter). Wincast asks again whenever anything differs or is riskier: another person or app, a person your request doesn't name, text that isn't your own words, something pasted, a link, money, a file, a much longer message, or an OK older than 90 days. See and revoke them in Settings › AI › Permissions.
+- **"Text myself" works:** your own chat is recognised by what the app shows ("(You)", "Saved Messages").
+- **The screen is borrowed only when needed:** steps that need the keyboard or mouse wait for a short pause in your typing and give the screen back after each group of steps. Clicks and filled-in boxes can run in apps behind your windows (Settings › AI › Work in the background), and a card in the corner shows the progress, with Take over and Stop.
+- **Answers that match the steps:** once the AI has acted, its answer is checked against what each step showed before you see it, so "sent" means sent.
+- **Faster:** fewer model rounds per task, checks that move on as soon as the app is ready instead of fixed waits, and simple requests (sums, units, timers, volume, "open Spotify") done at once without the AI.
+
+### One AI
+- **Writing tools and screen text are chats with the main AI.** Ask for "shorter" or "in French" and it rewrites; ask it to "save this to my notes" or "send it to Priya" and it acts, in the same chat.
+- **A running chat is never cut off.** Opening writing tools, screen text or an AI shortcut while a task runs asks "Still working on this. Start it instead?"; search, the clipboard and Settings open over it and leave it working.
+- One AI page in Settings, one Helper AI setting, and one list of saved chats and projects.
+- Controller buttons, wheel slices and your own shortcuts share one list of actions, and the AI can press numpad keys.
+- Web pages that only show their text with scripts are read in a private copy of your installed Edge or Chrome (its own empty profile, closed after two idle minutes).
+
+### Search bar
+- **Units:** "10 km in mi", "72f to c", "60 mph to km/h", "how many cm in 5 ft?".
+- **Time zones:** "time in Tokyo", "5pm London in New York".
+- **Emoji and symbols:** "emoji party" or "emoji thumbs up", then Enter pastes it where you were typing.
+- **Hyper key** (Settings › Shortcuts): Caps Lock as Ctrl+Alt+Shift+Win for your own shortcuts.
+
+### Fixes
+- New installs: Wincast no longer flashes and vanishes the first time it's opened from Start or the Store.
+- Local AI (Ollama): its memory is now at least 8K tokens, so tasks no longer fail on a new install, and a chat that grows too long says so plainly, with what to do.
+- The welcome says "Ollama is installed on this PC" when it is, instead of "isn't installed" while it simply wasn't running yet.
+- Weather and news lookups check a second search engine when the first one's results miss part of the question (a city could come back as another).
+- In big folders the AI sorts by size or date across the whole folder, so "the biggest file" is really the biggest.
+- The chat's footer hints make room instead of cutting the status short.
+
 ## 0.9.3 — 29 Nov 2026
 
 A more dependable AI: it says what really happened, works inside apps more carefully, and keeps going when you hide Wincast.

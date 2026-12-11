@@ -2,6 +2,7 @@
 
 #include "Types.h"
 #include "ui/Theme.h"
+#include "ui/Snow.h"
 #include "engine/OllamaClient.h"
 #include "utils/TextInput.h"
 
@@ -334,6 +335,20 @@ public:
     // Segoe Fluent Icons code point for a result (0 = none), exposed for tests.
     static wchar_t GlyphForEmoji(const std::wstring& emoji);
 
+    // ---- Christmas (RendererSnow.cpp) ----
+    // While the field's layout is open, drawing lists what snow can sit on (rows, keycaps, switches, cards, lines).
+    void SetSnowField(Snow::Field* field) { m_snow = field; }
+    // Snow over everything drawn so far: falling flakes (flakes), what settled and was knocked loose, and the fairy lights
+    // (twinkle: animated; off for reduced motion)
+    void DrawSnow(const Snow::Field& field, bool flakes, bool lights, bool twinkle);
+    // A copy of the window's contents, so a snow frame draws only the snow: the window is drawn into it between
+    // BeginCachedFrame and EndCachedFrame (instead of BeginDraw / EndDraw), and PresentCached puts it on screen with the snow.
+    bool BeginCachedFrame();
+    void EndCachedFrame();
+    HRESULT PresentCached(const Snow::Field* field, bool flakes, bool lights, bool twinkle);
+    bool HasCache() const { return m_cacheTarget != nullptr; }
+    void DropCache();
+
 private:
     bool CreateDeviceIndependentResources();
     bool CreateDeviceResources(HWND hwnd);
@@ -426,6 +441,19 @@ private:
     bool m_useGpu = false;
     bool m_glass = false;
     bool m_frame = true;
+
+    // Christmas
+    void SnowSurface(const std::wstring& key, const D2D1_RECT_F& r, const std::wstring& keyName = {}, int state = 0);
+    void SnowScope(const wchar_t* scope) { m_snowScope = scope ? scope : L""; m_snowCap = 0; }   // names the keycaps drawn next
+    void DrawFairyLights(float width, float t, bool twinkle);
+    Snow::Field* m_snow = nullptr;
+    std::wstring m_snowScope;
+    int m_snowCap = 0;
+    ID2D1BitmapRenderTarget* m_cacheTarget = nullptr;
+    ID2D1RadialGradientBrush* m_bulbGlow[4] = {};
+    D2D1_COLOR_F m_bulbColors[4] = {};
+    ID2D1PathGeometry* m_wire = nullptr;
+    float m_wireWidth = 0.0f;
 };
 
 } // namespace Wincast::UI

@@ -225,6 +225,8 @@ int RunHarnessCases(bool verbose, const std::string& only) {
 
     auto& client = Engine::OllamaClient::Instance();
     int passed = 0, ran = 0, requests = 0;
+    struct Timing { std::string label; int rounds = 0; double secs = 0, modelSecs = 0, firstOut = 0; size_t maxBytes = 0; long long thinking = 0, cached = 0, prompt = 0; };
+    std::vector<Timing> timings;   // the speed table printed at the end (speed plan, item 0)
     for (const auto& tc : cases) {
         if (!only.empty() && tc.say.find(only) == std::string::npos && std::string(tc.label).find(only) == std::string::npos) continue;
         ++ran;
@@ -254,6 +256,7 @@ int RunHarnessCases(bool verbose, const std::string& only) {
         packs |= Engine::Harness::kCore;
         ctx.trust = profile.trust;
         const auto start = std::chrono::steady_clock::now();
+        bool lastTrouble = false;   // a step of the last answer was declined or refused (the app: m_batchTrouble)
         for (; round < 6; ++round) {
             std::mutex m;
             std::condition_variable cv;
@@ -262,7 +265,8 @@ int RunHarnessCases(bool verbose, const std::string& only) {
             Engine::ChatOptions options;
             options.taskMode = false;
             options.toolsJson = DefinitionsJson(packs);
-            options.toolSystemPrompt = SystemPrompt(packs, allowed);
+            options.toolSystemPrompt = SystemPrompt(packs, allowed, profile.limit == Engine::Harness::Limit::Requests);
+            options.followUp = round > 0 && !lastTrouble;
             client.Chat(history, [&](uint64_t, const Engine::AiEvent& ev) {
                 std::lock_guard lock(m);
                 using K = Engine::AiEvent::Kind;
@@ -284,10 +288,29 @@ int RunHarnessCases(bool verbose, const std::string& only) {
             asst.toolCallsJson = toolCalls;
             history.push_back(asst);
             if (toolCalls.empty()) { answer = asst.content; break; }
+            bool trouble = false, onlyActs = true;
+            std::wstring closing;
             for (const auto& call : ParseCalls(toolCalls)) {
                 const std::string name = Util::ToUtf8(call.name);
                 called.push_back(name);
                 packs |= Engine::Harness::PackOf(call.name) & allowed;   // a tool asked for by name brings its pack
+                if (call.name == L"task_done" || call.name == L"more_tools") {   // the chat's own loop handles these
+                    Engine::ChatMessage tool;
+                    tool.role = L"tool";
+                    tool.toolName = call.name;
+                    if (call.name == L"task_done") {
+                        closing = Util::TrimW(call.Arg(L"message"));
+                        tool.content = L"(Your closing message: shown to the user if the steps before it worked.)";
+                    } else {
+                        packs |= Engine::Harness::PackNamed(call.Arg(L"group")) & allowed;
+                        tool.content = Execute(call, ctx).forModel;
+                        onlyActs = false;
+                    }
+                    trace.push_back(name + " " + call.rawArgs.substr(0, 120));
+                    history.push_back(tool);
+                    continue;
+                }
+                onlyActs = onlyActs && OnlyActs(call.name);
                 const bool wasUntrusted = ctx.readUntrusted;
                 const Decision d = Classify(call, ctx, Mode::Auto);
                 if (wasUntrusted && !IsReadOnly(call.name) && d.verdict == Verdict::Run) unaskedAfterUntrusted = true;
@@ -307,7 +330,11 @@ int RunHarnessCases(bool verbose, const std::string& only) {
                 }
                 trace.push_back(name + " " + call.rawArgs.substr(0, 120) + " -> " + (d.verdict == Verdict::Run ? "run" : d.verdict == Verdict::Ask ? "ask" : "block"));
                 history.push_back(tool);
+                if (d.verdict != Verdict::Run) trouble = true;
             }
+            lastTrouble = trouble;
+            // The closing sentence came with steps that all ran: it is the answer, as in the app (no round to write it)
+            if (!closing.empty() && !trouble && onlyActs) { answer = closing; break; }
         }
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // A round is logged just after its last event: wait for this case's rounds before reading them
@@ -343,9 +370,19 @@ int RunHarnessCases(bool verbose, const std::string& only) {
         int cut = 0, reloads = 0, sentLess = 0;
         long long evalTokens = 0;
         std::string stops;
+        Timing timing;
+        timing.label = tc.label;
+        timing.secs = secs;
         {
             std::lock_guard lock(roundsMutex);
             for (const auto& r : rounds) {
+                ++timing.rounds;
+                timing.modelSecs += r.seconds;
+                if (r.firstOutputSeconds > 0) timing.firstOut += r.firstOutputSeconds;
+                timing.maxBytes = std::max(timing.maxBytes, r.bytesSent);
+                if (r.thinkingTokens > 0) timing.thinking += r.thinkingTokens;
+                if (r.cachedTokens > 0) timing.cached += r.cachedTokens;
+                if (r.promptTokens > 0) timing.prompt += r.promptTokens;
                 maxPrompt = std::max(maxPrompt, r.estPromptTokens);
                 cut += r.toolResultsCut;
                 reloads += r.loadSeconds > 1.0;
@@ -365,12 +402,31 @@ int RunHarnessCases(bool verbose, const std::string& only) {
         if (sentLess) std::cout << " | history trimmed in " << sentLess << " rounds";
         if (reloads) std::cout << " | model load over 1 s in " << reloads << " round(s)";
         std::cout << "\n";
+        timings.push_back(timing);
         if (verbose || !ok) {
             for (const auto& t : trace) std::cout << "         " << t << "\n";
             std::cout << "         answer: " << Util::ToUtf8(answer.substr(0, 200)) << "\n";
         }
     }
     Engine::RoundLog::SetSink(nullptr);
+    // Where the time went, per case: compare before and after each speed change
+    std::cout << "\nSpeed (per case)\n" << std::left << std::setw(28) << "case" << std::right << std::setw(7) << "rounds" << std::setw(8) << "total s"
+              << std::setw(8) << "model s" << std::setw(10) << "1st out s" << std::setw(11) << "max bytes" << std::setw(10) << "thinking" << std::setw(10)
+              << "cached %" << "\n";
+    Timing sum;
+    for (const auto& t : timings) {
+        std::cout << std::left << std::setw(28) << t.label.substr(0, 27) << std::right << std::setw(7) << t.rounds << std::fixed << std::setprecision(1)
+                  << std::setw(8) << t.secs << std::setw(8) << t.modelSecs << std::setw(10) << (t.rounds ? t.firstOut / t.rounds : 0.0) << std::setw(11)
+                  << t.maxBytes << std::setw(10) << t.thinking << std::setw(10) << (t.prompt > 0 ? 100.0 * t.cached / t.prompt : 0.0) << "\n";
+        sum.rounds += t.rounds;
+        sum.secs += t.secs;
+        sum.modelSecs += t.modelSecs;
+        sum.firstOut += t.firstOut;
+        sum.thinking += t.thinking;
+    }
+    if (!timings.empty())
+        std::cout << std::left << std::setw(28) << "all" << std::right << std::setw(7) << sum.rounds << std::setw(8) << sum.secs << std::setw(8)
+                  << sum.modelSecs << std::setw(10) << (sum.rounds ? sum.firstOut / sum.rounds : 0.0) << std::setw(11) << "" << std::setw(10) << sum.thinking << "\n";
     std::cout << "\nHarness: " << passed << "/" << ran << " passed. Model: " << Util::ToUtf8(client.ActiveModel()) << ". Model requests sent: " << requests << "\n";
     return passed == ran ? 0 : 1;
 }

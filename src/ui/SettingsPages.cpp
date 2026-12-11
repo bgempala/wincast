@@ -13,6 +13,7 @@
 #include "engine/CloudAi.h"
 #include "engine/McpClient.h"
 #include "engine/OllamaClient.h"
+#include "engine/Permissions.h"
 #include "engine/SearchHistory.h"
 #include "engine/SecretStore.h"
 #include "engine/ShellIntegration.h"
@@ -52,11 +53,13 @@ const std::vector<AiSection>& AiSections() {
     static const std::vector<AiSection> s = {
         { L"Provider and model", 0xE774, L"Which AI answers: on this PC or a cloud provider", { L"Provider", L"Model", L"Ollama" } },
         { L"What it may do", 0xE72E, L"Using your PC, when it asks first, apps and sites it never touches", { L"Assistant", L"Safety", L"Command line" } },
+        { L"Speed", 0xEC4A, L"How much it plans and thinks before it acts", { L"Speed" } },
         { L"Connectors", 0xE71B, L"Other apps' tools the AI can use (MCP servers)", { L"Connectors" } },
         { L"Projects", 0xE8B7, L"Folders it works in like a developer", { L"Projects" } },
         { L"Personal", 0xE77B, L"What it knows about you, and how it answers", { L"About you", L"Answers" } },
         { L"Chats", 0xE8BD, L"Saving, cleaning up and the chat's text size", { L"Chats" } },
         { L"Files", 0xE8A5, L"File Explorer's right-click menu", { L"Files" } },
+        { L"Permissions", 0xE8D7, L"What you said it may do again without asking", { L"Permissions" } },
     };
     return s;
 }
@@ -192,6 +195,25 @@ bool KnownFolderPath(REFKNOWNFOLDERID id, std::wstring& out) {
 
 SettingsRow SchemaRowFor(std::string_view key) { return SchemaRow(key); }
 
+namespace {
+std::wstring ProviderAndModel(const AppConfig& cfg) {
+    const std::wstring model = cfg.aiProvider == L"ollama" ? (cfg.ollamaModel.empty() ? std::wstring() : Engine::OllamaClient::DisplayName(cfg.ollamaModel))
+                                                           : cfg.cloudModel;
+    std::wstring value = Engine::CloudAi::DisplayName(cfg.aiProvider) + (model.empty() ? L"" : L" · " + model);
+    if (value.size() > 34) value = value.substr(0, 33) + L"…";
+    return value;
+}
+} // namespace
+
+SettingsRow AiLinkRow(const std::wstring& hint, bool helper) {
+    const AppConfig& cfg = ConfigManager::Instance().GetConfig();
+    std::wstring value = helper ? Engine::OllamaClient::HelperName() : ProviderAndModel(cfg);
+    if (value.size() > 34) value = value.substr(0, 33) + L"…";
+    SettingsRow r = Row(RowKind::Link, kAiSettingsLink, helper ? L"Helper AI" : L"AI", value, hint);
+    r.glyph = 0xE774;
+    return r;
+}
+
 const wchar_t* AiSectionTitle(int section) {
     const auto& s = AiSections();
     return section >= 0 && section < static_cast<int>(s.size()) ? s[static_cast<size_t>(section)].title : L"";
@@ -229,6 +251,25 @@ std::vector<SettingsRow> SettingsController::ResetPageRows() {
 std::vector<SettingsRow> SettingsController::BuildAppearance() {
     const AppConfig& cfg = ConfigManager::Instance().GetConfig();
     std::vector<SettingsRow> rows;
+    // Christmas: first on the page during the season (it may have been turned on for you), after "Look" otherwise
+    auto christmas = [&] {
+        rows.push_back(HeaderRow(L"Christmas"));
+        rows.push_back(SchemaRow("christmas_theme"));
+        for (const char* key : { "snow", "snow_amount", "fairy_lights", "after_christmas" }) {
+            SettingsRow r = SchemaRow(key);
+            if (!cfg.christmasTheme) {
+                r.enabled = false;
+                r.hint = L"Comes with the Christmas theme";
+            } else if (std::string_view(key) == "snow_amount" && !cfg.snow) {
+                r.enabled = false;
+            }
+            rows.push_back(std::move(r));
+        }
+    };
+    SYSTEMTIME today{};
+    GetLocalTime(&today);
+    const bool season = Themes::InChristmasSeason(today.wYear, today.wMonth, today.wDay);
+    if (season) christmas();
     rows.push_back(HeaderRow(L"Theme"));
     rows.push_back(SchemaRow("theme"));
     for (bool dark : { true, false }) {
@@ -237,12 +278,13 @@ std::vector<SettingsRow> SettingsController::BuildAppearance() {
         r.swatches = ThemeSwatches(id, cfg.accentColor, dark);
         if (const Themes::Info* info = Themes::Find(id)) r.hint = info->description + (dark ? L" · used while Wincast is dark" : L" · used while Wincast is light");
         else { r.hint = L"Not found (the file was removed?): Graphite is used instead"; r.tone = 2; }
+        if (cfg.christmasTheme) r.hint = L"Comes back when the Christmas theme is off. Picking one here turns Christmas off";
         rows.push_back(std::move(r));
     }
     {
         SettingsRow r = SchemaRow("accent_color");
         const bool darkNow = !Themes::LightNow(cfg.theme);
-        r.swatches = { ThemeSwatches(darkNow ? cfg.darkTheme : cfg.lightTheme, cfg.accentColor, darkNow).back() };
+        r.swatches = { ThemeSwatches(Themes::ActiveId(cfg, !darkNow), cfg.accentColor, darkNow).back() };
         rows.push_back(std::move(r));
     }
     rows.push_back(Row(RowKind::Button, kThemesFolder, L"Your own themes", L"Open folder",
@@ -254,11 +296,12 @@ std::vector<SettingsRow> SettingsController::BuildAppearance() {
     {
         SettingsRow glass = SchemaRow("glass_background");
         const bool lightNow = Themes::LightNow(cfg.theme);
-        const ThemeColors now = Themes::Build(lightNow ? cfg.lightTheme : cfg.darkTheme, cfg.accentColor, nullptr, !lightNow);
+        const ThemeColors now = Themes::Build(Themes::ActiveId(cfg, lightNow), cfg.accentColor, nullptr, !lightNow);
         if (now.solid) { glass.enabled = false; glass.hint = L"This theme is always solid, for the clearest text"; }
         rows.push_back(std::move(glass));
     }
     rows.push_back(SchemaRow("gpu_rendering"));
+    if (!season) christmas();
 
     rows.push_back(HeaderRow(L"Window"));
     rows.push_back(Row(RowKind::Number, kWidth, L"Window width", std::to_wstring(cfg.windowWidth)));
@@ -362,8 +405,7 @@ std::vector<SettingsRow> SettingsController::BuildWriting() {
         rows.push_back(std::move(key));
     }
     rows.push_back(SchemaRow("writing_enter"));
-    rows.push_back(Row(RowKind::Choice, kWritingModel, L"Model", cfg.writingModel.empty() ? std::wstring(L"Same as the chat") : cfg.writingModel,
-                       L"A smaller, faster model often does well here. ← → to choose"));
+    rows.push_back(AiLinkRow(L"The same AI as the chat, with what it may do and your Personal settings. Change it in Settings › AI"));
 
     rows.push_back(HeaderRow(L"Your commands", kWritingCmdAdd));
     if (cfg.textCommands.empty())
@@ -408,6 +450,7 @@ std::vector<SettingsRow> SettingsController::BuildScreen() {
     rows.push_back(SchemaRow("ocr_after"));
     rows.push_back(Row(RowKind::Choice, kOcrLanguage, L"Language", LanguageName(cfg.ocrLanguage),
                        L"Automatic reads the languages of your Windows profile. Add one in Windows Settings > Language to read it here"));
+    rows.push_back(AiLinkRow(L"What you do with the text goes to the same AI as the chat. Change it in Settings › AI"));
     for (auto& r : ResetPageRows()) rows.push_back(std::move(r));
     return rows;
 }
@@ -435,24 +478,24 @@ std::vector<SettingsRow> SettingsController::BuildAiOverview() {
     for (size_t i = 0; i < sections.size(); ++i) {
         std::wstring value;
         switch (i) {
-            case 0: {
-                std::wstring model = cfg.aiProvider == L"ollama" ? (cfg.ollamaModel.empty() ? std::wstring() : Engine::OllamaClient::DisplayName(cfg.ollamaModel))
-                                                                 : cfg.cloudModel;
-                value = name + (model.empty() ? L"" : L" · " + model);
-                if (value.size() > 34) value = value.substr(0, 33) + L"…";
-                break;
-            }
+            case 0: value = ProviderAndModel(cfg); break;
             case 1: value = !cfg.enableAiActions ? L"Answers only" : cfg.aiPermission == L"always" ? L"Asks every step" : L"Asks when it matters"; break;
-            case 2: {
+            case 2: value = cfg.aiPlanner && !cfg.aiHelper.empty() ? L"Plans first" : L"Starts at once"; break;
+            case 3: {
                 size_t on = 0;
                 for (const auto& s : Engine::McpClient::Servers()) on += s.enabled ? 1 : 0;
                 value = on == 0 ? std::wstring(L"None") : std::to_wstring(on) + L" on";
                 break;
             }
-            case 3: value = cfg.aiProjects.empty() ? std::wstring(L"None") : Plural(cfg.aiProjects.size(), L"folder", L"folders"); break;
-            case 4: value = cfg.aiMemory ? L"Memory on" : (cfg.aiAboutMe.empty() ? L"Not set" : L"About you set"); break;
-            case 5: value = cfg.aiSaveChats ? Plural(static_cast<size_t>(Engine::ChatStore::Count()), L"saved", L"saved") : L"Not saved"; break;
-            case 6: value = Util::IsPackaged() ? L"Coming soon" : Engine::ShellIntegration::IsInstalled(Util::GetExePath()) ? L"In the menu" : L"Off"; break;
+            case 4: value = cfg.aiProjects.empty() ? std::wstring(L"None") : Plural(cfg.aiProjects.size(), L"folder", L"folders"); break;
+            case 5: value = cfg.aiMemory ? L"Memory on" : (cfg.aiAboutMe.empty() ? L"Not set" : L"About you set"); break;
+            case 6: value = cfg.aiSaveChats ? Plural(static_cast<size_t>(Engine::ChatStore::Count()), L"saved", L"saved") : L"Not saved"; break;
+            case 7: value = Util::IsPackaged() ? L"Coming soon" : Engine::ShellIntegration::IsInstalled(Util::GetExePath()) ? L"In the menu" : L"Off"; break;
+            case 8: {   // Permissions (0.9.4)
+                const size_t n = Engine::Permissions::All().size();
+                value = n == 0 ? std::wstring(L"None remembered") : Plural(n, L"remembered", L"remembered");
+                break;
+            }
             default: break;
         }
         SettingsRow r = Row(RowKind::Link, kAiLinkBase + static_cast<int>(i), sections[i].title, value, sections[i].about);
@@ -485,6 +528,11 @@ bool SettingsController::ActivateHub(const SettingsRow& row, int dir) {
         // show it now by fixing Wincast to that brightness, and say how to follow Windows again
         if (s->key == "dark_theme" || s->key == "light_theme") {
             const bool pickedLight = s->key == "light_theme";
+            // The Christmas theme covers both slots: a theme picked here wouldn't show until it's off
+            if (cfg.christmasTheme) {
+                cfg.christmasTheme = false;
+                Toast(L"Christmas theme off, so your pick shows. Turn it back on under Christmas");
+            }
             if (pickedLight != Themes::LightNow(cfg.theme)) {
                 cfg.theme = pickedLight ? L"light" : L"dark";
                 Toast(std::wstring(L"Mode set to ") + (pickedLight ? L"Light" : L"Dark") + L" so this theme shows. Mode: System follows Windows again");
@@ -492,6 +540,10 @@ bool SettingsController::ActivateHub(const SettingsRow& row, int dir) {
         }
         Commit(ChangeFor(s->apply));
         if (s->key == "interface_size") Toast(L"Interface size: " + Schema::ValueText(*s, cfg));
+        return true;
+    }
+    if (row.id == kAiSettingsLink) {
+        GoTo(kTabAi, 0);
         return true;
     }
     if (row.id >= kAiLinkBase && row.id < kAiLinkBase + 20) {
@@ -575,21 +627,6 @@ bool SettingsController::ActivateHub(const SettingsRow& row, int dir) {
             ShellExecuteW(nullptr, L"open", file.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return true;
         }
-        case kWritingModel: {
-            std::vector<std::wstring> options = { L"" };
-            if (cfg.aiProvider == L"ollama") {
-                for (const auto& m : Engine::OllamaClient::Instance().Models()) options.push_back(m.name);
-            } else {
-                for (const auto& m : CloudModelList()) options.push_back(m);
-            }
-            if (options.size() == 1) { Toast(L"No models listed yet: open AI > Provider and model first"); return true; }
-            int cur = 0;
-            for (size_t i = 0; i < options.size(); ++i) if (options[i] == cfg.writingModel) cur = static_cast<int>(i);
-            const int n = static_cast<int>(options.size());
-            cfg.writingModel = options[static_cast<size_t>(((cur + dir) % n + n) % n)];
-            Commit(Change::Other);
-            return true;
-        }
         case kOcrLanguage: {
             const auto langs = OcrLanguages();
             int cur = 0;
@@ -654,6 +691,29 @@ bool SettingsController::ActivateHub(const SettingsRow& row, int dir) {
             return true;
         }
         default: break;
+    }
+    // AI > Permissions (0.9.4): revoke one remembered OK, or forget them all (a second press does it)
+    if (row.id >= kGrantBase && row.id < kGrantBase + 200) {
+        const auto grants = Engine::Permissions::All();
+        // by its name as shown (the list may have changed order since it was drawn: a grant was just used)
+        auto it = std::find_if(grants.begin(), grants.end(), [&](const Engine::Permissions::Grant& g) { return g.title == row.label; });
+        if (it == grants.end() && static_cast<size_t>(row.id - kGrantBase) < grants.size()) it = grants.begin() + (row.id - kGrantBase);
+        if (it != grants.end() && Engine::Permissions::Revoke(it->key)) Toast(L"Revoked. The AI asks again before this");
+        RebuildRows();
+        return true;
+    }
+    if (row.id == kGrantForgetAll) {
+        if (Engine::Permissions::All().empty()) { Toast(L"Nothing remembered yet"); return true; }
+        if (GetTickCount64() >= m_forgetGrantsUntil) {   // the first press only asks for a second one
+            m_forgetGrantsUntil = GetTickCount64() + 6000;
+            m_rows = BuildRows();
+            return true;
+        }
+        m_forgetGrantsUntil = 0;
+        const int n = Engine::Permissions::ForgetAll();
+        Toast(Plural(static_cast<size_t>(n), L"permission", L"permissions") + L" forgotten. The AI asks as it did before");
+        RebuildRows();
+        return true;
     }
     // A list item: Enter edits it as one line
     if (row.id >= kSnippetBase && row.id < kSnippetBase + 200) {
@@ -897,6 +957,7 @@ std::wstring KeywordsFor(const std::wstring& label) {
         { L"Memory", L"remember personal" },
         { L"Never touch", L"block blocked deny forbid apps sites" },
         { L"Never ask before", L"allow allowed trust permission" },
+        { L"Forget all remembered OKs", L"permissions always allow approvals approved revoke ask again" },
         { L"Decimal places", L"rounding precision" },
         { L"Your currency", L"home local money" },
         { L"Leave out", L"exclude ignore skip index" },

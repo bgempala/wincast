@@ -14,6 +14,9 @@
 #include <windows.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <cwctype>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -32,7 +35,7 @@ struct OllamaClient::Settings {
     std::string toolsJson;       // prewarm only: tool list + prompt to read once so they are cached
     std::wstring toolSystemPrompt;
     bool gpuOnly = true;
-    int numCtx = 4096;
+    int numCtx = 8192;
     int keepAliveMinutes = 3;
 };
 
@@ -42,7 +45,9 @@ namespace {
 // tools in an 8K context: Ollama would cut the start of the prompt, request included. With any connector listed, chat
 // and prewarm both use at least 16K (the same value for both, so Ollama doesn't reload the model in between).
 int EffectiveNumCtx(int configured) {
+    constexpr int kMinimum = 8192;   // the tool definitions and prompt alone are ~4.5K tokens: 4K made every task fail
     constexpr int kWithConnectors = 16384;
+    if (configured < kMinimum) configured = kMinimum;
     // connectors and project work bring long tool lists and long results: never less than 16K
     if (configured < kWithConnectors && (!McpClient::Tools().empty() || Workspace::Any())) return kWithConnectors;
     return configured;
@@ -244,10 +249,20 @@ std::wstring OllamaClient::PickModel(const std::vector<OllamaModel>& installed,
     return {};
 }
 
+std::wstring OllamaClient::PlainError(const std::wstring& raw) {
+    std::wstring low = raw;
+    for (auto& ch : low) ch = static_cast<wchar_t>(towlower(ch));
+    if (low.find(L"context size") != std::wstring::npos || low.find(L"context length") != std::wstring::npos ||
+        low.find(L"context window") != std::wstring::npos)
+        return L"This chat got too long for the model's memory. Start a new chat (Ctrl+N), or give it more in "
+               L"Settings › AI › Memory of the conversation.";
+    return raw;
+}
+
 std::wstring OllamaClient::ErrorFromBody(std::string_view body) {
     auto parsed = Util::JsonValue::parse(body);
     if (parsed && parsed->is_object() && parsed->contains("error")) {
-        return Util::ToWide((*parsed)["error"].as_string());
+        return PlainError(Util::ToWide((*parsed)["error"].as_string()));
     }
     std::wstring raw = Util::TrimW(Util::ToWide(body.substr(0, 300)));
     return raw;
@@ -327,9 +342,27 @@ std::wstring SaveFullResult(const std::wstring& text) {
 }
 } // namespace
 
-std::vector<ChatMessage> OllamaClient::TrimHistory(const std::vector<ChatMessage>& history, size_t budgetTokens, bool saveFull, int* dropped) {
+void OllamaClient::DropOlderScreenshots(std::vector<ChatMessage>& history) {
+    bool newest = true;
+    for (auto it = history.rbegin(); it != history.rend(); ++it) {
+        if (it->images.empty() || it->role != L"user" || !it->hidden) continue;
+        if (newest) { newest = false; continue; }
+        it->images.clear();
+        it->content = L"(An earlier screenshot, not sent again: the newer results show the screen since.)";
+        it->modelText.clear();
+    }
+}
+
+std::vector<ChatMessage> OllamaClient::TrimHistory(const std::vector<ChatMessage>& historyIn, size_t budgetTokens, bool saveFull, int* dropped) {
     if (dropped) *dropped = 0;
-    if (history.empty()) return {};
+    if (historyIn.empty()) return {};
+    // Only the newest screenshot goes along (copied only when there is more than one: pictures are large)
+    std::vector<ChatMessage> pruned;
+    if (std::count_if(historyIn.begin(), historyIn.end(), [](const ChatMessage& m) { return m.hidden && m.role == L"user" && !m.images.empty(); }) > 1) {
+        pruned = historyIn;
+        DropOlderScreenshots(pruned);
+    }
+    const std::vector<ChatMessage>& history = pruned.empty() ? historyIn : pruned;
     auto costOf = [](const ChatMessage& m) {
         size_t cost = (m.modelText.empty() ? EstimateTokens(m.content) + EstimateTokens(m.context) : EstimateTokens(m.modelText)) + 4;
         return cost + m.toolCallsJson.size() / 3 + m.images.size() * 800;   // a picture costs a few hundred tokens
@@ -542,6 +575,31 @@ void OllamaClient::CancelSide() {
     m_sideTokens.clear();
 }
 
+bool OllamaClient::InstalledLocally() { return !FindOllamaExe().empty(); }
+
+bool OllamaClient::HasModelFilesOnDisk() {
+    // Ollama keeps one manifest file per pulled model under <models>\manifests (OLLAMA_MODELS, else ~\.ollama\models).
+    // Asked while the welcome page is drawn: looked up at most every 10 s.
+    static std::mutex cacheMutex;
+    static ULONGLONG checkedAt = 0;
+    static bool cached = false;
+    std::lock_guard lock(cacheMutex);
+    if (checkedAt != 0 && GetTickCount64() - checkedAt < 10000) return cached;
+    checkedAt = GetTickCount64();
+    cached = false;
+    wchar_t buf[MAX_PATH] = { 0 };
+    std::wstring root;
+    if (GetEnvironmentVariableW(L"OLLAMA_MODELS", buf, MAX_PATH) > 0) root = buf;
+    else if (GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH) > 0) root = std::wstring(buf) + L"\\.ollama\\models";
+    if (root.empty()) return false;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(root + L"\\manifests", ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_regular_file(ec)) return cached = true;
+    }
+    return false;
+}
+
 int OllamaClient::ContextSize() { return EffectiveNumCtx(ConfigManager::Instance().GetConfig().ollamaNumCtx); }
 
 // ---- Server + model discovery ---------------------------------------------------------------
@@ -614,6 +672,8 @@ void OllamaClient::Prewarm(EventCallback onEvent, std::string toolsJson, std::ws
     if (CloudAi::Settings cloud; CloudAi::CurrentSettings(cloud)) {   // nothing to start or load for a cloud model
         const std::wstring model = CloudAi::EffectiveModel(cloud);
         { std::lock_guard lock(m_mutex); if (!model.empty()) m_cloudModel = model; }
+        // ...but the connection can be opened now, so the first request doesn't wait for the handshakes
+        if (!cloud.baseUrl.empty()) std::thread([url = cloud.baseUrl] { Util::WarmConnection(url); }).detach();
         if (onEvent) onEvent(0, AiEvent{ AiEvent::Kind::ModelChanged, model.empty() ? cloud.provider.name : model });
         return;
     }
@@ -723,6 +783,22 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
     history.reserve(historyIn.size());
     for (const auto& m : historyIn) if (!m.side || options.lane == ChatOptions::Lane::Side) history.push_back(m);
     for (auto& m : history) m.side = false;
+    // Who answers: the chosen AI, the helper AI for a helper job when one is set, or the provider this request names
+    std::wstring provider;
+    std::wstring chosenProvider;
+    {
+        const auto& cfg = ConfigManager::Instance().GetConfig();
+        chosenProvider = cfg.aiProvider;
+        provider = cfg.aiProvider;
+        if (!options.provider.empty()) {
+            provider = options.provider;
+        } else if (options.helperAi) {
+            const auto [helperProvider, helperModel] = SplitHelper(cfg.aiHelper);
+            if (!helperProvider.empty()) provider = helperProvider;
+            if (options.model.empty() && !helperModel.empty()) options.model = helperModel;
+        }
+    }
+    const bool helperJob = !options.systemPrompt.empty();
     Settings s;
     {
         const auto& cfg = ConfigManager::Instance().GetConfig();
@@ -743,9 +819,9 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
         }
     }
 
-    auto token = std::make_shared<Util::CancelToken>();
-    uint64_t id;
     const bool side = options.lane == ChatOptions::Lane::Side;
+    auto token = side && options.cancel ? options.cancel : std::make_shared<Util::CancelToken>();
+    uint64_t id;
     {
         std::lock_guard lock(m_mutex);
         if (side) {
@@ -759,10 +835,20 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
         id = ++m_nextId;
     }
 
-    // Claude Code: the user's own agent app, run hidden with Wincast's tools only
-    if (ConfigManager::Instance().GetConfig().aiProvider == L"claude_code" && options.systemPrompt.empty()) {
-        if (!s.toolsAllowed) options.toolsJson.clear();
-        std::thread([this, id, token, history, options = std::move(options), onEvent]() {
+    // When the AI that should answer can't, the request says why (never a quiet switch to another AI)
+    auto fail = [&](std::wstring text) {
+        std::thread([this, id, token, onEvent, text = std::move(text)]() {
+            if (!token->IsCancelled() && onEvent) onEvent(id, AiEvent{ AiEvent::Kind::Error, text });
+            std::lock_guard lock(m_mutex);
+            if (m_chatToken == token) m_busy = false;
+        }).detach();
+        return id;
+    };
+
+    // Claude Code: the user's own agent app, run hidden: the chat with Wincast's tools only, a helper job with none
+    if (provider == L"claude_code") {
+        if (!s.toolsAllowed || helperJob) options.toolsJson.clear();
+        std::thread([this, id, token, history, options = std::move(options), onEvent, helperJob]() {
             RoundLog::Round round = StartRound(L"claude_code", options, history);
             RoundWatch watch;
             const auto start = std::chrono::steady_clock::now();
@@ -771,7 +857,8 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
                 watch.See(ev);
                 if (!token->IsCancelled() && onEvent) onEvent(id, ev);
             };
-            ClaudeCodeBridge::RunChat(history, options, static_cast<HWND>(options.originWindow), *token, emit);
+            if (helperJob) ClaudeCodeBridge::RunHelper(history, options, *token, emit);
+            else ClaudeCodeBridge::RunChat(history, options, static_cast<HWND>(options.originWindow), *token, emit);
             watch.Finish(round, token->IsCancelled(), start);
             RoundLog::Append(round);
             std::lock_guard lock(m_mutex);
@@ -781,8 +868,11 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
     }
 
     // A cloud provider (OpenAI, Anthropic, Gemini, OpenRouter, a custom server): same events, same tools
-    CloudAi::Settings cloud;
-    if (CloudAi::CurrentSettings(cloud)) {
+    if (provider != L"ollama") {
+        CloudAi::Settings cloud;
+        if (!CloudAi::Find(provider)) return fail(L"Wincast doesn't know the AI “" + provider + L"”. Pick one in Settings › AI.");
+        if (provider == chosenProvider ? !CloudAi::CurrentSettings(cloud) : !CloudAi::SettingsFor(provider, cloud))
+            return fail(L"No " + CloudAi::DisplayName(provider) + L" key: add it in Settings › AI, or pick another helper AI there.");
         if (!s.toolsAllowed) options.toolsJson.clear();
         if (!options.model.empty()) cloud.model = options.model;
         std::thread([this, id, token, history, cloud, options = std::move(options), onEvent]() {
@@ -796,7 +886,7 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
                 watch.See(ev);
                 if (!token->IsCancelled() && onEvent) onEvent(id, ev);
             };
-            CloudAi::RunChat(cloud, history, options, *token, emit);
+            CloudAi::RunChat(cloud, history, options, *token, emit, &round);
             if (!watch.model.empty()) round.model = watch.model;   // the model that actually answered (free routing, stand-ins)
             watch.Finish(round, token->IsCancelled(), start);
             RoundLog::Append(round);
@@ -820,6 +910,91 @@ uint64_t OllamaClient::Chat(const std::vector<ChatMessage>& historyIn, EventCall
         if (m_chatToken == token) m_busy = false;
     }).detach();
     return id;
+}
+
+std::wstring OllamaClient::Ask(const std::wstring& systemPrompt, const std::wstring& question, ChatOptions options, std::wstring& error,
+                               int timeoutMs) {
+    struct State {
+        std::mutex m;
+        std::condition_variable cv;
+        std::wstring text, failure;
+        bool done = false, ok = false;
+    };
+    auto st = std::make_shared<State>();
+    ChatMessage q;
+    q.role = L"user";
+    q.content = question;
+    options.systemPrompt = systemPrompt;
+    options.taskMode = false;
+    options.toolsJson.clear();
+    options.lane = ChatOptions::Lane::Side;
+    if (options.maxTokens == 0) options.maxTokens = 900;
+    if (!options.cancel) options.cancel = std::make_shared<Util::CancelToken>();
+    const auto cancel = options.cancel;
+    Chat({ q }, [st](uint64_t, const AiEvent& ev) {
+        std::lock_guard lock(st->m);
+        if (ev.kind == AiEvent::Kind::Token) st->text += ev.text;
+        else if (ev.kind == AiEvent::Kind::Done || ev.kind == AiEvent::Kind::Error) {
+            st->ok = ev.kind == AiEvent::Kind::Done;
+            if (!st->ok) st->failure = ev.text;
+            st->done = true;
+            st->cv.notify_all();
+        }
+    }, std::move(options));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1000));
+    std::unique_lock lock(st->m);
+    while (!st->done) {
+        if (cancel->IsCancelled()) { error = L"Stopped."; return {}; }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            cancel->Cancel();   // ends the request (and Claude Code's process) instead of leaving it running
+            error = L"No answer in time.";
+            return {};
+        }
+        st->cv.wait_for(lock, std::chrono::milliseconds(100));
+    }
+    if (!st->ok) { error = st->failure.empty() ? L"No answer." : st->failure; return {}; }
+    std::wstring text = Util::TrimW(Ai::StripThinking(st->text));
+    if (text.empty()) error = L"An empty answer.";
+    return text;
+}
+
+std::pair<std::wstring, std::wstring> SplitHelper(const std::wstring& valueIn) {
+    const std::wstring value = Util::TrimW(valueIn);
+    const size_t colon = value.find(L':');
+    if (colon == std::wstring::npos) return { Util::ToLowerW(value), std::wstring() };
+    return { Util::ToLowerW(Util::TrimW(value.substr(0, colon))), Util::TrimW(value.substr(colon + 1)) };
+}
+
+bool SeparateHelper(const std::wstring& helper, const std::wstring& chatProvider, const std::wstring& chatModel) {
+    const auto [provider, model] = SplitHelper(helper);
+    if (provider.empty()) return false;
+    if (provider != chatProvider) return true;
+    return !model.empty() && Util::ToLowerW(model) != Util::ToLowerW(chatModel);
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> OllamaClient::HelperChoices() {
+    std::vector<std::pair<std::wstring, std::wstring>> out = { { L"", L"Same as chat" } };
+    if (!ClaudeCodeBridge::ExecutablePath().empty()) {
+        out.push_back({ L"claude_code:haiku", L"Claude Code · Haiku" });
+        out.push_back({ L"claude_code:sonnet", L"Claude Code · Sonnet" });
+    }
+    for (const auto& p : CloudAi::Providers()) {
+        CloudAi::Settings s;
+        if (CloudAi::SettingsFor(p.id, s)) out.push_back({ p.id, p.name });
+    }
+    for (const auto& m : Instance().Models())
+        if (m.chat) out.push_back({ L"ollama:" + m.name, L"Ollama · " + DisplayName(m.name) });
+    // what's saved stays choosable even when it can't answer right now (no key yet, Ollama not started)
+    const std::wstring current = ConfigManager::Instance().GetConfig().aiHelper;
+    if (!current.empty() && std::none_of(out.begin(), out.end(), [&](const auto& o) { return o.first == current; }))
+        out.push_back({ current, current });
+    return out;
+}
+
+std::wstring OllamaClient::HelperName() {
+    const auto& cfg = ConfigManager::Instance().GetConfig();
+    const auto [provider, model] = SplitHelper(cfg.aiHelper);
+    return CloudAi::DisplayName(provider.empty() ? cfg.aiProvider : provider);
 }
 
 void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token, std::vector<ChatMessage> history,
@@ -927,6 +1102,10 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
         }
         round->toolResultsCut = RoundLog::CountCutResults(toolText);
         round->estPromptTokens = round->systemTokens + round->toolsBytes / 3 + messages;
+        for (const auto& m : history) {
+            round->pictures += static_cast<int>(m.images.size());
+            for (const auto& img : m.images) round->pictureBytes += img.size();
+        }
     }
 
     emit(AiEvent::Kind::Status, L"Loading " + DisplayName(chosen.name));
@@ -937,16 +1116,24 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
     bool gotAnything = false;
     bool finished = false;
     bool failed = false;
+    std::string doneReason;     // "length": the answer reached the length limit (cut off)
     std::string rawReply;       // structured mode: the JSON text accumulated so far
     size_t emittedLength = 0;   // how much of the decoded reply was already sent to the UI
     Util::JsonValue::ArrayType toolCalls; // tool mode: every call the model made in this answer
+    const ULONGLONG sentAt = GetTickCount64();
+    auto noteOutput = [&](bool call) {   // the round log's timings: the first thing back, the first tool call
+        if (!round) return;
+        const double secs = static_cast<double>(GetTickCount64() - sentAt) / 1000.0;
+        if (round->firstOutputSeconds < 0) round->firstOutputSeconds = secs;
+        if (call && round->toolCallSeconds < 0) round->toolCallSeconds = secs;
+    };
 
     auto handleLine = [&](const std::string& line) -> bool {
         auto parsed = Util::JsonValue::parse(line);
         if (!parsed || !parsed->is_object()) return true;
 
         if (parsed->contains("error")) {
-            emit(AiEvent::Kind::Error, Util::ToWide((*parsed)["error"].as_string()));
+            emit(AiEvent::Kind::Error, PlainError(Util::ToWide((*parsed)["error"].as_string())));
             failed = true;
             return false;
         }
@@ -955,14 +1142,17 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
             const auto& message = (*parsed)["message"];
             if (message["thinking"].is_string() && !message["thinking"].as_string().empty()) {
                 gotAnything = true;
+                noteOutput(false);
                 emit(AiEvent::Kind::Thinking, Util::ToWide(message["thinking"].as_string()));
             }
             if (message["tool_calls"].is_array()) {   // usually one chunk with every call, but don't rely on it
                 for (size_t i = 0; i < message["tool_calls"].size(); ++i) toolCalls.push_back(message["tool_calls"][i]);
                 gotAnything = true;
+                noteOutput(true);
             }
             if (message["content"].is_string() && !message["content"].as_string().empty()) {
                 gotAnything = true;
+                noteOutput(false);
                 if (s.actions) {
                     // Structured mode: stream only the decoded "reply" text, not the raw JSON
                     rawReply += message["content"].as_string();
@@ -980,6 +1170,7 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
         }
         if ((*parsed)["done"].as_bool(false)) {
             finished = true;
+            doneReason = (*parsed)["done_reason"].as_string();
             if (round) {   // Ollama's own counts: prompt tokens it processed (cached ones excluded), answer tokens, load time
                 round->promptEvalTokens = (*parsed)["prompt_eval_count"].as_int64(-1);
                 Harness::NoteMeasured(chosen.name, round->estPromptTokens, round->promptEvalTokens);
@@ -992,8 +1183,10 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
         return true;
     };
 
+    std::string payload = req.serialize(false);
+    if (round) round->bytesSent = payload.size();
     auto result = Util::HttpPostStream(
-        s.endpoint + L"/api/chat", req.serialize(false),
+        s.endpoint + L"/api/chat", std::move(payload),
         [&](std::string_view chunk) -> bool {
             lineBuffer.append(chunk);
             size_t nl;
@@ -1005,6 +1198,7 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
             return !token->IsCancelled();
         },
         token.get(), 5000, 300000);
+    if (round) round->reused = result.reused;
 
     if (token->IsCancelled() || failed) return;
 
@@ -1048,7 +1242,7 @@ void OllamaClient::RunChat(uint64_t id, std::shared_ptr<Util::CancelToken> token
     } else if (!gotContent) {
         emit(AiEvent::Kind::Error, L"The model only produced reasoning and no answer. Try again, or switch model with Ctrl+M.");
     } else {
-        emit(AiEvent::Kind::Done, L"");
+        emit(AiEvent::Kind::Done, doneReason == "length" || !finished ? L"length" : L"");   // "length": cut off
     }
 }
 

@@ -41,17 +41,26 @@ Windows components only in short-lived helper processes.
 | **Agent works with programs** (shell-capable agents) | `run_command`: PowerShell in a low-integrity sandbox folder (ffmpeg, python, curl…), results saved with `save_work_files` |
 | **Computer use on any app** | `click_at` on a screenshot, `click_text` on OCR'd words, `scroll`, `drag` |
 
+## Added on 1 Dec 2026 (written, not built or tested yet)
+
+| Raycast feature | Wincast now |
+|---|---|
+| **Calculator v2: units** | `engine/Units`: length, weight, volume, area, speed, data (KB…PB decimal, KiB…TiB binary, with a "Windows counts in 1024s" note), time, temperature, energy. "10 km to mi", "72f in c", "5 in in cm", "how many cm in 5 ft", "30 °C" alone (→ °F). Pure code, in the calculator, so the AI's `calculate` gets it too |
+| **Calculator v2: time zones** | `WorldTime::AnswerQuery`: "time in tokyo", "india time", "5pm london in new york", "9:30 am in tokyo" (from here), "17:00 pst" (to here). Windows' own zone data, today's offsets; Enter copies hh:mm |
+| **Calculator v2: dates** | Was already there ("days until 18 Dec", "today + 3 weeks") |
+| **Emoji & symbols** | `engine/Emoji`: "emoji heart", "emoji" (popular), ":fire", "symbol arrow". Names from Windows' `icu.dll` (no table in the exe), plus everyday words (lol, thanks, party) and ~50 country flags. Enter pastes into the app you were in, Ctrl+C copies. Settings › Search › Emoji and symbols |
+| **Hyper key** | Settings › Shortcuts › Hyper key: Caps Lock held = Ctrl+Alt+Shift+Win (or Ctrl+Alt+Shift); tapped alone = Caps Lock, Escape or nothing. Shortcuts accept "Hyper+K". The modifiers go down only when the next key comes, so a tap alone never fires Windows' Office key or Start |
+| **Aliases** | Was already there (Settings › Shortcuts › Aliases, "ps" → Photoshop) |
+
 ## Not done yet (in the order I'd do them)
 
-1. **Calculator v2**: units (km→mi, °C→°F, GB→MB), time zones ("5pm london in tokyo"), dates ("days until christmas"). Raycast rebuilt this in v2.12; it's pure code, no memory cost.
-2. **Emoji & symbols picker** (`:` inline or `emoji heart`). Needs an emoji name table (~60 KB in the exe).
-3. **Remote (HTTP) connectors** and connector sign-in (OAuth), for hosted MCP servers such as Notion or GitHub. Only local (stdio) servers work today.
-4. **Floating notes** (Raycast Notes) and **Focus sessions** (block distracting apps/sites for N minutes).
-5. **Search screenshots / recent downloads** with OCR text (Raycast "Search Screenshots").
-6. **Aliases** for any result and a **Hyper key** (Caps Lock as Ctrl+Alt+Shift+Win).
-7. **Dictation** (Raycast Pro). Would need a local speech model (Whisper) in a helper process.
-8. **Calendar / My Schedule**: Mac-only in Raycast's manual; would need Outlook or Google sign-in.
-9. **Extensions store / themes / cloud sync**: out of scope for a ~10 MB launcher.
+1. **Remote (HTTP) connectors** and connector sign-in (OAuth), for hosted MCP servers such as Notion or GitHub. Only local (stdio) servers work today.
+2. **Floating notes** (Raycast Notes) and **Focus sessions** (block distracting apps/sites for N minutes).
+3. **Search screenshots / recent downloads** with OCR text (Raycast "Search Screenshots").
+4. Emoji skin tones and recently used emoji first (both need a little more data; not in the first version).
+5. **Dictation** (Raycast Pro). Would need a local speech model (Whisper) in a helper process.
+6. **Calendar / My Schedule**: Mac-only in Raycast's manual; would need Outlook or Google sign-in.
+7. **Extensions store / themes / cloud sync**: out of scope for a ~10 MB launcher.
 
 ## Ideas from Raycast's Settings window (looked through on 28 Nov 2026, Raycast for Windows 2.14.1)
 

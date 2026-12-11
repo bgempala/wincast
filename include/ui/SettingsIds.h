@@ -38,14 +38,15 @@ enum RowId {
     // Controller: paddles and macros
     kPadPaddleLeft = 410, kPadPaddleRight, kPadMacroNew,
     kPadMacroBase = 420,  // one row per macro (up to 30)
-    kMacName = 460, kMacAddKeys, kMacAddText, kMacWaitLen, kMacAddWait, kMacAction, kMacAddAction, kMacSave, kMacDelete, kMacCancel,
+    kMacName = 460, kMacAddKeys, kMacAddText, kMacWaitLen, kMacAddWait, kMacAddAction, kMacSave, kMacDelete, kMacCancel,
     kMacStepBase = 600,   // one row per step (up to 40)
     kLayoutRowBase = 700, // the AI layout preview: one row per proposal (up to 24)
     kLayoutSave = 760, kLayoutCancel,
     kPickKeys = 770,      // the action picker: record a key combination
+    kPickApp, kPickOpen, kPickAsk, kPickSearch, kPickSkill, kPickSnap,   // ...open an app / a link, ask the AI, search, a skill, move the window
     kPickBase = 800,      // ...and one row per action (up to 190; stays below kHotkeyBase)
     // Shortcut editor
-    kEdType = 80, kEdTarget, kEdCapture, kEdSave, kEdDelete, kEdCancel,
+    kEdType = 80, kEdCapture, kEdSave, kEdDelete, kEdCancel,
     // Hotkey list
     kAddHotkey = 99, kHotkeyBase = 1000,   // one row per shortcut (up to 999)
 
@@ -58,12 +59,15 @@ enum RowId {
     kWritingCmdBase = 7000,   // Writing tools: one row per command of yours (up to 100)
     kWebEngineBase = 7200,    // Search > Web prefixes: one row per prefix (up to 100)
     // single rows of the newer pages
-    kThemesFolder = 7400, kResetPage, kClearClipboard, kClipKey, kAliasAdd, kSnippetAdd, kWritingCmdAdd, kWebEngineAdd, kWritingModel,
+    kThemesFolder = 7400, kResetPage, kClearClipboard, kClipKey, kAliasAdd, kSnippetAdd, kWritingCmdAdd, kWebEngineAdd, kAiSettingsLink,
     kOcrLanguage, kFallbacks, kIndexExcludes, kClipIgnore, kAiAboutMe, kAiAlwaysAllow, kAiBlocked, kClearHistory, kHealth, kUpdates,
     kWhatsNew, kExport, kImport, kOpenMemory, kAiQuota, kTour,
     // Controller > Apps (0.9.1)
     kPadAddApp = 7450, kPadSuggested, kPadVideoRemote, kPadSlideClicker,
     kPickExtraBase = 7600,    // the action picker's app shortcuts / apps to add: one row per entry (up to 300)
+    // AI > Permissions (0.9.4): the remembered OKs
+    kGrantForgetAll = 7900,
+    kGrantBase = 7910,        // one row per remembered OK (up to 200)
 };
 
 // The sidebar: pages in order, with the group label drawn above a page ("" = none)
@@ -166,6 +170,9 @@ int AiSectionCount();
 int AiSectionOfHeader(const std::wstring& header);
 // A row for a setting of the settings table (SettingsSchema), by its config.json key
 SettingsRow SchemaRowFor(std::string_view key);
+// One AI: a page whose feature uses the AI (Writing tools, Screen text, Controller) shows which one and links to
+// Settings > AI instead of keeping AI settings of its own. `helper`: the feature runs on the helper AI.
+SettingsRow AiLinkRow(const std::wstring& hint, bool helper = false);
 // About > Health: what isn't working, in words ("" none)
 std::vector<std::wstring> SettingsHealthProblems();
 } // namespace Wincast::UI

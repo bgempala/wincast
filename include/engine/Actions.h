@@ -1,8 +1,9 @@
 #pragma once
 
-// One list of things a controller button (and later a keyboard shortcut) can do: Wincast's features, Windows
-// gestures, keys, the mouse, media. The catalog is pure data (unit-tested: unique ids, nothing destructive by
-// default); Perform sends the input with Wincast's own tag so the keyboard hook leaves it alone.
+// One list of things a controller button, a wheel slice, a keyboard shortcut, a macro step or the AI can name:
+// Wincast's features, Windows gestures, keys, the mouse, media, plus actions with a value of their own (an app, a
+// link, a prompt...). The catalog is pure data (unit-tested: unique ids, nothing destructive by default); Perform
+// sends the input with Wincast's own tag so the keyboard hook leaves it alone.
 
 #include <cstdint>
 #include <string>
@@ -29,6 +30,26 @@ struct Action {
 
 const std::vector<Action>& All();
 const Action* Find(const std::wstring& id);
+
+// Actions that carry a value after their prefix. The main window runs them, like Wincast's own features:
+//   app:<name>          opens the app, switches to it when it's open, minimizes it when it's already in front
+//   open:<path or url>  opens a link, a file or a folder
+//   ai:<prompt>         sends the prompt to Wincast's AI
+//   search:<text>       opens Wincast with this search typed in
+//   skill:<trigger>     runs one of your skills (Wincast asks for its text first when the skill needs one)
+//   snap:<position>     moves the window in front (left, right, top left, center, next display...)
+inline constexpr const wchar_t* kParamPrefixes[] = { L"app:", L"open:", L"ai:", L"search:", L"skill:", L"snap:" };
+// "app:" for "app:WhatsApp"; "" when the id has no value of its own
+std::wstring ParamPrefix(const std::wstring& id);
+// "WhatsApp" for "app:WhatsApp" (trimmed); "" for other ids
+std::wstring ParamValue(const std::wstring& id);
+// Whether a slot may hold this id: "" (nothing), a catalog id, a key chord that parses, "macro:<id>", or a
+// parameterised id with a value (snap: needs a position Wincast knows)
+bool IsKnown(const std::wstring& id);
+// Keyboard shortcuts saved before the one catalogue had a type and a target: open_app/WhatsApp -> "app:WhatsApp",
+// open_item -> "open:", snap_window -> "snap:", ask_ai -> "ai:" (empty: wincast_ai), search -> "search:" (empty:
+// wincast_open). "" for a type it doesn't know.
+std::wstring FromLegacyBinding(const std::wstring& type, const std::wstring& target);
 // "Copy", or "Keys: ctrl+shift+t" for a custom chord ("keys:ctrl+shift+t"), "Nothing" for ""
 std::wstring Title(const std::wstring& id);
 // One line saying what the action does ("Presses Ctrl+Shift+T" for a custom chord, the macro's steps count...)
@@ -50,7 +71,7 @@ bool IsDestructive(const std::wstring& id);
 // Parses "ctrl+shift+t", "win+h", "alt+left", "f5" into virtual keys (modifiers first). Empty when unknown.
 std::vector<WORD> ParseChord(const std::wstring& chord);
 
-// Wincast's own features are run by the main window: these ids are posted to it instead of being performed here
+// Run by the main window, not performed here: Wincast's own features ("wincast_...") and the parameterised ids
 bool IsWincastAction(const std::wstring& id);
 
 // ---- Sending input (all tagged kOwnInputTag) ----

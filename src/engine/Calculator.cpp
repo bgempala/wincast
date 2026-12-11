@@ -1,4 +1,5 @@
 #include "engine/Calculator.h"
+#include "engine/Units.h"
 #include "utils/StringUtil.h"
 #include "Config.h"
 #include <windows.h>
@@ -797,6 +798,16 @@ std::optional<CalcResult> Calculator::Evaluate(std::wstring_view input) {
         SYSTEMTIME now;
         GetLocalTime(&now);
         if (auto dateRes = EvaluateDate(trimmed, now.wYear, now.wMonth, now.wDay)) return dateRes;
+    }
+
+    // 0b. Units ("10 km to mi", "72 f in c", "1.5 GB in MB")
+    if (auto conv = Units::Convert(trimmed)) {
+        CalcResult res;
+        res.displayValue = conv->display;
+        res.expression = conv->expression;
+        res.description = conv->category + L": " + conv->expression + (conv->note.empty() ? L"" : L" · " + conv->note);
+        res.numericValue = conv->result;
+        return res;
     }
 
     // 1. Try base conversion

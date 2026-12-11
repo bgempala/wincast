@@ -57,6 +57,25 @@ struct RequestHandle {
 
 constexpr size_t kMaxErrorBody = 64 * 1024;
 
+// One WinHTTP session for the whole run (one for local services, one through the system proxy): WinHTTP keeps a pool of
+// open connections per session, so the next request to the same server skips the TCP and TLS handshakes (0.2-0.5 s to a
+// cloud AI). HTTP/2 is asked for where Windows has it. Sessions are safe to share between threads and live until exit.
+HINTERNET SharedSession(bool loopback) {
+    static std::mutex mutex;
+    static HINTERNET sessions[2] = {};
+    std::lock_guard lock(mutex);
+    HINTERNET& s = sessions[loopback ? 1 : 0];
+    if (!s) {
+        s = WinHttpOpen(L"Wincast/" WINCAST_VERSION_STRING, loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (s) {
+            DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;   // refused before Windows 10 1607: plain HTTP/1.1 keep-alive then
+            WinHttpSetOption(s, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols, sizeof(protocols));
+        }
+    }
+    return s;
+}
+
 HttpStreamResult Perform(
     const wchar_t* method,
     std::wstring_view url,
@@ -88,21 +107,19 @@ HttpStreamResult Perform(
     // Talk to local services (Ollama) directly; use the system proxy for everything else.
     const bool loopback = host == L"localhost" || host == L"127.0.0.1" || host == L"[::1]" || host == L"::1";
 
-    WinHttpHandle hSession;
-    hSession.handle = WinHttpOpen(L"Wincast/" WINCAST_VERSION_STRING,
-        loopback ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return result;
-    WinHttpSetTimeouts(hSession, connectTimeoutMs, connectTimeoutMs, connectTimeoutMs, receiveTimeoutMs);
+    HINTERNET session = SharedSession(loopback);
+    if (!session) return result;
 
     WinHttpHandle hConnect;
-    hConnect.handle = WinHttpConnect(hSession, host.c_str(), urlComp.nPort, 0);
+    hConnect.handle = WinHttpConnect(session, host.c_str(), urlComp.nPort, 0);
     if (!hConnect) return result;
 
     DWORD flags = (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     RequestHandle request;
     request.handle = WinHttpOpenRequest(hConnect, method, path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!request.handle) return result;
+    // Per request: the session is shared by callers with different patience
+    WinHttpSetTimeouts(request.handle, connectTimeoutMs, connectTimeoutMs, connectTimeoutMs, receiveTimeoutMs);
     if (token) {
         request.token = token;
         if (!token->Attach(request.handle)) {
@@ -136,6 +153,14 @@ HttpStreamResult Perform(
                         WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
     result.transportOk = true;
     result.statusCode = static_cast<int>(statusCode);
+    // Whether this request rode on a connection an earlier one opened (the speed log's "reused"), and over HTTP/2
+    WINHTTP_REQUEST_STATS stats{};
+    DWORD statsSize = sizeof(stats);
+    if (WinHttpQueryOption(request.handle, WINHTTP_OPTION_REQUEST_STATS, &stats, &statsSize))
+        result.reused = (stats.ullFlags & WINHTTP_REQUEST_STAT_FLAG_FIRST_REQUEST) ? 0 : 1;
+    DWORD used = 0, usedSize = sizeof(used);
+    if (WinHttpQueryOption(request.handle, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &used, &usedSize))
+        result.http2 = (used & WINHTTP_PROTOCOL_FLAG_HTTP2) != 0;
     const bool success = result.statusCode >= 200 && result.statusCode < 300;
     if (!success) {   // "Retry-After: 12" (seconds; the HTTP-date form is ignored)
         DWORD retry = 0, retrySize = sizeof(retry);
@@ -184,6 +209,17 @@ std::optional<HttpResponse> HttpGetWithHeaders(std::wstring_view url, std::wstri
     resp.statusCode = r.statusCode;
     if (!r.errorBody.empty()) resp.body = r.errorBody;
     return resp;
+}
+
+void WarmConnection(std::wstring_view url) {
+    URL_COMPONENTS c = { sizeof(c) };
+    c.dwSchemeLength = c.dwHostNameLength = static_cast<DWORD>(-1);
+    std::wstring u(url);
+    if (!WinHttpCrackUrl(u.c_str(), static_cast<DWORD>(u.size()), 0, &c) || c.dwHostNameLength == 0) return;
+    // The server's root: any answer (a 404 is fine) leaves a connection open in the pool. No key or body goes with it.
+    const std::wstring origin = std::wstring(c.lpszScheme, c.dwSchemeLength) + L"://" + std::wstring(c.lpszHostName, c.dwHostNameLength) +
+                                L":" + std::to_wstring(c.nPort) + L"/";
+    Perform(L"GET", origin, {}, [](std::string_view) { return true; }, nullptr, 5000, 5000);
 }
 
 HttpStreamResult HttpPostStream(

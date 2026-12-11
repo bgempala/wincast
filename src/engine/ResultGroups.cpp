@@ -26,6 +26,8 @@ std::wstring SectionFor(const SearchResultItem& item) {
         case ItemType::MathResult:
         case ItemType::CurrencyResult:
             return L"Results";
+        case ItemType::Emoji:
+            return item.accessory == L"Symbol" ? L"Symbols" : L"Emoji";
         case ItemType::Application:
             return item.accessory == L"System" ? L"Settings" : L"Apps & files";
         case ItemType::File:
@@ -41,9 +43,7 @@ std::wstring SectionFor(const SearchResultItem& item) {
             if (item.accessory == L"Settings") return L"Settings";
             if (item.accessory == L"Tool") return L"Apps & files";   // Task Manager, Registry Editor...
             return L"System";
-        case ItemType::AiChat:   // saved conversations, by kind
-            if (item.accessory == L"Writing") return L"Writing tools";
-            if (item.accessory == L"Screen") return L"Screen text";
+        case ItemType::AiChat:   // saved conversations, one list (the kind is in the subtitle)
             return L"Chats & projects";
     }
     return L"System";

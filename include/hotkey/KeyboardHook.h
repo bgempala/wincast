@@ -39,6 +39,9 @@ private:
 
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
     static void TrackTyping(const KBDLLHOOKSTRUCT* kbd);
+    // Hyper key (Caps Lock held = Ctrl+Alt+Shift[+Win]). Returns true when the key event was taken.
+    static bool HandleHyper(const KBDLLHOOKSTRUCT* kbd, WPARAM wParam);
+    static void ReleaseHyper();                             // lets go of the modifiers it pressed (if any)
 
     HHOOK m_hHook = nullptr;
     static Engine::Snippets::Matcher s_matcher;            // the last typed characters, in memory only
@@ -51,6 +54,10 @@ private:
     static bool s_otherKeyPressed;
     static ULONGLONG s_winDownTimestamp;
     static WheelHold s_wheel;
+    static bool s_hyperDown;                                // Caps Lock is held as the Hyper key
+    static bool s_hyperPressed;                             // its modifiers were pressed (another key came)
+    static bool s_hyperWin;                                 // ...including Win ("all"), as set when it went down
+    static ULONGLONG s_hyperDownAt;
 };
 
 } // namespace Wincast::Hotkey

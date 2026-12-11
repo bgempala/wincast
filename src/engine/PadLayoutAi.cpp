@@ -1,5 +1,7 @@
 #include "engine/PadLayoutAi.h"
 #include "engine/Actions.h"
+#include "engine/PadMacros.h"
+#include "Config.h"
 #include "utils/JsonUtil.h"
 #include "utils/StringUtil.h"
 #include <algorithm>
@@ -62,28 +64,6 @@ std::wstring FindChord(const std::wstring& text) {
     return {};
 }
 
-std::vector<Shortcut> CollectShortcuts(const std::vector<std::pair<std::wstring, std::wstring>>& raw, size_t max) {
-    std::vector<Shortcut> out;
-    std::set<std::wstring> seen;
-    for (const auto& [nameIn, accel] : raw) {
-        std::wstring keys = FindChord(accel);
-        if (keys.empty()) keys = FindChord(nameIn);
-        if (keys.empty() || Actions::IsDestructive(L"keys:" + keys) || !seen.insert(keys).second) continue;
-        // the name without the shortcut in it ("Bold (Ctrl+B)" -> "Bold")
-        std::wstring name = nameIn;
-        for (wchar_t stop : { L'(', L'\t' }) {
-            const size_t cut = name.find(stop);
-            if (cut != std::wstring::npos && cut > 0) name = name.substr(0, cut);
-        }
-        name = Util::TrimW(name);
-        name.erase(std::remove(name.begin(), name.end(), L'&'), name.end());   // menu mnemonics
-        if (name.empty() || name.size() > 60) continue;
-        out.push_back({ name, keys });
-        if (out.size() >= max) break;
-    }
-    return out;
-}
-
 std::wstring SystemPrompt() {
     return
         L"You design game-controller layouts for Wincast, a Windows launcher that lets an Xbox-style controller drive the PC.\n"
@@ -102,17 +82,18 @@ std::wstring SystemPrompt() {
         L"this app on face buttons and the D-pad; group related commands in one layer. Between 8 and 20 bindings.\n"
         L"Answer with JSON only, no other text: {\"title\": \"<app name>\", \"bindings\": [{\"layer\": \"point\", "
         L"\"button\": \"x\", \"when\": \"press\", \"action\": \"keys:ctrl+b\", \"why\": \"Bold\"}]}. "
-        L"action is \"keys:\" followed by the combination in lower case with + between keys (ctrl, alt, shift, win, letters, "
-        L"digits, f1-f24, enter, tab, space, up, down, left, right, home, end, pageup, pagedown, plus, minus).";
+        L"action is \"keys:\" followed by the combination as the list writes it (lower case, + between keys: ctrl, alt, shift, "
+        L"win, letters, digits, f1-f24, enter, tab, space, up, down, left, right, home, end, pageup, pagedown, and "
+        L"punctuation as itself such as = - [ ]).";
 }
 
-std::wstring UserPrompt(const std::wstring& app, const std::vector<Shortcut>& shortcuts) {
+std::wstring UserPrompt(const std::wstring& app, const std::wstring& shortcuts, const std::wstring& source) {
     std::wstring s = L"App: " + app + L"\n";
     if (shortcuts.empty()) {
-        s += L"No shortcuts could be read from its window: use the shortcuts you are sure this app has.\n";
+        s += L"No shortcuts are known for it: use the shortcuts you are sure this app has.\n";
     } else {
-        s += L"Shortcuts read from its window:\n";
-        for (const auto& sc : shortcuts) s += L"- " + sc.name + L": " + sc.keys + L"\n";
+        s += L"Its shortcuts, from " + (source.empty() ? std::wstring(L"its window") : source) +
+             L" (a note in brackets says where one works):\n" + shortcuts;
     }
     s += L"Make the controller layout.";
     return s;
@@ -139,9 +120,13 @@ bool CheckBinding(const std::wstring& layerIn, const std::wstring& buttonIn, con
     }
     if (out.layer == Layer::Point && (out.button == LT || out.button == RT)) { why = L"LT / RT keep clicking"; return false; }
     if (out.layer == Layer::Control && (out.button == LB || out.button == RB)) { why = L"a layer's own key"; return false; }
-    // the action: a catalog id or a key combination
-    if (action.rfind(L"macro:", 0) == 0) { why = L"macros are made by you"; return false; }
-    if (action.rfind(L"keys:", 0) == 0) {
+    // the action: a catalog id, an id with a value (app:, open:, ai:...), one of the user's macros or a key combination
+    if (action.rfind(L"macro:", 0) == 0) {
+        const auto macros = Macros::Parse(ConfigManager::Instance().GetConfig().controllerMacrosJson);
+        if (!Macros::Find(macros, action.substr(6))) { why = L"there's no macro “" + action.substr(6) + L"”"; return false; }
+    } else if (!Actions::ParamPrefix(action).empty()) {
+        if (!Actions::IsKnown(action)) { why = L"“" + action + L"” needs a value Wincast knows (snap: takes left, right, top left, center...)"; return false; }
+    } else if (action.rfind(L"keys:", 0) == 0) {
         std::wstring chord = Util::ToLowerW(action.substr(5));
         chord.erase(std::remove(chord.begin(), chord.end(), L' '), chord.end());
         if (Actions::ParseChord(chord).empty()) { why = L"“" + action + L"” isn't a key combination"; return false; }

@@ -30,6 +30,9 @@ struct Filter {
     double olderThanDays = -1, newerThanDays = -1;
     double minSeconds = -1, maxSeconds = -1;      // video length
     bool recursive = false;                       // look in subfolders too (at most 4 levels)
+    // The order of a listing, over everything that matched before it is cut to size: "largest", "smallest", "newest",
+    // "oldest", or empty (folders first, then by name). A 2,000-file Downloads cut to its first names hid the biggest file.
+    std::wstring sortBy;
 };
 
 struct Entry {

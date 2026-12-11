@@ -1,4 +1,5 @@
 #include "engine/PadEngine.h"
+#include "engine/ActionRunner.h"
 #include "engine/Actions.h"
 #include "engine/GameDetect.h"
 #include "engine/PadInput.h"
@@ -109,7 +110,7 @@ std::atomic<bool> g_stop{ false };
 std::atomic<bool> g_capture{ false };
 std::atomic<bool> g_live{ false };
 std::atomic<bool> g_rawCapture{ false };
-std::atomic<bool> g_macroRunning{ false };
+
 std::atomic<bool> g_macroCancel{ false };
 std::atomic<int> g_extCue{ -1 };
 std::atomic<bool> g_hid{ false };          // the pad in use is read over HID
@@ -813,35 +814,9 @@ void Runner::RunAction(const std::wstring& id, uint32_t button, bool down, bool 
     if (id.rfind(L"macro:", 0) == 0) {
         if (!down) return;
         const Pad::Macros::Macro* found = Pad::Macros::Find(m_s.macros, id.substr(6));
-        if (!found || g_macroRunning.exchange(true)) return;   // one macro at a time
+        if (!found || ActionRunner::MacroRunning()) return;   // one macro at a time
         g_macroCancel = false;
-        Cue(Pad::Haptics::Cue::Shortcut);
-        std::thread([macro = *found]() {
-            Pad::Macros::Runner r;
-            r.keys = [](const std::wstring& chord) { Actions::KeyChord(Actions::ParseChord(chord)); };
-            r.type = [](const std::wstring& text) { std::wstring err; Automation::TypeText(text, err); };
-            r.action = [](const std::wstring& a) {
-                if (Actions::IsWincastAction(a)) {
-                    UiEvent press;
-                    press.kind = UiEvent::Kind::Wincast;
-                    press.action = a;
-                    press.value = 1;
-                    Post(std::move(press));
-                    UiEvent release = {};
-                    release.kind = UiEvent::Kind::Wincast;
-                    release.action = a;
-                    release.value = 0;
-                    Post(std::move(release));
-                    return;
-                }
-                const Actions::Action* act = Actions::Find(a);
-                Actions::Perform(a, true);
-                if (act && act->kind == Actions::Kind::Held) Actions::Perform(a, false);
-            };
-            r.cancelled = []() { return g_macroCancel.load() || g_stop.load(); };
-            Pad::Macros::Run(macro, r);
-            g_macroRunning = false;
-        }).detach();
+        if (ActionRunner::StartMacro(*found, []() { return g_macroCancel.load() || g_stop.load(); })) Cue(Pad::Haptics::Cue::Shortcut);
         return;
     }
     if (id == L"alt_tab_next" || id == L"alt_tab_prev") {
@@ -1412,8 +1387,8 @@ void Runner::Run() {
                                      : L"controller connected in slot " + std::to_wstring(m_slot));
         }
         // a macro started / finished
-        if (g_macroRunning != m_macroWasRunning) {
-            m_macroWasRunning = g_macroRunning;
+        if (ActionRunner::MacroRunning() != m_macroWasRunning) {
+            m_macroWasRunning = ActionRunner::MacroRunning();
             Cue(m_macroWasRunning ? Pad::Haptics::Cue::MacroStart : Pad::Haptics::Cue::MacroEnd, now);
         }
         if (g_practiceRequest.exchange(false) && m_session.Controlling()) { m_practice = 0; m_practiceAmount = 0; PracticeShow(); }
@@ -1553,6 +1528,7 @@ void StartThread() {
 } // namespace
 
 void PostUiEvent(UiEvent ev) { Post(std::move(ev)); }
+void ShowToast(const std::wstring& text) { PostToast(text); }
 
 void PlayCue(Pad::Haptics::Cue cue) { g_extCue = static_cast<int>(cue); if (g_wakeEvent) SetEvent(g_wakeEvent); }
 void StartPractice() { g_practiceRequest = true; if (g_wakeEvent) SetEvent(g_wakeEvent); }

@@ -1,25 +1,25 @@
 #include "engine/ScreenCapture.h"
-#include "utils/PathUtil.h"
-#include "utils/StringUtil.h"
+#include "engine/StepCheck.h"
+#include <objbase.h>
+#include <wincodec.h>
 #include <dwmapi.h>
 #include <algorithm>
-#include <atomic>
-#include <thread>
+
+#pragma comment(lib, "windowscodecs.lib")
 
 namespace Wincast::Engine::ScreenCapture {
 
 namespace {
 
-bool WriteAll(HANDLE h, const void* data, size_t bytes) {
-    auto* p = static_cast<const uint8_t*>(data);
-    while (bytes > 0) {
-        DWORD n = 0;
-        if (!WriteFile(h, p, static_cast<DWORD>(std::min<size_t>(bytes, 1 << 20)), &n, nullptr) || n == 0) return false;
-        p += n;
-        bytes -= n;
-    }
-    return true;
-}
+// Releases a COM interface when it goes out of scope
+template <typename T>
+struct Com {
+    T* p = nullptr;
+    ~Com() { if (p) p->Release(); }
+    T** operator&() { return &p; }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 
 } // namespace
 
@@ -152,73 +152,144 @@ bool EncodeJpeg(const Image& image, int quality, std::vector<uint8_t>& jpeg, std
         error = L"The picture is empty.";
         return false;
     }
-    const std::wstring exe = Util::GetExeDir() + L"\\WincastOcr.exe";
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        error = L"WincastOcr.exe is missing next to Wincast.exe.";
+    // Windows' own encoder (WIC, plain COM: the launcher already has it loaded for icons and the controller overlay), in
+    // a few milliseconds where starting a helper process took 50-150 ms (speed plan, item 17)
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // RPC_E_CHANGED_MODE: an MTA thread, also fine
+    auto fail = [&](const wchar_t* why) {
+        if (SUCCEEDED(com)) CoUninitialize();
+        error = why;
+        return false;
+    };
+    {
+        Com<IWICImagingFactory> factory;
+        Com<IWICBitmap> bitmap;
+        Com<IStream> stream;
+        Com<IWICBitmapEncoder> encoder;
+        Com<IWICBitmapFrameEncode> frame;
+        Com<IPropertyBag2> props;
+        const UINT stride = static_cast<UINT>(image.width) * 4;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->CreateBitmapFromMemory(static_cast<UINT>(image.width), static_cast<UINT>(image.height), GUID_WICPixelFormat32bppBGR,
+                                                   stride, static_cast<UINT>(image.bgra.size()), const_cast<BYTE*>(image.bgra.data()), &bitmap)) ||
+            FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+            FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+            FAILED(encoder->Initialize(stream.p, WICBitmapEncoderNoCache)) || FAILED(encoder->CreateNewFrame(&frame, &props)))
+            return fail(L"Windows couldn't compress the picture.");
+        PROPBAG2 option = {};
+        option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+        VARIANT value;
+        VariantInit(&value);
+        value.vt = VT_R4;
+        value.fltVal = static_cast<float>(std::clamp(quality, 30, 95)) / 100.0f;
+        props->Write(1, &option, &value);
+        WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;   // what the JPEG encoder takes; WriteSource converts to it
+        if (FAILED(frame->Initialize(props.p)) || FAILED(frame->SetSize(static_cast<UINT>(image.width), static_cast<UINT>(image.height))) ||
+            FAILED(frame->SetPixelFormat(&format)) || FAILED(frame->WriteSource(bitmap.p, nullptr)) || FAILED(frame->Commit()) ||
+            FAILED(encoder->Commit()))
+            return fail(L"Windows couldn't compress the picture.");
+        STATSTG stat = {};
+        HGLOBAL memory = nullptr;
+        if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(stream.p, &memory)) || !memory)
+            return fail(L"Windows couldn't compress the picture.");
+        const size_t size = static_cast<size_t>(stat.cbSize.QuadPart);
+        if (const void* bytes = GlobalLock(memory)) {
+            jpeg.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size);
+            GlobalUnlock(memory);
+        }
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
+        jpeg.clear();
+        error = L"Couldn't prepare the picture.";
         return false;
     }
-
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE outRead = nullptr, outWrite = nullptr, inRead = nullptr, inWrite = nullptr;
-    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) { error = L"Couldn't start the picture helper."; return false; }
-    if (!CreatePipe(&inRead, &inWrite, &sa, 0)) {
-        CloseHandle(outRead);
-        CloseHandle(outWrite);
-        error = L"Couldn't start the picture helper.";
-        return false;
-    }
-    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
-
-    std::wstring cmd = L"\"" + exe + L"\" --jpeg " + std::to_wstring(std::clamp(quality, 30, 95));
-    STARTUPINFOW si = { sizeof(si) };
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = inRead;
-    si.hStdOutput = outWrite;
-    si.hStdError = outWrite;
-    PROCESS_INFORMATION pi = {};
-    const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                                        nullptr, nullptr, &si, &pi);
-    CloseHandle(outWrite);
-    CloseHandle(inRead);
-    if (!started) {
-        CloseHandle(outRead);
-        CloseHandle(inWrite);
-        error = L"Couldn't start the picture helper.";
-        return false;
-    }
-    CloseHandle(pi.hThread);
-
-    std::thread feeder([inWrite, &image]() {
-        const uint32_t header[2] = { static_cast<uint32_t>(image.width), static_cast<uint32_t>(image.height) };
-        if (WriteAll(inWrite, header, sizeof(header))) WriteAll(inWrite, image.bgra.data(), image.bgra.size());
-        CloseHandle(inWrite);
-    });
-    std::atomic<bool> done{ false }, timedOut{ false };
-    std::thread watchdog([&]() {
-        for (int i = 0; i < 150 && !done; ++i) Sleep(100);   // 15 s
-        if (!done) { timedOut = true; TerminateProcess(pi.hProcess, 1); }
-    });
-
-    std::string output;
-    char buf[65536];
-    DWORD n = 0;
-    while (ReadFile(outRead, buf, sizeof(buf), &n, nullptr) && n > 0) output.append(buf, n);
-    done = true;
-    watchdog.join();
-    feeder.join();
-    CloseHandle(outRead);
-    DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess);
-
-    if (timedOut) { error = L"Preparing the picture took too long."; return false; }
-    if (code != 0 || output.size() < 4 || static_cast<uint8_t>(output[0]) != 0xFF || static_cast<uint8_t>(output[1]) != 0xD8) {
-        error = output.empty() || (output.size() >= 2 && static_cast<uint8_t>(output[0]) == 0xFF) ? L"Couldn't prepare the picture." : Util::ToWide(output);
-        return false;
-    }
-    jpeg.assign(output.begin(), output.end());
     return true;
+}
+
+std::vector<uint8_t> ScreenThumb(const RECT& r) {
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 2 || h <= 2) return {};
+    std::vector<uint8_t> out;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return out;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = StepCheck::kThumbW;
+    bi.bmiHeader.biHeight = -StepCheck::kThumbH;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (bmp && bits) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, HALFTONE);   // each cell the average of the pixels under it, like StepCheck::Thumb
+        SetBrushOrgEx(mem, 0, 0, nullptr);
+        if (StretchBlt(mem, 0, 0, StepCheck::kThumbW, StepCheck::kThumbH, screen, r.left, r.top, w, h, SRCCOPY)) {
+            GdiFlush();
+            out = StepCheck::Thumb(static_cast<const uint8_t*>(bits), StepCheck::kThumbW, StepCheck::kThumbH);
+        }
+        SelectObject(mem, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return out;
+}
+
+bool WincastCovers(const RECT& r) {
+    struct Probe { RECT r; bool hit = false; } probe{ r };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* p = reinterpret_cast<Probe*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        RECT wr{}, both{};
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h) && GetWindowRect(h, &wr) && IntersectRect(&both, &wr, &p->r)) {
+            p->hit = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&probe));
+    return probe.hit;
+}
+
+std::vector<uint8_t> WindowLook(HWND hwnd) {
+    RECT wr{};
+    HWND fg = GetForegroundWindow();
+    const bool front = hwnd && fg && !IsIconic(hwnd) && GetAncestor(fg, GA_ROOT) == GetAncestor(hwnd, GA_ROOT);
+    if (front && GetWindowRect(hwnd, &wr) && !WincastCovers(wr)) {
+        std::vector<uint8_t> look = ScreenThumb(wr);
+        if (!look.empty()) return look;
+    }
+    Image img;
+    if (hwnd && CaptureWindow(hwnd, 480, img)) return StepCheck::Thumb(img.bgra.data(), img.width, img.height);
+    return {};
+}
+
+bool WaitUntilSettled(HWND hwnd, int quietMs, int maxMs, bool needFront) {
+    const ULONGLONG start = GetTickCount64();
+    std::vector<uint8_t> last;
+    ULONGLONG quietSince = 0;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        DWORD_PTR answer = 0;
+        HWND fg = GetForegroundWindow();
+        const bool inFront = fg && GetAncestor(fg, GA_ROOT) == GetAncestor(hwnd, GA_ROOT);
+        const bool ready = hwnd && IsWindow(hwnd) && (inFront || !needFront) &&
+                           SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 100, &answer) != 0;
+        std::vector<uint8_t> look = ready ? WindowLook(hwnd) : std::vector<uint8_t>{};
+        const double changed = look.empty() || last.empty() ? -1.0 : StepCheck::ChangedShare(last, look);
+        if (ready && changed >= 0 && changed <= 0.01) {
+            if (!quietSince) quietSince = now;
+            if (now - quietSince >= static_cast<ULONGLONG>(quietMs)) return true;
+        } else {
+            quietSince = 0;
+        }
+        last = std::move(look);
+        if (GetTickCount64() - start >= static_cast<ULONGLONG>(std::max(0, maxMs))) return false;
+        Sleep(50);
+    }
 }
 
 std::string Base64(const std::vector<uint8_t>& data) {

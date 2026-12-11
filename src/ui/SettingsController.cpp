@@ -16,9 +16,11 @@
 #include "engine/Wheel.h"
 #include "hotkey/WheelHold.h"
 #include "engine/PadEngine.h"
+#include "engine/AppKnowledge.h"
 #include "engine/AppShortcuts.h"
 #include "engine/Automation.h"
 #include "engine/OllamaClient.h"
+#include "engine/Permissions.h"
 #include "engine/SecretStore.h"
 #include "engine/ShellIntegration.h"
 #include "engine/Skills.h"
@@ -51,17 +53,16 @@ constexpr int kWelcomeCount = 4;
 const wchar_t* const kWelcomeKeys[] = { L"Win", L"Alt+Space", L"Ctrl+Space" };
 const wchar_t* const kWelcomeKeyNames[] = { L"Win key", L"Alt+Space", L"Ctrl+Space" };
 
-struct ActionKind { const wchar_t* id; const wchar_t* label; const wchar_t* targetLabel; };
-const ActionKind kActionKinds[] = {
-    { L"open_app",    L"Open an app",                 L"App name" },
-    { L"open_item",   L"Open a file, folder or link", L"Path or link" },
-    { L"snap_window", L"Move the active window",      L"Position" },
-    { L"ask_ai",      L"Ask the AI",                  L"Prompt" },
-    { L"search",      L"Search in Wincast",           L"Search for" },
+// "Move the window…" in the action picker: snap: positions Wincast's window manager knows, with a label each
+const std::pair<const wchar_t*, const wchar_t*> kSnapChoices[] = {
+    { L"left", L"Left half" }, { L"right", L"Right half" }, { L"top", L"Top half" }, { L"bottom", L"Bottom half" },
+    { L"top left", L"Top-left quarter" }, { L"top right", L"Top-right quarter" }, { L"bottom left", L"Bottom-left quarter" },
+    { L"bottom right", L"Bottom-right quarter" }, { L"left third", L"Left third" }, { L"center third", L"Middle third" },
+    { L"right third", L"Right third" }, { L"left two thirds", L"Left two thirds" }, { L"right two thirds", L"Right two thirds" },
+    { L"maximize", L"Maximize" }, { L"almost maximize", L"Almost maximize" }, { L"center", L"Center" }, { L"restore", L"Restore" },
+    { L"minimize", L"Minimize" }, { L"next display", L"Next display" }, { L"previous display", L"Previous display" },
+    { L"always on top", L"Always on top (on / off)" },
 };
-constexpr int kActionKindCount = 5;
-
-const wchar_t* const kPositions[] = { L"left", L"right", L"top", L"bottom", L"maximize", L"minimize", L"center", L"restore" };
 const wchar_t* const kActivationPresets[] = { L"Win", L"Alt+Space", L"Ctrl+Space", L"Ctrl+Alt+Space", L"Ctrl+Shift+Space" };
 const wchar_t* const kWritingPresets[] = { L"Alt+Shift+W", L"Ctrl+Shift+Space", L"Alt+Shift+Space", L"Ctrl+Alt+W", L"" };
 const wchar_t* const kFolderJumpPresets[] = { L"Ctrl+Alt+J", L"Alt+Shift+J", L"Ctrl+Alt+O", L"" };
@@ -169,20 +170,8 @@ int StepValue(int value, int dir, int lo, int hi, int step) {
     return v;
 }
 
-int KindIndex(const std::wstring& id) {
-    for (int i = 0; i < kActionKindCount; ++i) {
-        if (id == kActionKinds[i].id) return i;
-    }
-    return 0;
-}
-
 std::wstring DescribeBinding(const HotkeyBinding& b) {
-    if (!b.label.empty()) return b.label;
-    if (b.type == L"open_app" || b.type == L"open_item") return L"Open " + b.target;
-    if (b.type == L"snap_window") return L"Move window " + b.target;
-    if (b.type == L"ask_ai") return b.target.empty() ? L"Open the AI chat" : L"Ask AI: " + b.target;
-    if (b.type == L"search") return L"Search “" + b.target + L"”";
-    return b.type + L" " + b.target;
+    return b.label.empty() ? Engine::Actions::Title(b.action) : b.label;
 }
 
 std::wstring Capitalised(std::wstring s) {
@@ -482,7 +471,8 @@ std::vector<SettingsRow> SettingsController::BuildSearch() {
     rows.push_back(Row(RowKind::Choice, kDefaultEngine, L"Web search engine", engineName, L"Used by \u201CSearch the web\u201D at the bottom of the results"));
 
     rows.push_back(HeaderRow(L"Show in results"));
-    for (const char* k : { "search_apps", "search_files", "search_calculator", "search_currency", "search_settings_pages", "search_system_commands" })
+    for (const char* k : { "search_apps", "search_files", "search_calculator", "search_currency", "search_emoji", "search_settings_pages",
+                           "search_system_commands" })
         rows.push_back(SchemaRowFor(k));
 
     rows.push_back(HeaderRow(L"When nothing matches"));
@@ -583,6 +573,7 @@ std::vector<SettingsRow> SettingsController::BuildAiAll() {
         cc.tone = exe.empty() ? 3 : 1;
         rows.push_back(std::move(cc));
     }
+    rows.push_back(SchemaRowFor("ai_helper"));
 
     rows.push_back(Row(RowKind::Header, 0, L"Assistant"));
     rows.push_back(ToggleRow(kAiActions, L"Let the AI do things", cfg.enableAiActions,
@@ -619,10 +610,59 @@ std::vector<SettingsRow> SettingsController::BuildAiAll() {
         rows.push_back(std::move(blocked));
     }
     rows.push_back(SchemaRowFor("ai_step_detail"));
+    {
+        SettingsRow background = SchemaRowFor("ai_background");
+        background.enabled = cfg.enableAiActions;
+        rows.push_back(std::move(background));
+        SettingsRow card = SchemaRowFor("ai_progress_card");
+        card.enabled = cfg.enableAiActions;
+        rows.push_back(std::move(card));
+    }
     rows.push_back(SchemaRowFor("ai_notify_done"));
     rows.push_back(SchemaRowFor("ai_web"));
+
+    // ---- Permissions (0.9.4): what the user said the AI may do again without asking ("Always allow this")
+    rows.push_back(HeaderRow(L"Permissions"));
+    {
+        const auto grants = Engine::Permissions::All();
+        if (grants.empty())
+            rows.push_back(Row(RowKind::Note, 0, L"Nothing yet. When the AI asks before opening an app or sending a message to someone, Ctrl+Enter "
+                                                 L"(or typing \"always\") lets it do the same again without asking."));
+        auto date = [](long long t) {
+            const time_t tt = static_cast<time_t>(t);
+            tm local{};
+            localtime_s(&local, &tt);
+            wchar_t buf[32];
+            wcsftime(buf, 32, L"%d %b %Y", &local);
+            return std::wstring(buf[0] == L'0' ? buf + 1 : buf);
+        };
+        auto count = [](size_t n, const wchar_t* one, const wchar_t* many) { return std::to_wstring(n) + L" " + (n == 1 ? one : many); };
+        for (size_t i = 0; i < grants.size() && i < 200; ++i) {
+            const auto& g = grants[i];
+            std::wstring hint = L"Allowed " + date(g.granted);
+            hint += g.uses > 0 ? L" · used " + count(static_cast<size_t>(g.uses), L"time", L"times") + L", last " + date(g.lastUsed) : L" · not used yet";
+            rows.push_back(Row(RowKind::Button, kGrantBase + static_cast<int>(i), g.title.empty() ? g.key.kind + L" " + g.key.app : g.title,
+                               L"Revoke", hint));
+        }
+        const bool confirming = !grants.empty() && GetTickCount64() < m_forgetGrantsUntil;
+        SettingsRow forget = Row(RowKind::Button, kGrantForgetAll, L"Forget all remembered OKs", L"Forget",
+                                 confirming     ? L"Press Enter again to forget " + count(grants.size(), L"permission", L"permissions")
+                                 : grants.empty() ? std::wstring(L"It still asks for anyone else, after reading text you didn't write, for links, "
+                                                                 L"money or files, and after 90 days")
+                                                  : L"The AI asks again before each of these, as it did before");
+        forget.tone = confirming ? 3 : 0;
+        rows.push_back(std::move(forget));
+    }
+
+    // ---- Speed: how much it plans and thinks before it acts (rows for the chosen provider only)
+    rows.push_back(HeaderRow(L"Speed"));
     rows.push_back(SchemaRowFor("ai_planner"));
-    rows.push_back(SchemaRowFor("gemini_native"));
+    if (cfg.aiProvider == L"ollama")
+        rows.push_back(ToggleRow(kThink, L"Let reasoning models think first", cfg.ollamaThink, L"Better answers from models that support it, but slower"));
+    if (cfg.aiProvider == L"gemini") {
+        rows.push_back(SchemaRowFor("gemini_thinking"));
+        rows.push_back(SchemaRowFor("gemini_native"));
+    }
 
     // ---- Connectors: other apps' tools for Wincast's AI
     rows.push_back(Row(RowKind::Header, 0, L"Connectors"));
@@ -721,12 +761,15 @@ std::vector<SettingsRow> SettingsController::BuildAiAll() {
     rows.push_back(SchemaRowFor("ai_save_chats"));
     for (const char* k : { "ai_chat_retention_days", "ai_fresh_chat_minutes", "chat_text_size" }) rows.push_back(SchemaRowFor(k));
     const int saved = Engine::ChatStore::Count();
-    const bool confirming = saved > 0 && GetTickCount64() < m_clearChatsUntil;
+    const bool notes = Engine::AppKnowledge::HasNotes();   // what worked in apps, learned from the chats' tasks
+    const bool confirming = (saved > 0 || notes) && GetTickCount64() < m_clearChatsUntil;
     SettingsRow clear = Row(RowKind::Button, kClearChats, L"Delete all saved chats", L"Delete",
-                            confirming ? L"Press Enter again to delete " + std::to_wstring(saved) + (saved == 1 ? L" chat" : L" chats") + L" for good"
-                                       : (saved == 0 ? std::wstring(L"No saved chats") : std::to_wstring(saved) + (saved == 1 ? L" chat saved" : L" chats saved")));
+                            confirming ? L"Press Enter again to delete " + std::to_wstring(saved) + (saved == 1 ? L" chat" : L" chats") +
+                                             (notes ? L" and what Wincast learned about your apps" : L"") + L" for good"
+                                       : (saved == 0 ? std::wstring(L"No saved chats") : std::to_wstring(saved) + (saved == 1 ? L" chat saved" : L" chats saved")) +
+                                             (notes ? L" · also forgets what worked in your apps" : L""));
     clear.tone = confirming ? 3 : 0;
-    clear.enabled = saved > 0;
+    clear.enabled = saved > 0 || notes;
     rows.push_back(std::move(clear));
 
     if (cfg.aiProvider == L"ollama") {
@@ -737,7 +780,6 @@ std::vector<SettingsRow> SettingsController::BuildAiAll() {
                                             : std::to_wstring(models.size()) + (models.size() == 1 ? L" model installed" : L" models installed");
     rows.push_back(Row(RowKind::Choice, kModel, L"Model", modelValue, modelHint));
     rows.push_back(ToggleRow(kGpu, L"Use the GPU only", cfg.ollamaGpuOnly, L"Much faster than the CPU; the model must fit in video memory"));
-    rows.push_back(ToggleRow(kThink, L"Let reasoning models think first", cfg.ollamaThink, L"Better answers from models that support it, but slower"));
     rows.push_back(Row(RowKind::Number, kNumCtx, L"Memory of the conversation", std::to_wstring(cfg.ollamaNumCtx) + L" tokens",
                        L"How much of the chat the model can see. Longer uses more memory; older messages are dropped to fit"));
     rows.push_back(Row(RowKind::Number, kKeepAlive, L"Keep the model loaded",
@@ -786,6 +828,16 @@ std::vector<SettingsRow> SettingsController::BuildHotkeys() {
         chord(kClipKey, L"Clipboard history", cfg.clipboardHotkey, defaults.clipboardHotkey, hk.ClipboardStatus(), L"Everything you copied, from any app");
         chord(kFolderJumpKey, L"Folder jump", cfg.folderJumpHotkey, defaults.folderJumpHotkey, hk.FolderJumpStatus(),
               L"In an Open or Save dialog: jump to a folder you have open in File Explorer");
+    }
+
+    rows.push_back(HeaderRow(L"Hyper key"));
+    rows.push_back(SchemaRowFor("hyper_key"));
+    rows.push_back(SchemaRowFor("hyper_tap"));
+    if (cfg.hyperKey != L"off") {
+        rows.push_back(Row(RowKind::Note, 0, L"Hold Caps Lock and press a key: add shortcuts below as Hyper+K (or press them while recording).",
+                           cfg.hyperKey == L"all" ? L"Windows keeps a few Ctrl+Alt+Shift+Win shortcuts for Office (W, X, P, O, T, N, D, L, Y): "
+                                                    L"pick other letters, or use Ctrl+Alt+Shift only."
+                                                  : L"Ctrl+Alt+Shift is AltGr+Shift on some keyboard layouts: pick keys that don't type a character there."));
     }
 
     rows.push_back(HeaderRow(L"Your shortcuts", kAddHotkey));
@@ -859,28 +911,15 @@ std::vector<SettingsRow> SettingsController::BuildEditor() {
     std::vector<SettingsRow> rows;
     rows.push_back(Row(RowKind::Header, 0, m_editIndex < 0 ? L"New shortcut" : L"Edit shortcut"));
 
-    const int kind = KindIndex(m_draft.type);
-    rows.push_back(Row(RowKind::Choice, kEdType, L"When I press it", kActionKinds[kind].label));
-
-    if (m_draft.type == L"snap_window") {
-        rows.push_back(Row(RowKind::Choice, kEdTarget, L"Move the window", m_draft.target.empty() ? L"left" : m_draft.target));
-    } else {
-        SettingsRow target = Row(RowKind::Text, kEdTarget, kActionKinds[kind].targetLabel, m_draft.target);
-        if (m_draft.type == L"open_app") {
-            if (m_draft.target.empty()) {
-                target.hint = L"Type the name of any installed app";
-            } else {
-                auto apps = Engine::AppScanner::Instance().SearchApps(m_draft.target, 1);
-                if (apps.empty()) { target.hint = L"No installed app matches yet"; target.tone = 2; }
-                else { target.hint = L"→ " + apps[0].title; target.tone = 1; }
-            }
-        } else if (m_draft.type == L"open_item") {
-            target.hint = L"A folder, a file, or a web address (https://...)";
-        } else if (m_draft.type == L"ask_ai") {
-            target.hint = L"Leave empty to just open the AI chat. Words like “clipboard” work too";
-        }
-        rows.push_back(std::move(target));
+    // the same actions a controller button or a wheel slice can have: an app, a link, a prompt, volume, a macro...
+    SettingsRow action = Row(RowKind::Button, kEdType, L"When I press it", m_draft.action.empty() ? L"Choose…" : Engine::Actions::Title(m_draft.action),
+                             m_draft.action.empty() ? std::wstring(L"Open an app or a link, ask the AI, a key combination, a macro, volume…")
+                                                    : Engine::Actions::Description(m_draft.action));
+    if (m_draft.action.rfind(L"app:", 0) == 0) {
+        auto apps = Engine::AppScanner::Instance().SearchApps(Engine::Actions::ParamValue(m_draft.action), 1);
+        if (apps.empty()) { action.hint = L"No installed app matches “" + Engine::Actions::ParamValue(m_draft.action) + L"”"; action.tone = 2; }
     }
+    rows.push_back(std::move(action));
 
     SettingsRow capture = Row(RowKind::Capture, kEdCapture, L"Shortcut");
     if (m_capturing) {
@@ -1565,9 +1604,21 @@ void SettingsController::CommitTextEdit() {
             cfg.aiFolders.push_back(n);
         }
         Commit(Change::Other);
-    } else if (m_textRowId == kEdTarget) {
-        m_draft.target = value;
-        m_rows = BuildRows();
+    } else if (m_textRowId == kPickOpen || m_textRowId == kPickAsk || m_textRowId == kPickSearch) {
+        // the picker's typed actions: a link or path, a prompt, a search
+        std::wstring id;
+        if (m_textRowId == kPickOpen) {
+            if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);   // "Copy as path"
+            if (!value.empty()) id = L"open:" + value;
+        } else if (m_textRowId == kPickAsk) {
+            id = value.empty() ? L"wincast_ai" : L"ai:" + value;
+        } else if (!value.empty()) {
+            id = L"search:" + value;
+        }
+        if (id.empty()) { Toast(L"Type something first"); m_rows = BuildRows(); return; }
+        auto apply = m_pickApply;
+        ClosePicker();
+        if (apply) apply(id);
     }
 }
 
@@ -1835,6 +1886,7 @@ void SettingsController::Activate(int rowIndex, int dir) {
             }
             m_clearChatsUntil = 0;
             const int n = Engine::ChatStore::RemoveAll();
+            Engine::AppKnowledge::ForgetNotes();
             Toast(n == 1 ? std::wstring(L"1 chat deleted") : std::to_wstring(n) + L" chats deleted");
             RebuildRows();
             break;
@@ -1842,7 +1894,7 @@ void SettingsController::Activate(int rowIndex, int dir) {
         case kGpu: cfg.ollamaGpuOnly = !cfg.ollamaGpuOnly; Commit(Change::Other); break;
         case kThink: cfg.ollamaThink = !cfg.ollamaThink; Commit(Change::Other); break;
         case kNumCtx:
-            cfg.ollamaNumCtx = StepValue(cfg.ollamaNumCtx, dir, 2048, 32768, 1024);
+            cfg.ollamaNumCtx = StepValue(cfg.ollamaNumCtx, dir, 8192, 32768, 1024);
             Commit(Change::Other);
             Toast(L"The model reloads once with the new size");
             break;
@@ -1916,22 +1968,11 @@ void SettingsController::Activate(int rowIndex, int dir) {
         case kAddHotkey: OpenEditor(-1); break;
 
         // ---- Shortcut editor
-        case kEdType: {
-            int idx = Wrap(KindIndex(m_draft.type), dir, kActionKindCount);
-            m_draft.type = kActionKinds[idx].id;
-            if (m_draft.type == L"snap_window") m_draft.target = L"left";
-            else if (IndexOf(kPositions, m_draft.target) >= 0) m_draft.target.clear();
-            m_rows = BuildRows();
-            break;
-        }
-        case kEdTarget:
-            if (m_draft.type == L"snap_window") {
-                int idx = Wrap(std::max(0, IndexOf(kPositions, m_draft.target)), dir, 8);
-                m_draft.target = kPositions[idx];
+        case kEdType:
+            OpenPicker(L"Shortcut · when I press it", m_draft.action, false, [this](const std::wstring& id) {
+                m_draft.action = id;
                 m_rows = BuildRows();
-            } else {
-                BeginTextEdit(kEdTarget, m_draft.target);
-            }
+            });
             break;
         case kEdCapture: BeginCapture(); break;
         case kEdSave: if (CanSaveDraft()) SaveDraft(); break;
@@ -1957,7 +1998,6 @@ void SettingsController::OpenEditor(int bindingIndex) {
         if (m_hasChord) ValidateDraft();
     } else {
         m_draft = HotkeyBinding{};
-        m_draft.type = L"open_app";
     }
     m_selected = 1;
     m_scroll = 0.0f;
@@ -2114,15 +2154,13 @@ void SettingsController::ValidateDraft() {
 
 bool SettingsController::CanSaveDraft() const {
     if (!m_hasChord || m_chordSeverity == 2) return false;
-    if (m_draft.type == L"ask_ai") return true;
-    return !Util::TrimW(m_draft.target).empty();
+    return !m_draft.action.empty() && Engine::Actions::IsKnown(m_draft.action);
 }
 
 void SettingsController::SaveDraft() {
     auto& cfg = ConfigManager::Instance().GetMutableConfig();
     HotkeyBinding b = m_draft;
     b.keys = Hotkey::FormatChord(m_chordMods, m_chordVk);
-    b.target = Util::TrimW(b.target);
     if (m_editIndex >= 0 && m_editIndex < static_cast<int>(cfg.hotkeys.size())) cfg.hotkeys[static_cast<size_t>(m_editIndex)] = b;
     else cfg.hotkeys.push_back(b);
 
@@ -2238,6 +2276,35 @@ std::wstring PrettyChord(const std::wstring& chord) {
 
 } // namespace
 
+const wchar_t* SettingsController::TypedPickPrefix(int rowId) {
+    switch (rowId) {
+        case kPickApp: return L"app:";
+        case kPickOpen: return L"open:";
+        case kPickAsk: return L"ai:";
+        case kPickSearch: return L"search:";
+        case kPickSkill: return L"skill:";
+        case kPickSnap: return L"snap:";
+        default: return nullptr;
+    }
+}
+
+bool SettingsController::IsPickRow(int rowId) {
+    return (rowId >= kPickBase && rowId != kPickKeys) || TypedPickPrefix(rowId) != nullptr;
+}
+
+void SettingsController::OpenSubPicker(const std::wstring& title, std::vector<PickExtra> extras, const std::wstring& note) {
+    // the second step of "Open an app…" and the like: same slot, same apply; Esc goes back to the page, as from the picker
+    const int returnSelected = m_pickReturnSelected;
+    const float returnScroll = m_pickReturnScroll;
+    auto apply = m_pickApply;
+    const std::wstring current = m_pickCurrent;
+    const bool forPad = m_pickForPad;
+    m_pickExtrasNote = note;
+    OpenPicker(m_pickTitle + L" · " + title, current, forPad, std::move(apply), std::move(extras), true);
+    m_pickReturnSelected = returnSelected;
+    m_pickReturnScroll = returnScroll;
+}
+
 void SettingsController::OpenPicker(const std::wstring& title, const std::wstring& current, bool forPad,
                                     std::function<void(const std::wstring&)> apply, std::vector<PickExtra> extras, bool extrasOnly) {
     m_pickExtras = std::move(extras);
@@ -2257,6 +2324,7 @@ void SettingsController::OpenPicker(const std::wstring& title, const std::wstrin
         const int id = m_rows[i].id;
         if (id >= kPickBase && static_cast<size_t>(id - kPickBase) < m_pickIds.size() && m_pickIds[id - kPickBase] == current) { m_selected = i; break; }
         if (id >= kPickExtraBase && static_cast<size_t>(id - kPickExtraBase) < m_pickExtraIds.size() && m_pickExtraIds[id - kPickExtraBase] == current) { m_selected = i; break; }
+        if (!m_pickExtrasOnly && TypedPickPrefix(id) && Engine::Actions::ParamPrefix(current) == TypedPickPrefix(id)) { m_selected = i; break; }
     }
     NormalizeSelection(1);
     m_scroll = 0.0f;
@@ -2282,7 +2350,7 @@ void SettingsController::PickerFilterChanged() {
     m_rows = BuildRows();
     // the first action that matches, so Enter picks the best hit right away
     m_selected = 0;
-    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) if (m_rows[i].id >= kPickBase && m_rows[i].id != kPickKeys) { m_selected = i; break; }
+    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) if (IsPickRow(m_rows[i].id)) { m_selected = i; break; }
     NormalizeSelection(1);
     m_scroll = 0.0f;
     m_ensuredSelected = -1;
@@ -2339,6 +2407,54 @@ std::vector<SettingsRow> SettingsController::BuildPicker() {
         }
     }
     if (m_pickExtrasOnly) return rows;
+
+    std::vector<std::wstring> words;
+    {
+        std::wstring w;
+        for (wchar_t c : Util::ToLowerW(m_pickFilter) + L" ") { if (c == L' ') { if (!w.empty()) words.push_back(w); w.clear(); } else w += c; }
+    }
+    // typed a name: the installed apps it matches, ready to open ("whats" -> Open WhatsApp)
+    if (!words.empty()) {
+        bool header = false;
+        for (const auto& app : Engine::AppScanner::Instance().SearchApps(m_pickFilter, 4)) {
+            const std::wstring id = L"app:" + app.title;
+            if (!header) { rows.push_back(Row(RowKind::Header, 0, L"Apps")); header = true; }
+            SettingsRow r = Row(RowKind::Button, kPickExtraBase + static_cast<int>(m_pickExtraIds.size()), L"Open " + app.title,
+                                id == m_pickCurrent ? L"Current" : L"", L"Opens it, switches to it when it's open, minimizes it when it's in front");
+            if (id == m_pickCurrent) r.tone = 4;
+            rows.push_back(std::move(r));
+            m_pickExtraIds.push_back(id);
+        }
+    }
+    // actions with a value of their own: an app, a link, a prompt, a search, a skill, a window position
+    {
+        struct Typed { int id; const wchar_t* title; const wchar_t* hint; const wchar_t* words; RowKind kind; };
+        const Typed kTyped[] = {
+            { kPickApp, L"Open an app…", L"Opens it, switches to it when it's open, minimizes it when it's in front",
+              L"app open program launch start switch", RowKind::Button },
+            { kPickOpen, L"Open a link, file or folder…", L"Type a web address, or the path of a file or folder",
+              L"open link url website web page file folder path document", RowKind::Text },
+            { kPickAsk, L"Ask the AI…", L"Type what to ask; left empty, it opens the AI chat", L"ai ask prompt chat assistant question", RowKind::Text },
+            { kPickSearch, L"Search in Wincast…", L"Opens Wincast with your words typed in", L"search find wincast query look", RowKind::Text },
+            { kPickSkill, L"Run a skill…", L"One of your own commands (skills)", L"skill command run custom", RowKind::Button },
+            { kPickSnap, L"Move the window…", L"Left half, a corner, a third, the next display…",
+              L"window snap move layout half third corner display monitor maximize", RowKind::Button },
+        };
+        const std::wstring curPrefix = A::ParamPrefix(m_pickCurrent);
+        bool header = false;
+        for (const auto& t : kTyped) {
+            const std::wstring hay = Util::ToLowerW(std::wstring(t.title) + L" " + t.words);
+            bool all = true;
+            for (const auto& word : words) if (hay.find(word) == std::wstring::npos) { all = false; break; }
+            if (!all) continue;
+            if (!header) { rows.push_back(Row(RowKind::Header, 0, L"Open, ask or run")); header = true; }
+            const bool current = curPrefix == TypedPickPrefix(t.id);
+            SettingsRow r = Row(t.kind, t.id, t.title, current ? A::ParamValue(m_pickCurrent) : std::wstring(),
+                                current ? L"Now: " + A::Title(m_pickCurrent) + (t.kind == RowKind::Text ? L". Enter changes it" : L"") : std::wstring(t.hint));
+            if (current) r.tone = 4;
+            rows.push_back(std::move(r));
+        }
+    }
     if (m_pickFilter.empty() || std::wstring(L"keys combination shortcut press").find(Util::ToLowerW(m_pickFilter)) != std::wstring::npos) {
         const bool recording = m_capturing && m_captureForPick;
         SettingsRow keys = Row(RowKind::Button, kPickKeys, L"Press keys of your own", recording ? L"Press keys…" : L"Record",
@@ -2370,6 +2486,39 @@ std::vector<SettingsRow> SettingsController::BuildPicker() {
 }
 
 bool SettingsController::ActivatePicker(const SettingsRow& row) {
+    namespace A = Engine::Actions;
+    const std::wstring current = A::ParamPrefix(m_pickCurrent) == TypedPickPrefix(row.id) ? A::ParamValue(m_pickCurrent) : std::wstring();
+    if (row.id == kPickOpen || row.id == kPickAsk || row.id == kPickSearch) {
+        BeginTextEdit(row.id, current);   // CommitTextEdit picks "open:" / "ai:" / "search:" with what was typed
+        m_rows = BuildRows();
+        return true;
+    }
+    if (row.id == kPickApp) {
+        std::vector<PickExtra> extras;
+        for (const auto& app : Engine::AppScanner::Instance().AllApps())
+            extras.push_back({ L"", app.title, L"", app.subtitle, L"app:" + app.title });
+        if (extras.empty()) { Toast(L"Wincast is still finding your apps. Try again in a moment"); return true; }
+        OpenSubPicker(L"Open an app", std::move(extras), L"Every app installed on this PC");
+        return true;
+    }
+    if (row.id == kPickSkill) {
+        std::vector<PickExtra> extras;
+        for (const auto& sk : Engine::Skills::All()) {
+            const bool needsWords = sk.target.find(L"{query}") != std::wstring::npos || sk.args.find(L"{query}") != std::wstring::npos;
+            extras.push_back({ L"", sk.name, sk.trigger,
+                               needsWords ? L"Opens Wincast with “" + sk.trigger + L" ” typed in, for your words" : std::wstring(L"Runs at once"),
+                               L"skill:" + sk.trigger });
+        }
+        if (extras.empty()) { Toast(L"No skills yet. A skill is a small file in Wincast's skills folder"); return true; }
+        OpenSubPicker(L"Run a skill", std::move(extras), L"Your skills");
+        return true;
+    }
+    if (row.id == kPickSnap) {
+        std::vector<PickExtra> extras;
+        for (const auto& [pos, label] : kSnapChoices) extras.push_back({ L"", label, L"", L"", std::wstring(L"snap:") + pos });
+        OpenSubPicker(L"Move the window", std::move(extras), L"Acts on the window in front when you press it");
+        return true;
+    }
     if (row.id == kPickKeys) {
         m_captureForPick = true;   // before BeginCapture, so the rows it rebuilds show the recording
         BeginCapture();
@@ -2578,6 +2727,7 @@ std::vector<SettingsRow> SettingsController::BuildController() {
                                            : L"For \u201C" + app + L"\u201D: the AI reads its shortcuts and suggests buttons; you choose what to keep");
         make.enabled = !m_layoutBusy && !app.empty();
         rows.push_back(std::move(make));
+        rows.push_back(AiLinkRow(L"Layouts are made by the helper AI (the chat's own unless you pick one). Change it in Settings › AI", true));
     }
     if (chosen.custom)
         rows.push_back(Row(RowKind::Button, kPadProfileDelete, L"Remove this app", L"Remove", L"Its buttons go back to everywhere"));
@@ -2905,20 +3055,13 @@ bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
             if (current.empty()) current = kAsEverywhere;
         }
         if (!exe.empty() && exe != L"wincast") {
-            namespace S = Engine::AppShortcuts;
-            std::wstring source;
-            auto list = S::ForApp(exe, &source);
-            if (HWND w = WindowOfApp(exe, m_services.previousWindow ? m_services.previousWindow() : nullptr)) {
-                std::vector<S::Shortcut> menus;
-                for (const auto& m : Engine::Automation::MenuShortcuts(w)) {
-                    const std::wstring chord = Pad::LayoutAi::FindChord(m.accel);
-                    if (!chord.empty()) menus.push_back({ m.group.empty() ? std::wstring(L"Menu") : m.group, m.name, chord });
-                }
-                if (!menus.empty()) source += std::wstring(source.empty() ? L"" : L" and ") + L"its menus";
-                S::Merge(list, menus);
-            }
+            // the same knowledge the layout AI gets, without reading the window live (earlier reads are remembered)
+            const auto known = Engine::AppKnowledge::Quick(exe, WindowOfApp(exe, m_services.previousWindow ? m_services.previousWindow() : nullptr));
+            const auto& list = known.shortcuts;
+            const std::wstring& source = known.source;
             const std::wstring app = AppTitleFor(exe);
-            for (const auto& s : list) extras.push_back({ app + L" \u00B7 " + s.group, s.name, PrettyChord(s.keys), L"", L"keys:" + s.keys });
+            for (const auto& s : list)
+                extras.push_back({ app + L" \u00B7 " + s.group, s.name, PrettyChord(s.keys), s.context.empty() ? std::wstring() : L"In " + s.context, L"keys:" + s.keys });
             note = list.empty() ? L"No shortcuts known for " + app + L": open it, then Wincast, to read its menus; or record keys below"
                                 : L"From " + source + (list.size() > 250 ? L"" : L". Type to search them");
         }
@@ -3109,16 +3252,6 @@ bool SettingsController::ActivateController(const SettingsRow& row, int dir) {
 
 namespace {
 int BitCount(uint32_t v) { int n = 0; for (; v; v &= v - 1) ++n; return n; }
-
-// What a macro step can run: every catalog action except Wincast's own held features and other macros
-std::vector<std::wstring> MacroActions() {
-    std::vector<std::wstring> out;
-    for (const auto& id : Engine::Actions::PickList()) {
-        if (id.empty() || id.rfind(L"macro:", 0) == 0 || id == L"wincast_dwim" || Engine::Actions::IsDestructive(id)) continue;
-        out.push_back(id);
-    }
-    return out;
-}
 } // namespace
 
 void SettingsController::OnPaddleCaptured(uint32_t buttons, bool together) {
@@ -3164,7 +3297,7 @@ void SettingsController::OpenMacroEditor(int index) {
         m_macroIndex = -1;
     }
     m_macroEditing = true;
-    m_macroActionPick = 0;
+
     m_selected = 0;
     m_scroll = 0.0f;
     m_rows = BuildRows();
@@ -3202,10 +3335,8 @@ std::vector<SettingsRow> SettingsController::BuildMacroEditor() {
     swprintf_s(wait, L"%.1f s", m_macroWaitMs / 1000.0);
     rows.push_back(Row(RowKind::Number, kMacWaitLen, L"Pause length", wait));
     rows.push_back(Row(RowKind::Button, kMacAddWait, L"Add the pause", L"Add", L"Gives an app time to open a menu or a window"));
-    const auto actions = MacroActions();
-    const std::wstring pick = actions.empty() ? std::wstring() : actions[std::min(m_macroActionPick, actions.size() - 1)];
-    rows.push_back(Row(RowKind::Choice, kMacAction, L"Action", Engine::Actions::Title(pick), L"Left / right to pick any controller action"));
-    rows.push_back(Row(RowKind::Button, kMacAddAction, L"Add the action", L"Add"));
+    rows.push_back(Row(RowKind::Button, kMacAddAction, L"Action", L"Add…",
+                       L"Anything a button can do: open an app or a link, ask the AI, volume, a Wincast feature…"));
 
     rows.push_back(Row(RowKind::Header, 0, L""));
     rows.push_back(Row(RowKind::Button, kMacSave, L"Save macro", L"Save", L"Then give it to a button: macros are at the top of every button's list"));
@@ -3248,21 +3379,21 @@ bool SettingsController::ActivateMacro(const SettingsRow& row, int dir) {
             m_rows = BuildRows();
             return true;
         }
-        case kMacAction: {
-            const auto actions = MacroActions();
-            if (!actions.empty()) m_macroActionPick = static_cast<size_t>(Wrap(static_cast<int>(std::min(m_macroActionPick, actions.size() - 1)), dir, static_cast<int>(actions.size())));
-            m_rows = BuildRows();
-            return true;
-        }
         case kMacAddAction: {
             if (full()) return true;
-            const auto actions = MacroActions();
-            if (actions.empty()) return true;
-            M::Step st;
-            st.kind = M::Step::Kind::Action;
-            st.value = actions[std::min(m_macroActionPick, actions.size() - 1)];
-            m_macroDraft.steps.push_back(std::move(st));
-            m_rows = BuildRows();
+            // the same picker as every button, wheel slice and keyboard shortcut
+            OpenPicker(L"Macro · add an action", L"", true, [this](const std::wstring& id) {
+                namespace M = Engine::Pad::Macros;
+                if (id.empty()) return;
+                if (id.rfind(L"macro:", 0) == 0) { Toast(L"A macro can't run another macro"); return; }
+                if (id == L"wincast_dwim" || Engine::Actions::IsDestructive(id)) { Toast(L"That one can't be a macro step"); return; }
+                if (m_macroDraft.steps.size() >= M::kMaxSteps) return;
+                M::Step st;
+                if (id.rfind(L"keys:", 0) == 0) { st.kind = M::Step::Kind::Keys; st.value = id.substr(5); }
+                else { st.kind = M::Step::Kind::Action; st.value = id; }
+                m_macroDraft.steps.push_back(std::move(st));
+                m_rows = BuildRows();
+            });
             return true;
         }
         case kMacSave: {
@@ -3428,8 +3559,13 @@ std::vector<SettingsRow> SettingsController::BuildWelcome() {
             } else if (models > 0) {
                 note(L"Ollama is ready with " + std::to_wstring(models) + (models == 1 ? L" model" : L" models"),
                      L"It runs AI on this PC: private and free. Type /ai and a question to try it");
+            } else if (cfg.ollamaAutoStart && Engine::OllamaClient::InstalledLocally() && Engine::OllamaClient::HasModelFilesOnDisk()) {
+                // Installed with models but not running yet: Wincast starts it on the first question
+                note(L"Ollama is installed on this PC", L"Wincast starts it when you ask. Type /ai and a question; the first answer takes a moment");
             } else {
-                note(L"Ollama isn't installed or has no models yet", status.empty() ? std::wstring(L"Ollama runs AI models on this PC: private and free") : status);
+                note(Engine::OllamaClient::InstalledLocally() ? L"Ollama is installed but has no models yet"
+                                                              : L"Ollama isn't installed yet",
+                     status.empty() ? std::wstring(L"Ollama runs AI models on this PC: private and free") : status);
                 rows.push_back(Row(RowKind::Button, kWelcomeOllama, L"Get Ollama", L"Open website",
                                    L"Install it, then pick a model in Settings > AI"));
             }

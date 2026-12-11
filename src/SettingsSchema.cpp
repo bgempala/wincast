@@ -1,4 +1,5 @@
 #include "SettingsSchema.h"
+#include "engine/OllamaClient.h"
 #include "ui/Themes.h"
 #include "utils/StringUtil.h"
 #include <algorithm>
@@ -74,6 +75,20 @@ std::vector<Setting> Build() {
         s.legacy = true;
         v.push_back(std::move(s));
     }
+    // Christmas: the theme, then what comes with it (the rows below it grey out while it's off)
+    v.push_back(Toggle("christmas_theme", L"appearance", L"Christmas theme",
+                       L"Evergreen while Wincast is dark, Snowfall while it's light. Your own theme picks come back when it's off",
+                       &AppConfig::christmasTheme, Apply::Theme));
+    v.push_back(Toggle("snow", L"appearance", L"Snow",
+                       L"Falls, settles on buttons and keys, and moves when you type, move between options or move the mouse",
+                       &AppConfig::snow, Apply::Theme));
+    v.push_back(TextChoice("snow_amount", L"appearance", L"Snow amount", L"How many flakes fall at once", &AppConfig::snowAmount,
+                           { T(L"light", L"Light"), T(L"medium", L"Medium"), T(L"heavy", L"Heavy") }, Apply::Theme, true));
+    v.push_back(Toggle("fairy_lights", L"appearance", L"Fairy lights", L"Twinkling lights along the top of the window",
+                       &AppConfig::fairyLights, Apply::Theme));
+    v.push_back(TextChoice("after_christmas", L"appearance", L"After Christmas",
+                           L"On 7 January: go back to your usual theme, or keep the Christmas one",
+                           &AppConfig::afterChristmas, { T(L"switch", L"Go back"), T(L"keep", L"Keep") }, Apply::Theme, true));
     {
         auto s = Toggle("gpu_rendering", L"appearance", L"Draw with the GPU",
                         L"Looks identical. Off keeps Wincast at about 12 MB; on adds about 45 MB for the graphics driver",
@@ -106,6 +121,7 @@ std::vector<Setting> Build() {
     v.push_back(Toggle("search_files", L"search", L"Files and folders", L"From Everything or Windows Search", &AppConfig::searchFiles));
     v.push_back(Toggle("search_calculator", L"search", L"Calculator", L"Maths and units as you type: 12% of 80, 5 km in mi", &AppConfig::searchCalculator));
     v.push_back(Toggle("search_currency", L"search", L"Currency", L"100 usd in inr (rates fetched once a day)", &AppConfig::searchCurrency));
+    v.push_back(Toggle("search_emoji", L"search", L"Emoji and symbols", L"emoji heart, :fire, symbol arrow. Enter pastes it into your app", &AppConfig::searchEmoji));
     v.push_back(Toggle("search_settings_pages", L"search", L"Windows settings pages", L"Bluetooth, Display, Sound…", &AppConfig::searchSettingsPages));
     v.push_back(Toggle("search_system_commands", L"search", L"System commands", L"Lock, sleep, empty the Recycle Bin, volume…", &AppConfig::searchSystemCommands));
     v.push_back(Toggle("files_first", L"search", L"Files before apps", L"When both match, list files first", &AppConfig::filesFirst));
@@ -136,6 +152,14 @@ std::vector<Setting> Build() {
     }
     v.push_back(TextChoice("snippet_expand", L"snippets", L"Expand", L"After a space lets you type words that start with a keyword",
                            &AppConfig::snippetExpand, { T(L"immediately", L"Right away"), T(L"space", L"After a space") }, Apply::Other, true));
+
+    // ---- Hyper key (Caps Lock as several modifiers)
+    v.push_back(TextChoice("hyper_key", L"hotkeys", L"Caps Lock as Hyper", L"Held, Caps Lock presses several modifier keys at once, so Hyper shortcuts never clash with apps",
+                           &AppConfig::hyperKey,
+                           { T(L"off", L"Off"), T(L"all", L"Ctrl+Alt+Shift+Win"), T(L"meh", L"Ctrl+Alt+Shift") }, Apply::Hotkeys));
+    v.push_back(TextChoice("hyper_tap", L"hotkeys", L"Caps Lock tapped alone", L"What a quick press without another key does",
+                           &AppConfig::hyperTap,
+                           { T(L"caps_lock", L"Caps Lock, as before"), T(L"escape", L"Escape"), T(L"none", L"Nothing") }, Apply::Hotkeys));
 
     // ---- Writing tools
     v.push_back(TextChoice("writing_enter", L"writing", L"Enter", L"What Enter does with a finished result", &AppConfig::writingEnter,
@@ -178,9 +202,26 @@ std::vector<Setting> Build() {
     v.push_back(TextChoice("ai_step_detail", L"ai", L"Show steps", L"What the chat shows while the AI works", &AppConfig::aiStepDetail,
                            { T(L"detailed", L"Every step"), T(L"summary", L"A summary") }, Apply::Other, true));
     v.push_back(Toggle("ai_notify_done", L"ai", L"Tell me when it's done", L"A Windows notification when a task finishes while Wincast is hidden", &AppConfig::aiNotifyDone));
+    v.push_back(Toggle("ai_background", L"ai", L"Work in the background", L"Clicks and fills in boxes without bringing the app to the front, so you can keep "
+                       L"working. Keys, Enter and mouse steps wait until you pause, and your window comes back when it's done", &AppConfig::aiBackground));
+    v.push_back(Toggle("ai_progress_card", L"ai", L"Show progress while it works", L"A small card in the corner while Wincast is hidden: the app, a "
+                       L"picture of it and the last steps, with Take over and Stop", &AppConfig::aiProgressCard));
     v.push_back(Toggle("ai_web", L"ai", L"Let the AI read the web", L"It can search (Bing, DuckDuckGo) and read public pages to answer. What it reads can't make it act without asking", &AppConfig::aiWeb));
-    v.push_back(Toggle("ai_planner", L"ai", L"Plan with Gemini", L"With a local model, Gemini writes a short plan for longer tasks first (the request goes to Google). Needs a Gemini key; one request per task", &AppConfig::aiPlanner));
+    {
+        auto s = TextChoice("ai_helper", L"ai", L"Helper AI", L"Writes plans for longer tasks and makes controller layouts. Same as chat uses the AI above; "
+                            L"another one gets those requests (and their text)", &AppConfig::aiHelper, { T(L"", L"Same as chat") });
+        s.moreOptions = [] {
+            std::vector<Option> out;
+            for (const auto& [value, label] : Engine::OllamaClient::HelperChoices()) if (!value.empty()) out.push_back(T(value, label));
+            return out;
+        };
+        v.push_back(std::move(s));
+    }
+    v.push_back(Toggle("ai_planner", L"ai", L"Plan first", L"For longer tasks the helper AI writes a short plan before the chat starts. Only with a helper AI "
+                       L"apart from the chat's; one request per task", &AppConfig::aiPlanner));
     v.push_back(Toggle("gemini_native", L"ai", L"Gemini's own connection", L"Talk to Gemini through Google's own API instead of its OpenAI-compatible one", &AppConfig::geminiNative));
+    v.push_back(TextChoice("gemini_thinking", L"ai", L"Gemini thinking", L"How long Gemini thinks before each step. Low is the fastest; higher can plan better but a step takes much longer",
+                           &AppConfig::geminiThinking, { T(L"low", L"Low"), T(L"medium", L"Medium"), T(L"high", L"High"), T(L"auto", L"Model default") }));
     return v;
 }
 
@@ -306,7 +347,6 @@ void Load(const Util::JsonValue& root, AppConfig& c) {
         }
     }
     if (root.contains("ai_about_me") && root["ai_about_me"].is_string()) c.aiAboutMe = Util::ToWide(root["ai_about_me"].as_string()).substr(0, 2000);
-    if (root.contains("writing_model") && root["writing_model"].is_string()) c.writingModel = Util::ToWide(root["writing_model"].as_string());
     if (root.contains("aliases") && root["aliases"].is_object()) {
         c.aliases.clear();
         for (const auto& [k, val] : root["aliases"].as_object()) {
@@ -331,7 +371,7 @@ void Save(const AppConfig& c, Util::JsonValue& root) {
         root[l.key] = arr;
     }
     root["ai_about_me"] = Util::ToUtf8(c.aiAboutMe);
-    root["writing_model"] = Util::ToUtf8(c.writingModel);
+    root.as_object().erase("writing_model");   // gone: writing tools use the chat's AI (Settings > AI)
     Util::JsonValue::ObjectType aliases;
     for (const auto& a : c.aliases) aliases[Util::ToUtf8(a.alias)] = Util::JsonValue(Util::ToUtf8(a.target));
     root["aliases"] = Util::JsonValue(aliases);

@@ -31,8 +31,67 @@
     <h1>Changelog</h1>
     <p class="lead">What changed in each version of Wincast.</p>
 
+    <section class="release" aria-labelledby="v0-9-4">
+      <h2 id="v0-9-4" class="first">0.9.4 <span class="badge">11 Dec 2026</span></h2>
+      <p>A Christmas theme with real falling snow, an AI that lands its clicks in any app and asks you less, and one AI everywhere.</p>
+
+      <h3>Christmas theme</h3>
+      <ul>
+        <li><strong>Snow that reacts to you.</strong> Flakes fall and settle on the search bar, rows, buttons, switches and keys. Typing blows a gust from the caret, Backspace blows it back, the snow rides along as you move between options, a key you press shakes off its snow, and the mouse pushes flakes and brushes snow away. Fairy lights twinkle along the top of the window.</li>
+        <li><strong>Evergreen</strong> (pine and cranberry) while Wincast is dark, <strong>Snowfall</strong> (white and deep red) while it's light.</li>
+        <li><strong>On for everyone from 1 December to 6 January.</strong> Your own theme is kept and comes back on 7 January, or as soon as you turn Christmas off. Choose "Keep" under After Christmas to stay festive.</li>
+        <li>Turn it off or tune it in Settings › Appearance › Christmas: snow on or off, how much snow, fairy lights.</li>
+        <li>Light on your PC: about 1.5 ms of drawing per frame, nothing while Wincast is hidden, and the snow holds still with Reduce motion, on battery saver and while a full-screen app or presentation runs.</li>
+      </ul>
+
+      <h3>The AI lands its clicks, in any app</h3>
+      <ul>
+        <li><strong>The right control, or none.</strong> Buttons and chat rows are matched by name with a ranking, and when two fit equally well the AI is told both names instead of clicking a guess. Chat rows without a name are recognised by their texts.</li>
+        <li><strong>Lists that moved are handled.</strong> If a chat list reorders between looking and clicking, Wincast finds the same row again instead of clicking whatever is there now, and checks it once more just before acting.</li>
+        <li>Aimed clicks: the mouse aims at the part of a control that is actually showing, scaled for your display, and clicking text on screen never takes the first of several matches.</li>
+        <li><strong>Typing stops the moment another app comes to the front,</strong> checked before every piece of text and every shortcut, so keys never land in the wrong window.</li>
+        <li>On Wincast's own test windows it now gets every step right (49 of 49; before these changes, 24 of 43), with no wrong clicks and steps more than twice as fast.</li>
+      </ul>
+
+      <h3>Asks less, waits less</h3>
+      <ul>
+        <li><strong>Remembered OKs.</strong> For opening an app or messaging a person in a chat app, choose <strong>Always allow this</strong> (Ctrl+Enter). Wincast asks again whenever anything differs or is riskier: another person or app, a person your request doesn't name, text that isn't your own words, something pasted, a link, money, a file, a much longer message, or an OK older than 90 days. See and revoke them in Settings › AI › Permissions.</li>
+        <li>"Text myself" works: your own chat is recognised by what the app shows ("(You)", "Saved Messages").</li>
+        <li><strong>The screen is borrowed only when needed:</strong> steps that need the keyboard or mouse wait for a short pause in your typing and give the screen back after each group of steps. Clicks and filled-in boxes can run in apps behind your windows (Settings › AI › Work in the background), and a card in the corner shows the progress, with Take over and Stop.</li>
+        <li>Answers that match the steps: once the AI has acted, its answer is checked against what each step showed before you see it, so "sent" means sent.</li>
+        <li>Faster: fewer model rounds per task, checks that move on as soon as the app is ready instead of fixed waits, and simple requests (sums, units, timers, volume, "open Spotify") done at once without the AI.</li>
+      </ul>
+
+      <h3>One AI</h3>
+      <ul>
+        <li><strong>Writing tools and screen text are chats with the main AI.</strong> Ask for "shorter" or "in French" and it rewrites; ask it to "save this to my notes" or "send it to Priya" and it acts, in the same chat.</li>
+        <li><strong>A running chat is never cut off.</strong> Opening writing tools, screen text or an AI shortcut while a task runs asks "Still working on this. Start it instead?"; search, the clipboard and Settings open over it and leave it working.</li>
+        <li>One AI page in Settings, one Helper AI setting, and one list of saved chats and projects.</li>
+        <li>Controller buttons, wheel slices and your own shortcuts share one list of actions, and the AI can press numpad keys.</li>
+        <li>Web pages that only show their text with scripts are read in a private copy of your installed Edge or Chrome (its own empty profile, closed after two idle minutes).</li>
+      </ul>
+
+      <h3>Search bar</h3>
+      <ul>
+        <li>Units: "10 km in mi", "72f to c", "60 mph to km/h", "how many cm in 5 ft?".</li>
+        <li>Time zones: "time in Tokyo", "5pm London in New York".</li>
+        <li>Emoji and symbols: "emoji party" or "emoji thumbs up", then Enter pastes it where you were typing.</li>
+        <li>Hyper key (Settings › Shortcuts): Caps Lock as Ctrl+Alt+Shift+Win for your own shortcuts.</li>
+      </ul>
+
+      <h3>Fixes</h3>
+      <ul>
+        <li>New installs: Wincast no longer flashes and vanishes the first time it's opened from Start or the Store.</li>
+        <li>Local AI (Ollama): its memory is now at least 8K tokens, so tasks no longer fail on a new install, and a chat that grows too long says so plainly, with what to do.</li>
+        <li>The welcome says "Ollama is installed on this PC" when it is, instead of "isn't installed" while it simply wasn't running yet.</li>
+        <li>Weather and news lookups check a second search engine when the first one's results miss part of the question (a city could come back as another).</li>
+        <li>In big folders the AI sorts by size or date across the whole folder, so "the biggest file" is really the biggest.</li>
+        <li>The chat's footer hints make room instead of cutting the status short.</li>
+      </ul>
+    </section>
+
     <section class="release" aria-labelledby="v0-9-3">
-      <h2 id="v0-9-3" class="first">0.9.3 <span class="badge">29 Nov 2026</span></h2>
+      <h2 id="v0-9-3">0.9.3 <span class="badge">29 Nov 2026</span></h2>
       <p>A more dependable AI: it says what really happened, works inside apps more carefully, and keeps going when you hide Wincast.</p>
 
       <h3>The AI tells you what really happened</h3>

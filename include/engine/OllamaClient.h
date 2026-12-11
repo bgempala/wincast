@@ -62,7 +62,7 @@ struct AiEvent {
         Token,         // Piece of the answer
         Thinking,      // Piece of hidden reasoning (not shown, only signals progress)
         Error,         // Fatal problem; the request is over
-        Done,          // Answer finished
+        Done,          // Answer finished; text = "length" when it was cut off at the length limit
         ModelChanged,  // text = model that will be / is being used
         Stats,         // text = "12.4 tok/s · 87 tokens", sent just before Done
         ToolCalls,     // text = the tool calls of this answer (JSON array, UTF-16), sent just before Done
@@ -93,8 +93,24 @@ struct ChatOptions {
     enum class Lane { Main, Side };
     Lane lane = Lane::Main;
     bool finalRound = false;            // the task's last allowed round: the model is told to answer now, without tools
+    // A routine round of a task in progress: the newest results are steps that worked, so the model mostly carries on with
+    // its plan. Thinking is lighter there where the model allows it (Gemini Flash-Lite: "minimal"; speed plan, item 4).
+    bool followUp = false;
     std::wstring extraSystem;           // added to the end of the system prompt for this request (planner, last round)
+
+    // Who answers. Every request goes to the AI chosen in Settings > AI (Claude Code included), never silently to
+    // another one: when it can't answer, the request fails with the reason. A request with its own systemPrompt is a
+    // helper job there: no tools, no Personal settings.
+    bool helperAi = false;              // a helper job for Settings > AI > Helper AI when one is set (planner, layouts)
+    std::wstring provider;              // non-empty: this provider for this request (the chat summary goes to the cloud AI that saw the chat)
+    std::shared_ptr<Util::CancelToken> cancel;   // a side request's own stop (also stopped by CancelSide)
 };
+
+// Settings > AI > Helper AI: "" -> {"", ""}; "gemini" -> {"gemini", ""}; "ollama:gemma3:4b" -> {"ollama", "gemma3:4b"}
+std::pair<std::wstring, std::wstring> SplitHelper(const std::wstring& value);
+// Whether the helper AI is another AI than the chat's (another provider, or another model of it): only then is a
+// plan from it worth a request
+bool SeparateHelper(const std::wstring& helper, const std::wstring& chatProvider, const std::wstring& chatModel);
 
 class OllamaClient {
 public:
@@ -106,6 +122,18 @@ public:
     // Returns the request id attached to every event of this request.
     uint64_t Chat(const std::vector<ChatMessage>& history, EventCallback onEvent, ChatOptions options = {});
 
+    // One whole answer to a helper job, waited for on the calling thread (never the UI thread): the planner, the chat
+    // summary, the Guardian's check. Runs beside the chat (Side lane). "" with `error` set when it fails, times out or
+    // options.cancel stops it.
+    std::wstring Ask(const std::wstring& systemPrompt, const std::wstring& question, ChatOptions options, std::wstring& error,
+                     int timeoutMs = 120000);
+
+    // The choices for Settings > AI > Helper AI: {value, label}, "Same as chat" first, then what can answer on this PC
+    // (Claude Code if installed, cloud providers with a key, installed Ollama models)
+    static std::vector<std::pair<std::wstring, std::wstring>> HelperChoices();
+    // "Gemini", "Claude Code", "Ollama (on this PC)": who the helper AI is now (the chat's AI when none is set)
+    static std::wstring HelperName();
+
     // Starts Ollama and loads the model in the background so the first answer is quick. With tools it also has the
     // model read the tool-mode system prompt and tool list once, so later requests reuse them from Ollama's cache.
     // Events carry requestId 0.
@@ -116,6 +144,10 @@ public:
     bool IsBusy() const { return m_busy; }
     // The local context size every request uses (num_ctx): the configured one, at least 16K with connectors or projects
     static int ContextSize();
+    // Ollama is installed on this PC (it may not be running yet: Wincast starts it on the first question)
+    static bool InstalledLocally();
+    // Ollama has model files on disk, so it will answer once started (read without starting it)
+    static bool HasModelFilesOnDisk();
 
     std::wstring ActiveModel() const;
     std::vector<OllamaModel> Models() const;
@@ -132,6 +164,8 @@ public:
                                   bool* usedFallback = nullptr);
     static bool ModelMatches(const std::wstring& installedName, const std::wstring& wanted);
     static std::wstring ErrorFromBody(std::string_view body);
+    // Ollama's own error text, said plainly where we know what it means (too long for the context, ...)
+    static std::wstring PlainError(const std::wstring& raw);
     // "someuser/Gemma-4-Very-Long-Custom-Model-Name:e2b" -> "Gemma-4-Very-Long-Cust…:e2b"
     static std::wstring DisplayName(const std::wstring& model, size_t maxChars = 30);
     static bool IsLocalEndpoint(const std::wstring& endpoint);
@@ -146,8 +180,13 @@ public:
     // first older tool output is hidden, then this task's long results are shortened to their start, end and the lines
     // that stand out (full text saved to a file when `saveFull`), then older turns drop out, whole, from the oldest.
     // The newest message always stays, and the result never starts with an assistant reply. `dropped` = messages left out.
+    // Only the newest screenshot ever goes along: older ones become a one-line note (see DropOlderScreenshots).
     static std::vector<ChatMessage> TrimHistory(const std::vector<ChatMessage>& history, size_t budgetTokens,
                                                 bool saveFull = false, int* dropped = nullptr);
+    // Every screenshot but the newest (a hidden message with pictures) loses its picture: older ones show screens that
+    // are gone, and each one re-sent costs upload time and about 1K tokens a round (speed plan, item 3). The message
+    // stays, as one line, so the conversation reads the same. Pictures the user attached are never touched.
+    static void DropOlderScreenshots(std::vector<ChatMessage>& history);
     // Ollama's keep_alive value for N minutes ("3m"; 0 unloads the model right after the answer).
     static std::string KeepAliveString(int minutes);
     // "12.4 tok/s · 87 tokens" from the last streamed chunk (empty when it has no timing data).

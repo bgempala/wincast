@@ -46,6 +46,9 @@ public:
     // Applications only (used for AI "open app" tasks).
     std::vector<SearchResultItem> SearchApps(std::wstring_view query, size_t maxCount = 5);
 
+    // Every installed application, A to Z by title (the action picker's "Open an app" list).
+    std::vector<SearchResultItem> AllApps() const;
+
     // Most used applications first, padded with a sensible default set.
     std::vector<SearchResultItem> Suggestions(size_t maxCount = 8);
 

@@ -82,7 +82,7 @@ bool IsActionAllowed(const Action& action, const std::wstring& userText);
 bool MayWantAction(const std::wstring& userText);
 
 // A reply typed while a step waits for approval: 1 = yes ("ok", "yes please", "go ahead", "do it"), -1 = no ("no",
-// "cancel", "don't"), 0 = something else (a new request).
+// "cancel", "don't"), 2 = yes and remember it ("always", "don't ask again"), 0 = something else (a new request).
 int ApprovalAnswer(const std::wstring& userText);
 
 // State shared by the steps of one task (which app window the AI is working in).

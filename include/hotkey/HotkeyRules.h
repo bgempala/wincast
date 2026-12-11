@@ -12,12 +12,21 @@ constexpr UINT kModCtrl = MOD_CONTROL;
 constexpr UINT kModShift = MOD_SHIFT;
 constexpr UINT kModWin = MOD_WIN;
 
+// The one key-name table every part of Wincast reads (keyboard hotkeys, the AI's press_keys, the controller's keys:
+// actions, macros, app shortcut lists). Takes one lower-case key name that is not a modifier: "w", "f5", "space",
+// "num4", "numplus", "menu", "=", "pgup"... Returns its virtual key, or 0 for an unknown name.
+UINT KeyFromName(std::wstring_view lowerName);
+
 // Parses "Ctrl+Shift+W", "alt + f13", "Ctrl+Alt+Comma"... Returns false for unknown key names
 // or text without a main key.
 bool ParseChord(std::wstring_view text, UINT& mods, UINT& vk);
 
-// "Ctrl+Alt+Shift+Win+Key" with a stable order and capitalisation.
+// "Ctrl+Alt+Shift+Win+Key" with a stable order and capitalisation. While the Hyper key is on, its modifiers are
+// written "Hyper+Key".
 std::wstring FormatChord(UINT mods, UINT vk);
+
+// What "Hyper" in a shortcut means: Ctrl+Alt+Shift+Win, or Ctrl+Alt+Shift when Settings says so ("meh")
+UINT HyperMods();
 
 // Name of a single virtual key as used by FormatChord ("W", "F5", "Space", "Left"...). Empty if unknown.
 std::wstring KeyName(UINT vk);

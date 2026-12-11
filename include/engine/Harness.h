@@ -22,13 +22,16 @@ struct Profile {
     std::wstring model;
     int contextTokens = 8192;          // the window Wincast fills
     int historyTokens = 0;             // cloud: history kept per request (cost and speed); 0 = whatever fits contextTokens
+    int toolRoundTokens = 0;           // cloud: the same for a round of a task in progress (the newest message is a step's
+                                       // result): the task matters there, not the whole chat; 0 = historyTokens
+    int replyTokens = 4096;            // the longest reply it gives with Wincast's settings (a writing version must fit)
     Limit limit = Limit::Vram;
     int perMinute = 0;                 // free-tier request limits (0 = none known)
     int perDay = 0;
     bool parallelTools = true;         // may ask for several steps in one answer
     bool nativeWeb = false;            // can search the web itself (Gemini with Google Search grounding)
     bool vision = false;
-    bool fullToolList = false;         // a long context: every tool on every request (no packs)
+    bool fullToolList = false;         // every tool on every request (no packs): Claude Code, whose tools Wincast doesn't pick
     int trust = 1;                     // 0: small or backup model (low-risk tools only); 1: normal; 2: may drive apps by mouse
 };
 
@@ -71,8 +74,12 @@ unsigned PacksFor(const std::wstring& request, unsigned already, int trust, bool
 unsigned AllowedPacks(int trust);            // what a model of this trust may be offered at all
 // Keeps the definitions whose tools are in `packs`, in their original order
 std::string FilterDefinitions(const std::string& definitionsJson, unsigned packs);
-// One line for the system prompt naming the tools left out, so the model can still ask for them by name
-std::wstring LeftOutLine(unsigned packs, unsigned allowed);
+// One line for the system prompt naming the tools left out. `listedOnly`: the model can only call tools it was given (cloud
+// APIs), so it asks for a group with more_tools; a local model may call one by its name straight away.
+std::wstring LeftOutLine(unsigned packs, unsigned allowed, bool listedOnly = false);
+// more_tools' group names: "files" -> kFiles ... (0 when unknown), and the tools a pack holds, for its result
+unsigned PackNamed(const std::wstring& group);
+std::wstring PackTools(unsigned pack);
 
 // ---- Guard rails ---------------------------------------------------------------------------------------------------
 // A call checked against its definition: "" when fine, otherwise the error the model reads (and fixes) instead of a

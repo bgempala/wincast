@@ -461,6 +461,16 @@ std::vector<SearchResultItem> AppScanner::Search(std::wstring_view query, size_t
     return out;
 }
 
+std::vector<SearchResultItem> AppScanner::AllApps() const {
+    std::vector<SearchResultItem> out;
+    {
+        std::shared_lock lock(m_mutex);
+        out = m_apps;
+    }
+    std::sort(out.begin(), out.end(), [](const SearchResultItem& a, const SearchResultItem& b) { return a.titleLower < b.titleLower; });
+    return out;
+}
+
 std::vector<SearchResultItem> AppScanner::Suggestions(size_t maxCount) {
     std::vector<SearchResultItem> out;
     std::unordered_set<std::wstring> seen;

@@ -119,8 +119,11 @@ bool App::Initialize(HINSTANCE hInstance, const AppOptions& options) {
         Engine::Sandbox::CleanOld(7);
     }).detach();
 
-    // First run: show the welcome straight away (even when started hidden by a sign-in task: it was never finished)
-    if (!ConfigManager::Instance().GetConfig().welcomeDone) PostMessageW(hwnd, Hotkey::WM_WINCAST_TOGGLE, 0, 0);
+    // First run: show the welcome straight away, also when started hidden by a sign-in task (it was never finished).
+    // Only then: a normal start (Start menu, the Store's Open button) shows the window in main.cpp already, and a toggle
+    // arriving after that hid it again - a new user saw Wincast flash and vanish.
+    if (!ConfigManager::Instance().GetConfig().welcomeDone && options.startHidden)
+        PostMessageW(hwnd, Hotkey::WM_WINCAST_TOGGLE, 0, 0);
 
     // Launched from the File Explorer menu while Wincast wasn't running yet
     if (!options.aiFile.empty()) UI::MainWindow::Instance().AskAboutFile(options.aiFile, options.aiMode);

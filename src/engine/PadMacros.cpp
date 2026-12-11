@@ -119,7 +119,7 @@ bool Validate(const Macro& macro, std::wstring& why) {
                 break;
             case Step::Kind::Action:
                 if (s.value.rfind(L"macro:", 0) == 0) { why = L"A macro can't run another macro."; return false; }
-                if (s.value.rfind(L"keys:", 0) != 0 && !Actions::Find(s.value)) { why = L"Unknown action “" + s.value + L"”."; return false; }
+                if (s.value.empty() || !Actions::IsKnown(s.value)) { why = L"Unknown action “" + s.value + L"”."; return false; }
                 if (Actions::IsDestructive(s.value)) { why = L"That action can close or delete things."; return false; }
                 break;
             case Step::Kind::Wait:

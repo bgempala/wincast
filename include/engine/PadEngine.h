@@ -34,6 +34,7 @@ struct UiEvent {
         HopDone,        // a hop between buttons ended: value 1 = found (rect = where), 0 = nothing that way
         LayoutReady,    // the AI's controller layout came back: value 1 = ok; text = the reply or the error;
                         //   app = the program ("chrome"), action = its window title
+        SetHotkey,      // Wincast's AI makes a keyboard shortcut (after the user's OK): text = keys ("Ctrl+Alt+W"), action = the action
         SetBinding,     // Wincast's AI changes a button (after the user's OK): app = program or "" for everywhere;
                         //   text = binding key ("point.a.press"), action = the action
         Practice,       // the one-minute practice: value = step (0-based; -1 = over), text = what to do, buttons = steps
@@ -91,6 +92,8 @@ std::wstring BatteryText(const Status& s);
 
 // Posts an event to the main window from any thread (the AI's layout result, its button changes)
 void PostUiEvent(UiEvent ev);
+// A short note on screen from any thread ("Couldn't open WhatsApp")
+void ShowToast(const std::wstring& text);
 // A vibration cue from outside the reading thread (the AI answered, a hop landed...)
 void PlayCue(Pad::Haptics::Cue cue);
 // Starts the one-minute practice (Settings' "Practice again")

@@ -1,4 +1,5 @@
 #include "engine/WebRead.h"
+#include "engine/HeadlessBrowser.h"
 #include "utils/StringUtil.h"
 #include <algorithm>
 #include <cctype>
@@ -281,18 +282,54 @@ std::wstring FormatHits(const std::vector<Hit>& hits, size_t max) {
     return out;
 }
 
+std::vector<std::wstring> KeyTerms(const std::wstring& query) {
+    // Words every search has that say nothing about what it is for
+    static const std::set<std::wstring> kGeneric = {
+        L"the", L"and", L"for", L"with", L"what", L"whats", L"what's", L"when", L"where", L"which", L"who", L"how", L"why", L"is", L"are", L"was",
+        L"today", L"tomorrow", L"now", L"current", L"currently", L"latest", L"right", L"this", L"that", L"week", L"weekend", L"tonight",
+        L"weather", L"forecast", L"temperature", L"news", L"price", L"prices", L"score", L"scores", L"near", L"best", L"top", L"from",
+        L"about", L"does", L"will", L"can", L"there", L"any", L"some", L"much", L"many", L"time", L"live", L"update", L"updates", L"new",
+    };
+    std::vector<std::wstring> out;
+    std::wstring word;
+    auto flush = [&] {
+        if (word.size() >= 3 && !kGeneric.count(word) && std::find(out.begin(), out.end(), word) == out.end()) out.push_back(word);
+        word.clear();
+    };
+    for (wchar_t c : query) {
+        if (iswalnum(c) || c > 0x7F) word += static_cast<wchar_t>(towlower(c));
+        else flush();
+    }
+    flush();
+    return out;
+}
+
+size_t Coverage(const std::vector<Hit>& hits, const std::vector<std::wstring>& terms, size_t top) {
+    std::wstring text;
+    for (size_t i = 0; i < hits.size() && i < top; ++i) text += hits[i].title + L" " + hits[i].snippet + L" " + hits[i].url + L" ";
+    for (auto& c : text) c = static_cast<wchar_t>(towlower(c));
+    size_t found = 0;
+    for (const auto& t : terms) if (text.find(t) != std::wstring::npos) ++found;
+    return found;
+}
+
 std::vector<Hit> Search(const std::wstring& query, Util::CancelToken* token, std::wstring& error) {
     error.clear();
     const std::wstring q = Util::UrlEncodeW(query);
+    const std::vector<std::wstring> terms = KeyTerms(query);
+    std::vector<Hit> bing;
     if (auto r = Util::HttpGet(L"https://www.bing.com/search?format=rss&q=" + q, 12000, token); r && r->statusCode == 200) {
-        auto hits = ParseRss(r->body);
-        if (!hits.empty()) return hits;
+        bing = ParseRss(r->body);
+        // Results about what was asked: done. Results that leave out a word of the question (often the place: Bing
+        // answers for the IP's city) get a second opinion, and the list that mentions more of the question wins.
+        if (!bing.empty() && Coverage(bing, terms) == terms.size()) return bing;
     }
     if (token && token->IsCancelled()) return {};
     if (auto r = Util::HttpGet(L"https://html.duckduckgo.com/html/?q=" + q, 12000, token); r && r->statusCode == 200) {
-        auto hits = ParseDuckDuckGo(r->body);
-        if (!hits.empty()) return hits;
+        auto ddg = ParseDuckDuckGo(r->body);
+        if (!ddg.empty() && (bing.empty() || Coverage(ddg, terms) > Coverage(bing, terms))) return ddg;
     }
+    if (!bing.empty()) return bing;
     error = L"The web search didn't answer (no internet, or the search engines refused the request).";
     return {};
 }
@@ -309,9 +346,23 @@ Page Read(const std::wstring& url, size_t maxChars, Util::CancelToken* token) {
     const bool html = head.find("<html") != std::string::npos || head.find("<!doctype") != std::string::npos || head.find("<body") != std::string::npos ||
                       head.find("<head") != std::string::npos || head.find("<p") != std::string::npos;
     p.text = html ? HtmlToText(r->body, &p.title) : CollapseSpaces(Util::ToWide(r->body.substr(0, 500000)));
+    // A page that only shows its text once its scripts run (most web apps): read again in the headless browser, with
+    // Wincast's own empty profile. Kept only when it gives more to read.
+    if (html && HeadlessBrowser::NeedsRendering(r->body, p.text) && !(token && token->IsCancelled())) {
+        const HeadlessBrowser::Rendered rendered = HeadlessBrowser::Render(url, 15000, token);
+        if (rendered.ok) {
+            std::wstring title;
+            std::wstring text = HtmlToText(rendered.html, &title);
+            if (text.size() > p.text.size()) {
+                p.text = std::move(text);
+                if (!title.empty()) p.title = title;
+                else if (!rendered.title.empty()) p.title = rendered.title;
+            }
+        }
+    }
     if (p.text.size() > maxChars) p.text = p.text.substr(0, maxChars) + L"\n[… the rest of the page was left out …]";
     p.ok = !p.text.empty();
-    if (!p.ok) p.error = L"The page had no readable text (it may need JavaScript).";
+    if (!p.ok) p.error = L"The page had no readable text.";
     return p;
 }
 

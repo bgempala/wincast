@@ -1,9 +1,9 @@
 #pragma once
 
-// "Make a controller layout for this app": Wincast reads the app's keyboard shortcuts with UI Automation (menu
-// accelerators, "Bold (Ctrl+B)" in tooltips), asks the user's AI to place the useful ones on buttons following the
-// controller's layer rules, then checks every proposal before anything is saved. Everything here is pure (tested);
-// reading the app and calling the AI happen in the main window.
+// "Make a controller layout for this app": Wincast gathers the app's keyboard shortcuts (engine/AppKnowledge.h: its
+// settings file, menus, Wincast's list and what its window shows), asks the user's AI to place the useful ones on
+// buttons following the controller's layer rules, then checks every proposal before anything is saved. Everything here
+// is pure (tested); reading the app and calling the AI happen in the main window.
 
 #include "engine/PadProfiles.h"
 #include <string>
@@ -12,20 +12,13 @@
 
 namespace Wincast::Engine::Pad::LayoutAi {
 
-struct Shortcut {
-    std::wstring name;   // "Bold"
-    std::wstring keys;   // "ctrl+b"
-};
-
 // The key combination in a piece of UI text ("Bold (Ctrl+B)", "Save\tCtrl+S", "Ctrl+Shift+N", "F5"), normalised
 // to "ctrl+b"; empty when there is none (or it isn't one Wincast can press)
 std::wstring FindChord(const std::wstring& text);
 
-// (name, accelerator or other text) pairs read from the app -> unique shortcuts, without destructive ones
-std::vector<Shortcut> CollectShortcuts(const std::vector<std::pair<std::wstring, std::wstring>>& raw, size_t max = 80);
-
 std::wstring SystemPrompt();
-std::wstring UserPrompt(const std::wstring& app, const std::vector<Shortcut>& shortcuts);
+// `shortcuts`: AppKnowledge::ForPrompt lines; `source`: where they came from ("its menus and Wincast's list")
+std::wstring UserPrompt(const std::wstring& app, const std::wstring& shortcuts, const std::wstring& source);
 
 // One binding the AI proposed, checked
 struct Proposal {

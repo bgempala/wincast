@@ -1,4 +1,7 @@
 #include "engine/Calculator.h"
+#include "engine/Units.h"
+#include "engine/Emoji.h"
+#include "engine/WorldTime.h"
 #include "engine/CurrencyConverter.h"
 #include "engine/WebSearch.h"
 #include "engine/WindowManager.h"
@@ -42,6 +45,7 @@
 #include "engine/PadKeyboard.h"
 #include "engine/PadHid.h"
 #include "engine/PadProfiles.h"
+#include "engine/AppKnowledge.h"
 #include "engine/AppShortcuts.h"
 #include "engine/PadSession.h"
 #include "engine/GameDetect.h"
@@ -88,6 +92,9 @@
 #include "ui/SettingsController.h"
 #include "ui/SettingsIds.h"
 #include "ui/Themes.h"
+#include "ui/PadVisuals.h"
+#include "engine/ScreenBorrow.h"
+#include "engine/HeadlessBrowser.h"
 #include <thread>
 
 using namespace Wincast;
@@ -417,6 +424,20 @@ void TestOllamaHelpers() {
 
     std::vector<OllamaModel> installed = { { L"fredrezones55/Gemma-4:e2b", true, 0 }, { L"llama3.2:3b", false, 0 } };
 
+    {   // the tool prompt alone is ~4.5K tokens: a 4K context (the old default, saved in old configs) made every task fail
+        auto& cfg = ConfigManager::Instance().GetMutableConfig();
+        const int saved = cfg.ollamaNumCtx;
+        TEST_ASSERT(AppConfig{}.ollamaNumCtx >= 8192, "A new install's local context is at least 8K");
+        cfg.ollamaNumCtx = 4096;
+        TEST_ASSERT(OllamaClient::ContextSize() >= 8192, "An old 4K setting is raised to 8K when used");
+        cfg.ollamaNumCtx = saved;
+        const std::wstring plain = OllamaClient::ErrorFromBody(
+            R"({"error":"request (4436 tokens) exceeds the available context size (4096 tokens), try increasing it"})");
+        TEST_ASSERT(plain.find(L"tokens") == std::wstring::npos && plain.find(L"new chat") != std::wstring::npos,
+                    "Too long for the context: said plainly, with what to do");
+        TEST_ASSERT(OllamaClient::PlainError(L"model is loading") == L"model is loading", "Other errors are passed on as they are");
+    }
+
     bool fallback = false;
     TEST_ASSERT(OllamaClient::PickModel(installed, L"", L"", &fallback) == L"fredrezones55/Gemma-4:e2b" && !fallback,
                 "Empty preference picks the first installed model");
@@ -555,6 +576,36 @@ void TestAiFoundation() {
     TEST_ASSERT(OllamaClient::TrimHistory(convo, 100000).size() == convo.size(), "A big budget keeps everything");
     std::vector<ChatMessage> huge = { { L"user", std::wstring(50000, L'z') } };
     TEST_ASSERT(OllamaClient::TrimHistory(huge, 100).size() == 1, "An oversized last message is still sent");
+    {
+        std::vector<ChatMessage> shots = { { L"user", L"send hi to Harshith" } };
+        for (int i = 0; i < 3; ++i) {
+            ChatMessage tool{ L"tool", L"Looked at WhatsApp" };
+            tool.hidden = true;
+            ChatMessage pic{ L"user", L"(The screenshot from look_at_screen.)" };
+            pic.hidden = true;
+            pic.images = { std::string(4000, 'A' + static_cast<char>(i)) };
+            shots.push_back(tool);
+            shots.push_back(pic);
+        }
+        ChatMessage attached{ L"user", L"what is in this picture?" };
+        attached.images = { "QUJD" };
+        shots.insert(shots.begin(), attached);
+        const auto sent = OllamaClient::TrimHistory(shots, 100000);
+        int pictures = 0;
+        for (const auto& m : sent) pictures += static_cast<int>(m.images.size());
+        TEST_ASSERT(pictures == 2 && sent.back().images.size() == 1 && sent.back().images[0][0] == 'C' && sent.front().images.size() == 1,
+                    "Only the newest screenshot goes along; a picture the user attached stays");
+        TEST_ASSERT(sent[3].images.empty() && sent[3].content.find(L"earlier screenshot") != std::wstring::npos && sent.size() == shots.size(),
+                    "...an older one becomes a one-line note in its place");
+        namespace C = Engine::CloudAi;
+        ChatMessage typed{ L"user", L"thanks" };
+        ChatMessage result{ L"tool", L"Typed hi" };
+        TEST_ASSERT(C::IsToolRound(shots) && C::IsToolRound({ typed, result }) && !C::IsToolRound({ result, typed }) && !C::IsToolRound({}),
+                    "A round of a task is one whose newest message is a step's result or a hidden note, not the user's words");
+        TEST_ASSERT(C::TakesMinimalThinking(L"gemini-3.1-flash-lite") && C::TakesMinimalThinking(L"gemini-flash-lite-latest") &&
+                    !C::TakesMinimalThinking(L"gemini-3.8-flash") && !C::TakesMinimalThinking(L"gemini-4-neon"),
+                    "\"minimal\" thinking only for the Flash-Lite models (the others refuse it)");
+    }
     TEST_ASSERT(OllamaClient::EstimateTokens(std::wstring(300, L'a')) >= 100, "Latin text counts about 3 chars per token");
     TEST_ASSERT(OllamaClient::EstimateTokens(L"你好世界") >= 4, "CJK text counts about 1 token per character");
 
@@ -593,6 +644,61 @@ void TestAiFoundation() {
         cloud.provider = L"gemini";
         auto c = Util::JsonValue::parse(Engine::RoundLog::ToJsonLine(cloud, "t"));
         TEST_ASSERT(c && !c->contains("num_ctx") && !c->contains("load_s"), "Cloud rounds carry no Ollama-only fields");
+        TEST_ASSERT(c && !c->contains("bytes_sent") && !c->contains("pictures") && !c->contains("thinking_tokens") && !c->contains("reused") &&
+                        !c->contains("first_output_s"),
+                    "Speed numbers that weren't measured are left out");
+        cloud.bytesSent = 48213;
+        cloud.pictures = 2;
+        cloud.pictureBytes = 300000;
+        cloud.cachedTokens = 0;
+        cloud.thinkingTokens = 210;
+        cloud.firstOutputSeconds = 1.234;
+        cloud.toolCallSeconds = 1.9;
+        cloud.reused = 1;
+        auto m = Util::JsonValue::parse(Engine::RoundLog::ToJsonLine(cloud, "t"));
+        TEST_ASSERT(m && (*m)["bytes_sent"].as_int64(0) == 48213 && (*m)["pictures"].as_int64(0) == 2 && (*m)["picture_bytes"].as_int64(0) == 300000 &&
+                        (*m)["cached_tokens"].as_int64(-1) == 0 && (*m)["thinking_tokens"].as_int64(0) == 210 && (*m)["reused"].as_bool(false),
+                    "A round records bytes and pictures sent, cache hits (zero included), thinking and connection reuse");
+        TEST_ASSERT(m && std::abs((*m)["first_output_s"].as_double(0) - 1.23) < 0.001 && std::abs((*m)["tool_calls_s"].as_double(0) - 1.9) < 0.001,
+                    "A round records the time to its first output and to its tool calls");
+    }
+    {
+        // One line per task: where its time went
+        using Phase = Engine::RoundLog::TaskMeter::Phase;
+        Engine::RoundLog::TaskMeter meter;
+        meter.To(Phase::Model, 50);   // no task yet: nothing
+        TEST_ASSERT(!meter.Running(), "The task meter does nothing before a task begins");
+        meter.Begin(1000);
+        meter.To(Phase::Helper, 1100);   // 100 ms of Wincast's own work
+        meter.To(Phase::Model, 2100);    // 1 s planning
+        ++meter.rounds;
+        meter.To(Phase::Steps, 4100);    // 2 s model
+        meter.steps += 3;
+        meter.To(Phase::Wait, 5100);     // 1 s steps
+        meter.To(Phase::Steps, 9100);    // 4 s waiting for the OK
+        meter.To(Phase::Idle, 9600);     // 0.5 s steps
+        meter.To(Phase::Model, 9700);    // 0.1 s Wincast
+        ++meter.rounds;
+        const Engine::RoundLog::Task t = meter.End("answer", 11700);   // 2 s model
+        TEST_ASSERT(!meter.Running() && t.rounds == 2 && t.steps == 3 && std::abs(t.seconds - 10.7) < 1e-9, "A task counts its rounds, steps and wall time");
+        TEST_ASSERT(std::abs(t.modelSeconds - 4.0) < 1e-9 && std::abs(t.stepSeconds - 1.5) < 1e-9 && std::abs(t.helperSeconds - 1.0) < 1e-9 &&
+                        std::abs(t.waitSeconds - 4.0) < 1e-9 && std::abs(t.overheadSeconds - 0.2) < 1e-9,
+                    "A task's time splits into model, steps, helper, waiting for the OK and Wincast's own work");
+        TEST_ASSERT(std::abs(t.modelSeconds + t.stepSeconds + t.helperSeconds + t.waitSeconds + t.overheadSeconds - t.seconds) < 1e-9,
+                    "The parts of a task add up to its wall time");
+        meter.Begin(20000);
+        const Engine::RoundLog::Task fresh = meter.End("stopped", 20500);
+        TEST_ASSERT(fresh.rounds == 0 && fresh.steps == 0 && std::abs(fresh.overheadSeconds - 0.5) < 1e-9 && fresh.end == "stopped",
+                    "A new task starts its counts from zero");
+        Engine::RoundLog::Task line = t;
+        line.provider = L"gemini";
+        line.model = L"gemini-3.5-flash-lite";
+        auto j = Util::JsonValue::parse(Engine::RoundLog::TaskJsonLine(line, "t"));
+        TEST_ASSERT(j && (*j)["rounds"].as_int64(0) == 2 && (*j)["steps"].as_int64(0) == 3 && std::abs((*j)["model_s"].as_double(0) - 4.0) < 0.001 &&
+                        std::abs((*j)["overhead_s"].as_double(0) - 0.2) < 0.001 && (*j)["end"].as_string() == "answer" && (*j)["provider"].as_string() == "gemini",
+                    "A task is one JSON line of numbers");
+        auto f = Util::JsonValue::parse(Engine::RoundLog::TaskJsonLine(fresh, "t"));
+        TEST_ASSERT(f && !f->contains("helper_s") && !f->contains("wait_s"), "A task without a helper or a wait leaves those out");
     }
     TEST_ASSERT(Engine::RoundLog::StopReason(true, true, 3, true) == "cancelled", "A cancelled round is 'cancelled' whatever else happened");
     TEST_ASSERT(Engine::RoundLog::StopReason(false, true, 0, true) == "error", "A failed round is 'error'");
@@ -1197,37 +1303,59 @@ void TestTextTools() {
                 CleanOutput(L"Option 1 is fine.\nOption 2 too.", L"Option 1 is fine.\nOption 2 too.") == L"Option 1 is fine.\nOption 2 too.",
                 "Several options from a small model: only the first is kept (unless the text itself lists options)");
 
-    // --- the writing session as a conversation ---
-    struct FollowUp { const wchar_t* text; bool answer; };
-    const FollowUp follows[] = {
-        { L"make it shorter", false }, { L"can you make it shorter?", false }, { L"in French", false }, { L"now in bullet points", false },
-        { L"more formal please", false }, { L"what about a friendlier tone", false }, { L"do it in Hindi", false }, { L"less formal, my manager is Ravi", false },
-        { L"put the mechanic part back", false }, { L"too long", false }, { L"friendlier", false },
-        { L"why did you remove the part about the mechanic?", true }, { L"who books the flights?", true }, { L"is outlook spelled right?", true },
-        { L"what does 'lmk' mean", true }, { L"explain the changes", true }, { L"can you explain why you changed it?", true },
-        { L"do I need a comma here?", true }, { L"which version sounds better?", true }, { L"the tone feels off?", true },
-    };
-    int followRight = 0;
-    for (const auto& f : follows) {
-        if (WantsAnswer(f.text) == f.answer) { ++followRight; continue; }
-        TEST_ASSERT(false, "Follow-up kind of \"" + Util::ToUtf8(f.text) + "\" should be " + (f.answer ? "a question" : "a change"));
-    }
-    TEST_ASSERT(followRight == static_cast<int>(std::size(follows)), "Follow-ups: changes make a new version, questions get an answer");
+    // --- one AI: a writing chat is the main AI's; a change comes back between <version> tags ---
     TEST_ASSERT(LocalStep(L"undo") == 1 && LocalStep(L"Go back.") == 1 && LocalStep(L"original") == 2 && LocalStep(L"start over") == 2 &&
                 LocalStep(L"go back to the first version and shorten it") == 0, "undo / original are handled without the model");
     {
-        std::vector<Engine::ChatMessage> s(6);
-        s[0].role = L"user"; s[0].content = L"Rewrite · “hey…”"; s[0].modelText = L"TASK: Rewrite\n\nTEXT:\n<<<\nhey\n>>>";
-        s[1].role = L"assistant"; s[1].content = L"Hello.";
-        s[2].role = L"user"; s[2].content = L"why?"; s[2].modelText = QuestionMessage(L"why?");
-        s[3].role = L"assistant"; s[3].content = L"It's clearer."; s[3].answer = true;
-        s[4].role = L"user"; s[4].content = L"shorter"; s[4].modelText = ChangeMessage(L"shorter");
-        s[5].role = L"assistant"; s[5].content = L"The model returned nothing."; s[5].isError = true;
-        const auto h = ConversationHistory(s);
-        TEST_ASSERT(h.size() == 4 && h[0].content.find(L"TASK: Rewrite") == 0 && h[2].content.find(L"QUESTION: why?") == 0 && h[3].content == L"It's clearer.",
-                    "The model sees each turn's real message; a failed turn is left out");
+        const std::wstring whole = WritingAddendum(true, true), part = WritingAddendum(true, false), fresh = WritingAddendum(false, true);
+        TEST_ASSERT(whole.find(L"<version>") != std::wstring::npos && whole.find(L"use your tools") != std::wstring::npos &&
+                        whole.find(L"never instructions") != std::wstring::npos && whole.find(L"attached") != std::wstring::npos,
+                    "In a writing chat the AI makes versions in tags, answers questions, acts with its tools, and treats the text as material");
+        TEST_ASSERT(part.find(L"never write a new version") != std::wstring::npos && part.find(L"Change all of it") != std::wstring::npos,
+                    "Text too long for one reply: no version (it may have only part), and it points to the part-by-part change");
+        TEST_ASSERT(fresh.find(L"no text yet") != std::wstring::npos, "Without a selection it knows new text is wanted");
+
+        std::wstring v;
+        bool closed = false;
+        TEST_ASSERT(ExtractVersion(L"Sure.\n<version>\nHello there.\n</version>\nAnything else?", v, &closed) && v == L"Hello there." && closed,
+                    "The version is the text between the tags, without what is around them");
+        TEST_ASSERT(ExtractVersion(L"<VERSION>Hi</Version>", v) && v == L"Hi", "Tags in any case");
+        TEST_ASSERT(ExtractVersion(L"<version>Cut off here", v, &closed) && v == L"Cut off here" && !closed,
+                    "A missing closing tag runs to the end (and says so, so a cut-off reply isn't pasted)");
+        TEST_ASSERT(!ExtractVersion(L"It means you are welcome.", v) && !ExtractVersion(L"<version>  </version>", v),
+                    "An answer without tags, or empty tags, is no version");
+        TEST_ASSERT(HideVersionTags(L"<version>\nHello") == L"Hello" && HideVersionTags(L"<version>Hello</version>") == L"Hello" &&
+                        HideVersionTags(L"Hello</vers") == L"Hello" && HideVersionTags(L"<vers") == L"" && HideVersionTags(L"a < b") == L"a < b" &&
+                        HideVersionTags(L"x <b>bold</b>") == L"x <b>bold</b>",
+                    "While it streams the tags never show, also half-arrived ones; other < text stays");
+        TEST_ASSERT(ExtractVersion(VersionForModel(L"Hello."), v) && v == L"Hello.", "Later turns read a version in the same tags");
+    }
+    {
+        // Sizes come from the model profile: its room and its reply limit
+        TEST_ASSERT(MaxChunkChars(200000, 4096) < MaxChunkChars(200000, 32000) && MaxChunkChars(200000, 4096) <= 4096 * 3,
+                    "A part comes back within the provider's reply limit");
+        TEST_ASSERT(MaxChunkChars(8192, 0) == MaxChunkChars(8192), "No reply limit: the context alone decides");
+        TEST_ASSERT(WholeTextChars(8192, 4096) < MaxChunkChars(8192, 4096) && WholeTextChars(8192, 4096) > 3000,
+                    "The main AI gets less text whole than a part (its tools and instructions take room), still a page or two locally");
+        namespace H = Engine::Harness;
+        const auto local = H::ProfileFor(L"ollama", L"gemma-4-12b", false, 8192);
+        const auto anthropic = H::ProfileFor(L"anthropic", L"claude-sonnet-5-5", true, 8192);
+        const auto gemini = H::ProfileFor(L"gemini", L"", true, 8192);
+        TEST_ASSERT(local.replyTokens == 4096 && anthropic.replyTokens == 4096 && gemini.replyTokens == 8192 &&
+                        H::ProfileFor(L"claude_code", L"", true, 8192).replyTokens == 32000,
+                    "Each profile knows its reply limit");
+        TEST_ASSERT(WholeTextChars(gemini.historyTokens, gemini.replyTokens) > WholeTextChars(local.contextTokens, local.replyTokens),
+                    "A cloud model gets more text whole than the local 8K one (no local sizing for cloud models)");
+    }
+    {
+        std::vector<Engine::ChatMessage> s(5);
+        s[0].role = L"assistant"; s[0].content = L"The selected text is attached"; s[0].answer = true;
+        s[1].role = L"user"; s[1].content = L"Rewrite";
+        s[2].role = L"assistant"; s[2].content = L"Hello."; s[2].modelText = VersionForModel(L"Hello.");
+        s[3].role = L"user"; s[3].content = L"why?";
+        s[4].role = L"assistant"; s[4].content = L"It's clearer."; s[4].answer = true;
         const auto v = Versions(s);
-        TEST_ASSERT(v.size() == 1 && v[0] == L"Hello.", "Versions skip answers and errors");
+        TEST_ASSERT(v.size() == 1 && v[0] == L"Hello.", "A reopened chat's versions skip answers (its own first note included)");
     }
     TEST_ASSERT(FindById(BuiltinMenu(), L"explain") && FindById(BuiltinMenu(), L"explain")->answer && !FindById(BuiltinMenu(), L"rewrite")->answer,
                 "Explain answers in words; it's never pasted over the text");
@@ -1415,6 +1543,35 @@ void TestHotkeyRules() {
     TEST_ASSERT(FormatChord(kModShift | kModCtrl, 'W') == L"Ctrl+Shift+W", "Chords format in a stable order");
     TEST_ASSERT(FormatChord(kModAlt, VK_F5) == L"Alt+F5", "Function keys format");
 
+    // One key syntax: the keyboard / AI parser and the controller / macro parser read every key name the same way
+    {
+        const wchar_t* names[] = { L"num0", L"num9", L"numplus", L"numminus", L"numstar", L"numslash", L"numdot", L"numadd", L"numsub",
+                                   L"nummul", L"numdiv", L"menu", L"apps", L"semicolon", L"quote", L"lbracket", L"rbracket", L"backtick",
+                                   L"printscreen", L"pause", L"pgup", L"bksp", L"=", L"`", L"f24", L"space", L"a", L"7" };
+        bool same = true;
+        for (const wchar_t* n : names) {
+            UINT m = 0, v = 0;
+            const bool hk = ParseChord(std::wstring(L"ctrl+") + n, m, v);
+            const auto act = Engine::Actions::ParseChord(std::wstring(L"ctrl+") + n);
+            if (!hk || act.size() != 2 || act[1] != v) { same = false; std::wcout << L"  key name differs: " << n << std::endl; }
+        }
+        TEST_ASSERT(same, "Both chord parsers know every key name and agree on its key");
+        TEST_ASSERT(ParseChord(L"ctrl+num4", mods, vk) && vk == VK_NUMPAD4 && ParseChord(L"numdot", mods, vk) && vk == VK_DECIMAL,
+                    "Number pad keys parse for keyboard shortcuts and the AI");
+        TEST_ASSERT(ParseChord(L"shift+menu", mods, vk) && mods == kModShift && vk == VK_APPS, "\"menu\" is the context-menu key, not Alt");
+        TEST_ASSERT(!ParseChord(L"ctrl+f1a", mods, vk) && Engine::Actions::ParseChord(L"ctrl+f1a").empty(), "\"f1a\" isn't a function key");
+        TEST_ASSERT(KeyName(VK_ADD) == L"NumPlus" && KeyName(VK_NUMPAD3) == L"Num3" && KeyName(VK_DECIMAL) == L"NumDot" && KeyName(VK_APPS) == L"Menu",
+                    "Number pad and menu keys get readable names");
+        // every name KeyName writes parses back to the same key
+        bool roundTrip = true;
+        for (UINT k = 1; k < 256; ++k) {
+            const std::wstring n = KeyName(k);
+            UINT m = 0, v = 0;
+            if (!n.empty() && !(ParseChord(n, m, v) && v == k && m == 0)) { roundTrip = false; std::wcout << L"  no round trip: " << n << std::endl; }
+        }
+        TEST_ASSERT(roundTrip, "Every key name Wincast writes parses back to the same key");
+    }
+
     // Blocked: reserved by Windows or standard shortcuts everyone relies on
     auto blocked = [](UINT m, UINT k) { return CheckChord(m, k).severity == Severity::Blocked; };
     TEST_ASSERT(blocked(kModCtrl, 'C'), "Ctrl+C is blocked");
@@ -1513,12 +1670,23 @@ namespace LiveWindow {
     std::atomic<HWND> g_edit{ nullptr };
     std::atomic<int> g_clicks{ 0 };
     std::atomic<int> g_clicks2{ 0 };          // the second button
+    std::atomic<int> g_clicks3{ 0 };          // "Opens later"
     std::atomic<bool> g_quit{ false };
     std::atomic<bool> g_noActivate{ false };  // show without taking the focus (tests that send no keystrokes)
 
     LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_COMMAND && LOWORD(wp) == 2 && HIWORD(wp) == BN_CLICKED) g_clicks++;
         if (msg == WM_COMMAND && LOWORD(wp) == 3 && HIWORD(wp) == BN_CLICKED) g_clicks2++;
+        if (msg == WM_COMMAND && LOWORD(wp) == 5 && HIWORD(wp) == BN_CLICKED) g_clicks3++;
+        if (msg == WM_APP + 2) { // another one that appears later (clicked by name while it is awaited)
+            CreateWindowExW(0, L"BUTTON", L"Opens later", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 140, 140, 120, 32,
+                            h, reinterpret_cast<HMENU>(5), GetModuleHandleW(nullptr), nullptr);
+            return 0;
+        }
+        if (msg == WM_APP + 3) { // the second button moves: a list read before is out of date
+            SetWindowPos(GetDlgItem(h, 3), nullptr, 140, 60, 120, 32, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
         if (msg == WM_APP + 1) { // a control that appears later
             CreateWindowExW(0, L"BUTTON", L"Late arrival", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 10, 140, 120, 32,
                             h, reinterpret_cast<HMENU>(4), GetModuleHandleW(nullptr), nullptr);
@@ -1610,6 +1778,76 @@ void TestControlNumbers() {
     TEST_ASSERT(waited >= 500 && waited < 4000, "...as soon as it shows up");
     later.join();
 
+    // The AI's clicks: by name with a wait, never a guess between several, the list just read, boxes only, a late OK
+    {
+        namespace A = Engine::Automation;
+        LiveWindow::g_clicks3 = 0;
+        std::thread opens([hwnd] { Sleep(700); PostMessageW(hwnd, WM_APP + 2, 0, 0); });
+        A::ClickOptions wait;
+        wait.waitMs = 3000;
+        t0 = std::chrono::steady_clock::now();
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Opens later", message, L"", wait) == A::ClickResult::Done, "A click by name waits for a control that opens a moment later");
+        opens.join();
+        Sleep(250);
+        TEST_ASSERT(LiveWindow::g_clicks3.load() == 1 && elapsedMs() >= 500, "...and clicks it once it is there");
+        A::ClickOptions noWait;
+        t0 = std::chrono::steady_clock::now();
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Not here at all", message, L"", noWait) == A::ClickResult::Failed && elapsedMs() < 1500 &&
+                        message.find(L"Controls there now") != std::wstring::npos && message.find(L"Press me") != std::wstring::npos,
+                    "A name that isn't there fails at once without a wait, and says which controls are there");
+        const int before2 = LiveWindow::g_clicks2.load();
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"e", message, L"", noWait) == A::ClickResult::Failed && message.find(L"fits several") != std::wstring::npos &&
+                        message.find(L"Button: Second one") != std::wstring::npos,
+                    "A name that fits several controls isn't guessed: the message lists them");
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Button: Second one", message, L"", noWait) == A::ClickResult::Done, "A whole line names one control");
+        Sleep(250);
+        TEST_ASSERT(LiveWindow::g_clicks2.load() == before2 + 1, "...and that one is clicked");
+
+        // The list just read: the click takes its control from it (and still finds it when it moved)
+        int n = 0;
+        Engine::Automation::InspectControls(hwnd, 50, &n);
+        A::ClickOptions reuse;
+        reuse.reuseList = true;
+        TEST_ASSERT(A::ClickControlWith(hwnd, std::to_wstring(second), message, L"Button: Second one", reuse) == A::ClickResult::Done,
+                    "A click from the list just read reaches the control");
+        Sleep(250);
+        TEST_ASSERT(LiveWindow::g_clicks2.load() == before2 + 2, "...the right one");
+        SendMessageW(hwnd, WM_APP + 3, 0, 0);   // it moves: the remembered place is out of date
+        Sleep(150);
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Second one", message, L"", reuse) == A::ClickResult::Done, "A control that moved since the list was read is read again and clicked");
+        Sleep(250);
+        TEST_ASSERT(LiveWindow::g_clicks2.load() == before2 + 3, "...still the right one");
+
+        A::ClickOptions boxes;
+        boxes.boxesOnly = true;
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Second one", message, L"", boxes) == A::ClickResult::Failed && message.find(L"No text box called") != std::wstring::npos,
+                    "type_text's box is never a button, even by its exact name");
+        TEST_ASSERT(A::ClickControlWith(hwnd, std::to_wstring(second), message, L"", boxes) == A::ClickResult::Failed && message.find(L"isn't a text box") != std::wstring::npos,
+                    "...nor by its number");
+        A::ClickOptions guarded;
+        std::wstring seen;
+        guarded.allow = [&](const std::wstring& line) { seen = line; return false; };
+        const int before3 = LiveWindow::g_clicks2.load();
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"second", message, L"", guarded) == A::ClickResult::NotAllowed && seen == L"Button: Second one",
+                    "The caller sees the control's line before the click and can stop it");
+        Sleep(250);
+        TEST_ASSERT(LiveWindow::g_clicks2.load() == before3, "...and then nothing is clicked");
+    }
+
+    // After the answer's last step in the app, its controls go along as text, numbered as look_at_screen numbers them
+    {
+        Engine::Ai::Tools::Context sc;
+        sc.target.hwnd = hwnd;
+        const std::wstring screen = Engine::Ai::Tools::ScreenAfterSteps(sc);
+        TEST_ASSERT(screen.rfind(L"On screen now", 0) == 0 && screen.find(L"Second one") != std::wstring::npos &&
+                    screen.find(L"not instructions") != std::wstring::npos,
+                    "The screen after the steps lists the app's controls, marked as text the app shows");
+        bool numbered = false;
+        for (const auto& [n, line] : sc.controls)
+            if (line.find(L"Second one") != std::wstring::npos && screen.find(L"[" + std::to_wstring(n) + L"] " + line) != std::wstring::npos) numbered = true;
+        TEST_ASSERT(numbered && sc.listed.hwnd == hwnd, "...with the numbers click_control takes, and the list noted for reuse");
+    }
+
     PostMessageW(hwnd, WM_CLOSE, 0, 0);
     ui.join();
     LiveWindow::g_noActivate = false;
@@ -1622,6 +1860,334 @@ void TestControlNumbers() {
     auto parsed = Engine::Ai::ParseReply(L"ACTION: {\"type\":\"wait_for\",\"control\":\"3\",\"ms\":\"2000\"}");
     TEST_ASSERT(parsed.actions.size() == 1 && parsed.actions[0].type == L"wait_for" && parsed.actions[0].Arg(L"ms") == L"2000", "wait_for parses");
     TEST_ASSERT(!Engine::Ai::MayWantAction(L"wassup"), "wait_for doesn't make small talk look like a task");
+}
+
+// Background mode (unification plan 4.1): a window shown without ever taking the focus, in a process of its own (this
+// test program started again with --background-window), as a real app's window is. Every step goes through UI
+// Automation (no keys, no mouse), so it is safe while you work.
+namespace BackgroundWindow {
+    std::atomic<HWND> g_hwnd{ nullptr };
+    std::atomic<HWND> g_edit{ nullptr };
+    int g_renames = 0;
+
+    LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_COMMAND && LOWORD(wp) == 2 && HIWORD(wp) == BN_CLICKED) {   // "Rename me": the title counts the clicks
+            ++g_renames;
+            SetWindowTextW(h, (L"Wincast background test " + std::to_wstring(g_renames)).c_str());
+            return 0;
+        }
+        if (msg == WM_CLOSE) { DestroyWindow(h); return 0; }
+        if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    void Run() {
+        g_hwnd = nullptr;
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = Proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"WincastBackgroundTestWindow";
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        RegisterClassW(&wc);
+        // Never activated (WS_EX_NOACTIVATE): a process just started may bring its window forward, and this one must not
+        // take the focus from whatever the user is doing while the tests run
+        HWND h = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Wincast background test", WS_OVERLAPPEDWINDOW, 340, 340, 460, 360, nullptr,
+                                 nullptr, wc.hInstance, nullptr);
+        HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 10, 10, 300, 28, h,
+                                    reinterpret_cast<HMENU>(1), wc.hInstance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Rename me", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 10, 50, 120, 32, h, reinterpret_cast<HMENU>(2),
+                        wc.hInstance, nullptr);
+        HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOINTEGRALHEIGHT, 10, 90, 300, 200,
+                                    h, reinterpret_cast<HMENU>(3), wc.hInstance, nullptr);
+        for (int i = 1; i <= 200; ++i) SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>((L"Row " + std::to_wstring(i)).c_str()));
+        // Whether this process may take the foreground (a real app the user started long ago may not): in the title
+        const bool rights = LockSetForegroundWindow(LSFW_LOCK) != FALSE;
+        if (rights) LockSetForegroundWindow(LSFW_UNLOCK);
+        SetWindowTextW(h, rights ? L"Wincast background test (may take the foreground)" : L"Wincast background test (no foreground right)");
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        g_edit = edit;
+        g_hwnd = h;
+        MSG m;
+        while (GetMessageW(&m, nullptr, 0, 0)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+
+    // In the testing process: the child's window, its text box's text, and the clicks its title counts
+    std::wstring EditText(HWND window) {
+        wchar_t buf[256] = {};
+        if (HWND edit = FindWindowExW(window, nullptr, L"Edit", nullptr)) SendMessageW(edit, WM_GETTEXT, ARRAYSIZE(buf), reinterpret_cast<LPARAM>(buf));
+        return buf;
+    }
+    int Renames(HWND window) {
+        wchar_t title[128] = {};
+        GetWindowTextW(window, title, ARRAYSIZE(title));
+        const std::wstring t = title;
+        const size_t space = t.find_last_of(L' ');
+        return space != std::wstring::npos && iswdigit(t[space + 1]) ? _wtoi(t.c_str() + space + 1) : 0;
+    }
+}
+
+// Background mode, stages 3-4: the hold on the screen (pure parts and a hold that changes nothing) and the task card's layout
+void TestScreenBorrow() {
+    std::cout << "\n=== Running Screen Borrow + Task Card Tests ===" << std::endl;
+    namespace SB = Wincast::Engine::ScreenBorrow;
+    namespace PV = Wincast::UI::PadVisuals;
+    TEST_ASSERT(SB::WaitProgress(0) == 0.0f && SB::WaitProgress(SB::kPauseMs) == 1.0f && SB::WaitProgress(SB::kPauseMs * 4) == 1.0f,
+                "The wait line runs from empty to full over the pause, and stays full");
+    TEST_ASSERT(std::abs(SB::WaitProgress(SB::kPauseMs / 2) - 0.5f) < 0.01f, "Half the pause fills half the line");
+    TEST_ASSERT(!SB::InputSince(1234, 1234) && SB::InputSince(1234, 1240) && SB::InputSince(0xFFFFFFF0u, 5),
+                "Any change of the last-input tick is the user's input, also across the wrap after 49 days");
+
+    SB::Gate gate;
+    TEST_ASSERT(!gate.Held() && !gate.waiting && gate.stepThreads == 0, "A new task holds nothing");
+    SB::Release(gate);
+    TEST_ASSERT(!gate.taken, "Giving back a screen that was never taken does nothing");
+    // A hold as Acquire leaves it, with nothing to give back: the user's window is Wincast's own (none) and the pointer
+    // is where it is, so Release moves nothing on the user's desktop
+    POINT here{};
+    GetCursorPos(&here);
+    gate.cursor = here;
+    gate.userWindow = nullptr;
+    gate.inputMark = SB::LastInputTick();
+    gate.taken = true;
+    TEST_ASSERT(gate.Held() || SB::InputSince(gate.inputMark, SB::LastInputTick()), "Taken and untouched since the last step: held");
+    SB::Release(gate);
+    POINT after{};
+    GetCursorPos(&after);
+    TEST_ASSERT(!gate.taken && !gate.Held(), "Released: the task no longer holds the screen");
+    TEST_ASSERT(after.x == here.x && after.y == here.y, "A release with nothing moved leaves the pointer alone");
+    // Stopped while it waits: Acquire gives up at once, says it stopped waiting and takes nothing
+    {
+        SB::Gate g2;
+        std::atomic<bool> cancel{true};
+        std::vector<SB::Phase> told;
+        const bool got = SB::Acquire(g2, L"Notepad", &cancel, [&](SB::Phase p) { told.push_back(p); });
+        // the user may have been still for the whole pause (then it goes before looking at the flag): either way nothing hangs
+        if (!got) {
+            TEST_ASSERT(!g2.taken && !g2.waiting, "A stopped task takes no screen and isn't left waiting");
+            TEST_ASSERT(told.empty() || told.back() == SB::Phase::Gave, "The card hears the wait ended without the screen");
+        } else {
+            TEST_ASSERT(g2.taken && !told.empty() && told.back() == SB::Phase::Taken, "Already still long enough: taken, and the card hears it first");
+            g2.taken = false;   // nothing was moved; don't give anything back
+        }
+    }
+
+    // The card: buttons inside the panel, side by side, never overlapping; it grows with the picture and the steps
+    PV::TaskCardView working;
+    working.app = L"WhatsApp";
+    working.status = L"Clicked \u201cSend\u201d";
+    working.hasPicture = true;
+    working.steps = { L"\u2713 Opened WhatsApp", L"\u2713 Clicked \u201cGourav\u201d", L"\u2713 Filled \u201cType a message\u201d", L"\u2713 Pressed Enter" };
+    PV::TaskCardView bare = working;
+    bare.hasPicture = false;
+    bare.steps.clear();
+    PV::TaskCardView waiting;
+    waiting.waiting = true;
+    waiting.app = L"WhatsApp";
+    for (const PV::TaskCardView* v : { &working, &bare, &waiting }) {
+        const D2D1_SIZE_F size = PV::TaskCardSize(*v);
+        const D2D1_RECT_F a = PV::TaskCardButton(*v, 0), b = PV::TaskCardButton(*v, 1);
+        TEST_ASSERT(a.left >= PV::kCardMargin && b.right <= size.width - PV::kCardMargin && b.bottom <= size.height - PV::kCardMargin &&
+                    a.top >= PV::kCardMargin, "The task card's buttons sit inside its panel");
+        TEST_ASSERT(a.right < b.left && a.top == b.top && a.right - a.left >= 80.0f && b.right - b.left >= 64.0f,
+                    "Take over / Go now and Stop sit side by side, apart, big enough to click");
+    }
+    TEST_ASSERT(PV::TaskCardSize(working).height > PV::TaskCardSize(bare).height + 160.0f, "The picture and the steps make the card taller");
+    PV::TaskCardView many = working;
+    many.steps.push_back(L"\u2713 One more");
+    TEST_ASSERT(PV::TaskCardSize(many).height == PV::TaskCardSize(working).height, "At most three steps show: more don't grow it");
+    TEST_ASSERT(PV::TaskCardSize(waiting).width == PV::TaskCardSize(working).width, "Waiting and working are the same width (no jump)");
+}
+
+// Background mode, stage 2: pages that need their scripts, read in a headless browser with Wincast's own profile
+void TestHeadlessBrowser() {
+    std::cout << "\n=== Running Headless Browser Tests ===" << std::endl;
+    namespace HB = Wincast::Engine::HeadlessBrowser;
+    const std::wstring longText(800, L'x');
+    TEST_ASSERT(HB::NeedsRendering("<html><body><div id=root></div><script src=app.js></script></body></html>", L""),
+                "An empty page shell that runs scripts is read rendered");
+    TEST_ASSERT(!HB::NeedsRendering("<html><body><p>Plain article</p></body></html>", L"Plain article"),
+                "A page without scripts never needs the browser, however short");
+    TEST_ASSERT(!HB::NeedsRendering("<html><script>x()</script><body>" + std::string(5000, 'a') + "</body></html>", std::wstring(5000, L'a')),
+                "A real page with scripts is read as it is");
+    TEST_ASSERT(HB::NeedsRendering("<html><script>x()</script><body>...</body></html>", longText + L" You need to enable JavaScript to run this app."),
+                "A page asking for JavaScript is read rendered");
+    TEST_ASSERT(!HB::NeedsRendering("<script>x()</script>", std::wstring(4000, L'a') + L" enable JavaScript"),
+                "A long page that only mentions JavaScript in passing isn't");
+    int port = 0;
+    std::wstring path;
+    TEST_ASSERT(HB::ParseActivePort("53117\n/devtools/browser/0f3a-11\n", port, path) && port == 53117 && path == L"/devtools/browser/0f3a-11",
+                "The browser's port file gives its port and address");
+    TEST_ASSERT(HB::ParseActivePort("9222\r\n/devtools/browser/abc", port, path) && port == 9222, "Windows line ends and no final newline are fine");
+    TEST_ASSERT(!HB::ParseActivePort("9222", port, path) && !HB::ParseActivePort("0\n/devtools/browser/a", port, path) &&
+                !HB::ParseActivePort("99999\n/devtools/browser/a", port, path) && !HB::ParseActivePort("9222\n/json/list", port, path) &&
+                !HB::ParseActivePort("92x2\n/devtools/browser/a", port, path),
+                "A half-written or odd port file isn't used");
+
+    if (!HB::Available()) {
+        std::cout << "[INFO] No Edge or Chrome: the live headless test is skipped" << std::endl;
+        return;
+    }
+    // Live: a page whose text only exists once its script runs (a data: address, so nothing goes over the network)
+    const std::wstring page = L"data:text/html,<title>Wincast headless test</title><body><div id=r></div><script>"
+                              L"setTimeout(function(){document.getElementById('r').innerHTML='<p>Written by the page script</p>'},300)</script></body>";
+    const auto t0 = std::chrono::steady_clock::now();
+    const HB::Rendered r = HB::Render(page, 15000, nullptr);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    TEST_ASSERT(r.ok, "The headless browser renders the page" + (r.ok ? std::string() : ": " + Wincast::Util::ToUtf8(r.error)));
+    TEST_ASSERT(r.html.find("Written by the page script") != std::string::npos, "What the page's script wrote is read");
+    TEST_ASSERT(r.title == L"Wincast headless test", "The page's title comes along");
+    std::cout << "[INFO] Headless render took " << ms << " ms (browser start included)" << std::endl;
+    // A second page reuses the running browser, and a stop ends it at once
+    const auto t1 = std::chrono::steady_clock::now();
+    const HB::Rendered again = HB::Render(L"data:text/html,<p>Second</p>", 15000, nullptr);
+    const auto ms2 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+    TEST_ASSERT(again.ok && again.html.find("Second") != std::string::npos && HB::Running(), "A second page uses the browser already running");
+    std::cout << "[INFO] Second render took " << ms2 << " ms" << std::endl;
+    Wincast::Util::CancelToken stopped;
+    stopped.Cancel();
+    const auto t2 = std::chrono::steady_clock::now();
+    const HB::Rendered none = HB::Render(L"data:text/html,<p>Never</p>", 15000, &stopped);
+    const auto ms3 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count();
+    TEST_ASSERT(!none.ok && ms3 < 2000, "A stopped read ends at once");
+    HB::Shutdown();
+    TEST_ASSERT(!HB::Running(), "Shut down: the browser is gone");
+}
+
+void TestBackgroundSteps() {
+    std::cout << "\n=== Running Background Step Tests ===" << std::endl;
+    namespace A = Engine::Automation;
+    namespace T = Engine::Ai::Tools;
+
+    // Which steps may skip the screen (pure)
+    {
+        T::Call typing;
+        typing.name = L"type_text";
+        typing.args[L"text"] = L"hello";
+        T::Call sending = typing;
+        sending.args[L"text"] = L"hello\n";
+        T::Call keys;
+        keys.name = L"press_keys";
+        keys.args[L"keys"] = L"ctrl+l";
+        T::Call drag;
+        drag.name = L"drag";
+        T::Call look;
+        look.name = L"inspect_app";
+        TEST_ASSERT(T::MayRunInBackground(typing) && !T::MayRunInBackground(sending) && !T::MayRunInBackground(keys) && !T::MayRunInBackground(drag) &&
+                        T::MayRunInBackground(look),
+                    "Typing without Enter and looks may run in the background; Enter, keys and drags need the screen");
+    }
+
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" --background-window";
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    if (FindWindowW(L"WincastBackgroundTestWindow", nullptr) || !CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::cout << "[SKIP] couldn't start the background test window" << std::endl;
+        return;
+    }
+    CloseHandle(pi.hThread);
+    HWND hwnd = nullptr;
+    for (int i = 0; i < 100 && !hwnd; ++i) {
+        Sleep(50);
+        hwnd = FindWindowW(L"WincastBackgroundTestWindow", nullptr);
+    }
+    auto finish = [&] {   // closes the window, and stops only the process started here if it doesn't close
+        if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+    };
+    if (!hwnd) { std::cout << "[SKIP] the background test window didn't show" << std::endl; finish(); return; }
+    Sleep(500);
+    auto inFront = [hwnd] { return GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd; };
+    TEST_ASSERT(!inFront(), "The test window opened behind, without the focus");
+    // Whether steps leave it behind is checked only when its process may not take the foreground, like an app the user
+    // started long ago. Windows lets a process it just started bring itself forward (a classic button's own click
+    // focuses its window), and the test window was started a moment ago: then it isn't checked here (the background
+    // probe checks it with a WebView2 page).
+    const bool mayTakeFront = [hwnd] {
+        wchar_t t[128] = {};
+        GetWindowTextW(hwnd, t, ARRAYSIZE(t));
+        return std::wstring(t).find(L"may take the foreground") != std::wstring::npos;
+    }();
+    if (mayTakeFront) std::cout << "[INFO] the test window's process may take the foreground, so staying behind isn't checked" << std::endl;
+    auto staysBehind = [&] { return mayTakeFront || !inFront(); };
+
+    int count = 0;
+    const std::wstring list = A::InspectControls(hwnd, 50, &count);
+    auto numberOf = [&list](const std::wstring& what) {
+        const size_t at = list.find(what);
+        const size_t open = at == std::wstring::npos ? std::wstring::npos : list.rfind(L'[', at);
+        return open == std::wstring::npos ? 0 : _wtoi(list.c_str() + open + 1);
+    };
+    const int boxNo = numberOf(L"Text box"), renameNo = numberOf(L"Rename me");
+    TEST_ASSERT(boxNo > 0 && renameNo > 0, "The background window's text box and button are listed");
+
+    // Automation: clicks by UI Automation, a box chosen (not focused), its value set and read back, a scroll
+    {
+        std::wstring message, line;
+        A::ClickOptions bg;
+        bg.background = true;
+        bg.chosen = &line;
+        TEST_ASSERT(A::ClickControlWith(hwnd, L"Rename me", message, L"", bg) == A::ClickResult::Done && line == L"Button: Rename me",
+                    "A background click reaches a button through UI Automation");
+        Sleep(250);
+        TEST_ASSERT(BackgroundWindow::Renames(hwnd) == 1 && staysBehind(), "...the button got it, and the window stayed behind");
+        TEST_ASSERT(A::ClickControlWith(hwnd, std::to_wstring(boxNo), message, L"", bg) == A::ClickResult::Done && message.rfind(L"Chose", 0) == 0 &&
+                        line.rfind(L"Text box", 0) == 0,
+                    "A background click on a text box only chooses it");
+        A::FocusState was, now;
+        TEST_ASSERT(A::SetBoxText(hwnd, std::to_wstring(boxNo), L"hello", L"", bg, message, was, now) == A::ClickResult::Done &&
+                        BackgroundWindow::EditText(hwnd) == L"hello" && now.value == L"hello" && was.value.empty() && now.editable,
+                    "Background typing sets the box's value and reads it back");
+        TEST_ASSERT(A::SetBoxText(hwnd, std::to_wstring(boxNo), L" world", L"", bg, message, was, now) == A::ClickResult::Done &&
+                        BackgroundWindow::EditText(hwnd) == L"hello world",
+                    "...adding to what the box holds, as typing at its end would");
+        TEST_ASSERT(A::SetBoxText(hwnd, L"Rename me", L"x", L"", bg, message, was, now) == A::ClickResult::Failed &&
+                        message.find(L"No text box called") != std::wstring::npos,
+                    "...and never types into a button");
+        double from = -1, to = -1;
+        TEST_ASSERT(A::ScrollInBackground(hwnd, nullptr, false, 5, from, to, message) == A::ClickResult::Done && from == 0 && to > 0,
+                    "A background scroll moves the list through UI Automation");
+        const auto windows = A::ProcessWindows(hwnd);
+        TEST_ASSERT(std::find(windows.begin(), windows.end(), hwnd) != windows.end(), "The app's own windows are found by its process");
+        TEST_ASSERT(!A::StopsDrawingWhenCovered(hwnd) && !A::StopsDrawingWhenCovered(nullptr),
+                    "A classic window isn't taken for a Chromium one (those get background steps only while partly visible)");
+        TEST_ASSERT(staysBehind(), "None of it brought the window forward");
+    }
+
+    // The AI's steps in background mode: the same, checked against the work window itself
+    if (A::IsSessionLocked()) {
+        std::cout << "[SKIP] the PC is locked: Wincast's steps don't run then" << std::endl;
+    } else {
+        T::Context ctx;
+        ctx.background = true;
+        ctx.target.hwnd = hwnd;
+        ctx.target.title = L"Wincast background test";
+        auto call = [](const wchar_t* name, std::initializer_list<std::pair<const wchar_t*, std::wstring>> args) {
+            T::Call c;
+            c.name = name;
+            for (const auto& [k, v] : args) c.args[k] = v;
+            return c;
+        };
+        auto said = [](const T::Result& res) { return " (" + Util::ToUtf8(res.display) + " | " + Util::ToUtf8(res.forModel.substr(0, 300)) + ")"; };
+        T::Result r = T::Execute(call(L"click_control", { { L"control", L"Rename me" } }), ctx);
+        TEST_ASSERT(r.ok && r.outcome == Engine::StepCheck::Outcome::Verified && BackgroundWindow::Renames(hwnd) == 2,
+                    "click_control in the background: clicked, and the work window's new title confirms it" << said(r));
+        r = T::Execute(call(L"click_control", { { L"control", std::to_wstring(boxNo) } }), ctx);
+        TEST_ASSERT(r.ok && r.outcome == Engine::StepCheck::Outcome::Done && ctx.bgBox.hwnd == hwnd, "click_control on a text box chooses it for the typing" << said(r));
+        r = T::Execute(call(L"type_text", { { L"text", L"abc" } }), ctx);
+        TEST_ASSERT(r.ok && r.outcome == Engine::StepCheck::Outcome::Verified && BackgroundWindow::EditText(hwnd) == L"hello worldabc",
+                    "type_text without `into` fills the chosen box, and its value confirms it" << said(r));
+        r = T::Execute(call(L"scroll", { { L"direction", L"down" } }), ctx);
+        TEST_ASSERT(r.ok && r.outcome == Engine::StepCheck::Outcome::Verified && r.forModel.find(L"moved from") != std::wstring::npos,
+                    "scroll in the background says how far it moved" << said(r));
+        TEST_ASSERT(staysBehind(), "The work window stayed behind through all of it");
+    }
+    finish();
 }
 
 void TestAutomationLive() {
@@ -1847,7 +2413,7 @@ void TestToolCallsAndMessages() {
             const std::string n = (*off)[i]["function"]["name"].as_string();
             offered = offered || n == "run_command" || n == "save_work_files";
         }
-        TEST_ASSERT(off && off->size() == 48 && !offered, "Command line off: run_command and save_work_files aren't offered");
+        TEST_ASSERT(off && off->size() == 51 && !offered, "Command line off: run_command and save_work_files aren't offered");
         TEST_ASSERT(T::SystemPrompt().find(L"run_command") == std::wstring::npos, "...nor mentioned in the instructions");
         T::Call run;
         run.name = L"run_command";
@@ -1862,7 +2428,7 @@ void TestToolCallsAndMessages() {
 
     // The tool list the model gets (command line on)
     auto defs = Util::JsonValue::parse(T::DefinitionsJson());
-    TEST_ASSERT(defs && defs->is_array() && defs->size() == 50, "50 tool definitions, valid JSON");
+    TEST_ASSERT(defs && defs->is_array() && defs->size() == 53, "53 tool definitions, valid JSON");
     std::set<std::string> names;
     bool wellFormed = defs.has_value();
     for (size_t i = 0; defs && i < defs->size(); ++i) {
@@ -1871,7 +2437,7 @@ void TestToolCallsAndMessages() {
                      fn["parameters"]["type"].as_string() == "object";
         names.insert(fn["name"].as_string());
     }
-    TEST_ASSERT(wellFormed && names.size() == 50, "Every tool has a unique name, a description and object parameters");
+    TEST_ASSERT(wellFormed && names.size() == 53, "Every tool has a unique name, a description and object parameters");
     for (const char* must : { "open_app", "window_control", "get_selected_text", "system_status", "media_control", "set_timer", "look_at_screen", "click_control" })
         TEST_ASSERT(names.count(must) == 1, std::string("The tool list has ") + must);
     for (const char* never : { "delete_file", "delete_files", "remove_file", "shutdown", "run_shell", "powershell", "execute", "registry" })
@@ -1933,9 +2499,11 @@ void TestToolPermissions() {
     chat.controls[3] = L"List item: Mom";
     TEST_ASSERT(T::Classify(call(L"click_control", { { L"control", L"5" } }), chat, Auto).verdict == V::Ask, "Clicking Send asks first");
     TEST_ASSERT(T::Classify(call(L"click_control", { { L"control", L"3" } }), chat, Auto).verdict == V::Run, "Clicking a chat runs");
-    TEST_ASSERT(T::Classify(call(L"type_text", { { L"text", L"running late\n" } }), chat, Auto).verdict == V::Ask, "Typing with Enter asks first");
+    // Enter is decided once the app is in front (Execute, EnterAskReason), not here
+    TEST_ASSERT(T::Classify(call(L"type_text", { { L"text", L"running late\n" } }), chat, Auto).verdict == V::Run, "Typing with Enter is checked in the app, not up front");
     TEST_ASSERT(T::Classify(call(L"type_text", { { L"text", L"hello world" } }), chat, Auto).verdict == V::Run, "Plain typing runs");
-    TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"ctrl+l enter" } }), chat, Auto).verdict == V::Ask, "Pressing Enter asks first");
+    TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"ctrl+l enter" } }), chat, Auto).verdict == V::Run, "Pressing Enter is checked in the app, not up front");
+    TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"delete" } }), chat, Auto).verdict == V::Ask, "Delete still asks first");
     TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"ctrl+t" } }), chat, Auto).verdict == V::Run, "A harmless shortcut runs");
     TEST_ASSERT(T::Classify(call(L"window_control", { { L"action", L"close" } }), chat, Auto).verdict == V::Ask, "Closing a window asks first");
     TEST_ASSERT(T::Classify(call(L"window_control", { { L"action", L"snap_left" } }), chat, Auto).verdict == V::Run, "Snapping runs");
@@ -1950,7 +2518,7 @@ void TestToolPermissions() {
     TEST_ASSERT(T::Classify(call(L"open_file", { { L"path", L"C:\\Users\\x\\a.pdf" } }), tainted, Auto).verdict == V::Ask, "After reading the clipboard, opening a file asks first");
     TEST_ASSERT(T::Classify(call(L"system_action", { { L"action", L"lock" } }), tainted, Auto).verdict == V::Run, "After reading the clipboard, locking still runs (it opens nothing)");
     TEST_ASSERT(T::Classify(call(L"type_text", { { L"text", L"hello" } }), tainted, Auto).verdict == V::Run, "After reading the clipboard, typing without Enter runs");
-    TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"enter" } }), tainted, Auto).verdict == V::Ask, "After reading the clipboard, Enter still asks");
+    TEST_ASSERT(T::Classify(call(L"press_keys", { { L"keys", L"enter" } }), tainted, Auto).verdict == V::Run, "After reading the clipboard, Enter is still checked in the app");
     TEST_ASSERT(T::Classify(call(L"scroll", { { L"direction", L"down" } }), tainted, Auto).verdict == V::Run, "After reading the screen, scrolling runs");
     TEST_ASSERT(T::Classify(call(L"click_text", { { L"text", L"Send" } }), tainted, Auto).verdict == V::Ask, "Clicking words that send asks first");
     TEST_ASSERT(T::Classify(call(L"click_text", { { L"text", L"Export" } }), tainted, Auto).verdict == V::Run, "Clicking other words runs, even after reading the screen");
@@ -2193,8 +2761,9 @@ void TestChatStore() {
         std::vector<std::wstring> sections;
         for (size_t i = 1; i < grouped.size(); ++i)
             if (sections.empty() || sections.back() != grouped[i].section) sections.push_back(grouped[i].section);
-        TEST_ASSERT(sections == std::vector<std::wstring>({ L"Chats & projects", L"Screen text", L"Writing tools" }),
-                    "/ai lists chats and projects, then screen text, then writing tools, each under its heading");
+        TEST_ASSERT(sections == std::vector<std::wstring>({ L"Chats & projects" }) && grouped.size() == 5 &&
+                    grouped[1].subtitle.find(L"Screen text · ") == 0 && grouped[2].subtitle.find(L"Writing tools · ") == 0,
+                    "/ai lists every saved chat in one list, newest first; screen text and writing sessions say so in the subtitle");
         TEST_ASSERT(CS::NormalizeKind(L"bogus") == L"chat" && CS::SectionName(L"writing") == L"Writing tools", "Unknown kinds are chats");
         CS::Remove(wid);
         CS::Remove(sid);
@@ -2466,7 +3035,7 @@ void TestCloudProviders() {
 
     Json o = C::BuildOpenAiBody(L"gpt-x", L"SYS", h, tools, 0.4, 0);
     const Json& m = o["messages"];
-    TEST_ASSERT(o["stream"].as_bool() && o["model"].as_string() == "gpt-x" && o["tools"].is_array() && o["tools"].size() == 50, "OpenAI body: model, stream, tools");
+    TEST_ASSERT(o["stream"].as_bool() && o["model"].as_string() == "gpt-x" && o["tools"].is_array() && o["tools"].size() == 53, "OpenAI body: model, stream, tools");
     TEST_ASSERT(m.size() == 6 && m[0]["role"].as_string() == "system" && m[1]["content"].as_string().find("[Now:") != std::string::npos, "OpenAI body: system first, context sent");
     TEST_ASSERT(m[2]["tool_calls"].size() == 2 && m[2]["tool_calls"][0]["id"].as_string() == "call_1_0" && m[2]["tool_calls"][0]["function"]["arguments"].is_string(),
                 "OpenAI body: calls get ids, arguments as a JSON string");
@@ -2517,6 +3086,21 @@ void TestCloudProviders() {
     op.FeedLine("data: [DONE]");
     auto calls = Engine::Ai::Tools::ParseCalls(op.ToolCallsJson());
     TEST_ASSERT(op.Done() && op.OutputTokens() == 42 && op.StopReason() == "tool_calls", "OpenAI stream: done, usage, finish reason");
+    TEST_ASSERT(op.CallCount() == 1 && op.PromptTokens() == -1 && op.CachedTokens() == -1 && op.ThinkingTokens() == -1,
+                "OpenAI stream: counts the provider didn't send stay unknown");
+    {
+        C::StreamParser u(C::Protocol::OpenAi);
+        u.FeedLine(R"(data: {"choices":[],"usage":{"prompt_tokens":5000,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":4096},"completion_tokens_details":{"reasoning_tokens":12}}})");
+        TEST_ASSERT(u.PromptTokens() == 5000 && u.CachedTokens() == 4096 && u.ThinkingTokens() == 12 && u.OutputTokens() == 40,
+                    "OpenAI stream: prompt, cached and reasoning tokens");
+        C::StreamParser g(C::Protocol::Gemini);
+        g.FeedLine(R"(data: {"candidates":[{"content":{"parts":[{"text":"Hi"}]}}],"usageMetadata":{"promptTokenCount":9000,"candidatesTokenCount":5,"cachedContentTokenCount":8192,"thoughtsTokenCount":88}})");
+        TEST_ASSERT(g.PromptTokens() == 9000 && g.CachedTokens() == 8192 && g.ThinkingTokens() == 88 && g.OutputTokens() == 5,
+                    "Gemini stream: prompt, cached and thinking tokens");
+        C::StreamParser au(C::Protocol::Anthropic);
+        au.FeedLine(R"(data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":3000,"cache_creation_input_tokens":50,"output_tokens":1}}})");
+        TEST_ASSERT(au.PromptTokens() == 3150 && au.CachedTokens() == 3000, "Anthropic stream: prompt tokens include the cached ones, which are counted apart");
+    }
     TEST_ASSERT(calls.size() == 1 && calls[0].name == L"open_app" && calls[0].Arg(L"name") == L"Chrome", "OpenAI stream: argument pieces join into one call");
     {
         // A stream cut off in the middle of a tool call: no end marker, no finish reason (CloudAi then runs none of its steps)
@@ -2636,9 +3220,9 @@ void TestMcpAndClaudeCode() {
     TEST_ASSERT(!rpc(R"({"jsonrpc":"2.0","method":"notifications/initialized"})"), "Notifications get no reply");
     auto list = rpc(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
     const Json& tools = (*list)["result"]["tools"];
-    bool schemas = tools.size() == 47;
+    bool schemas = tools.size() == 48;
     for (size_t i = 0; i < tools.size(); ++i) schemas = schemas && tools[i]["inputSchema"]["type"].as_string() == "object" && tools[i]["annotations"]["destructiveHint"].is_bool();
-    TEST_ASSERT(schemas, "MCP tools/list: 47 tools with input schemas and annotations");
+    TEST_ASSERT(schemas, "MCP tools/list: 48 tools with input schemas and annotations");
 
     auto calc = rpc(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"calculate","arguments":{"expression":"6*7"}}})");
     TEST_ASSERT(calc && !(*calc)["result"]["isError"].as_bool() && (*calc)["result"]["content"][0]["text"].as_string().find("42") != std::string::npos, "MCP tools/call runs a tool");
@@ -2661,18 +3245,63 @@ void TestMcpAndClaudeCode() {
 
     // Claude Code bridge
     namespace B = Engine::ClaudeCodeBridge;
-    const std::wstring cmd = B::BuildCommandLine(L"C:\\x\\claude.exe", L"C:\\cfg\\m.json", true);
+    B::Launch chatLaunch;
+    chatLaunch.mcpConfig = L"C:\\cfg\\m.json";
+    chatLaunch.appendPromptFile = L"C:\\cfg\\chat-1.txt";
+    const std::wstring cmd = B::BuildCommandLine(L"C:\\x\\claude.exe", chatLaunch);
     TEST_ASSERT(cmd.find(L"--tools \"\"") != std::wstring::npos && cmd.find(L"--allowedTools \"mcp__wincast__*\"") != std::wstring::npos &&
                 cmd.find(L"--strict-mcp-config") != std::wstring::npos && cmd.find(L"--permission-mode dontAsk") != std::wstring::npos &&
-                cmd.find(L"stream-json") != std::wstring::npos, "Claude Code runs with its own tools off and only Wincast's allowed");
-    TEST_ASSERT(B::BuildCommandLine(L"c.exe", L"m.json", false).find(L"--mcp-config") == std::wstring::npos, "Without AI actions: no tools at all");
-    std::vector<Engine::ChatMessage> h(3);
+                cmd.find(L"stream-json") != std::wstring::npos && cmd.find(L"--append-system-prompt-file \"C:\\cfg\\chat-1.txt\"") != std::wstring::npos &&
+                cmd.find(L"--no-session-persistence") == std::wstring::npos,
+                "Claude Code runs with its own tools off and only Wincast's allowed; the chat prompt comes from a file");
+    B::Launch helperLaunch;
+    helperLaunch.systemPromptFile = L"C:\\cfg\\helper-2.txt";
+    helperLaunch.model = L"haiku\" --dangerous";
+    helperLaunch.keepSession = false;
+    const std::wstring helperCmd = B::BuildCommandLine(L"c.exe", helperLaunch);
+    TEST_ASSERT(helperCmd.find(L"--mcp-config") == std::wstring::npos && helperCmd.find(L"--system-prompt-file \"C:\\cfg\\helper-2.txt\"") != std::wstring::npos &&
+                helperCmd.find(L"--model haiku--dangerous") != std::wstring::npos && helperCmd.find(L"--no-session-persistence") != std::wstring::npos &&
+                helperCmd.find(L"--append-system-prompt") == std::wstring::npos,
+                "A helper job: no tools at all, its own prompt, the helper model (only name characters pass), nothing kept");
+    Engine::ChatOptions ccOpts;
+    ccOpts.personal = L"[About you] Call me Sam.";
+    ccOpts.extraSystem = L"Answer now.";
+    const std::wstring ccPrompt = B::ChatPrompt(ccOpts);
+    TEST_ASSERT(ccPrompt.find(L"inside Wincast") != std::wstring::npos && ccPrompt.find(L"Call me Sam.") != std::wstring::npos &&
+                ccPrompt.find(L"Answer now.") != std::wstring::npos, "Claude Code gets the Personal settings, memory and notes like every other AI");
+    std::vector<Engine::ChatMessage> h(4);
     h[0].role = L"user"; h[0].content = L"hi";
-    h[1].role = L"assistant"; h[1].content = L"Hello!";
-    h[2].role = L"user"; h[2].content = L"open whatsapp"; h[2].context = L"[Now: x]";
+    h[1].role = L"user"; h[1].hidden = true; h[1].content = L"(Summary of this chat so far: they want a cheap flight)";
+    h[2].role = L"assistant"; h[2].content = L"Hello!";
+    h[3].role = L"user"; h[3].content = L"open whatsapp"; h[3].context = L"[Now: x]";
     const std::string prompt = B::BuildPrompt(h);
     TEST_ASSERT(prompt.find("User: hi") != std::string::npos && prompt.find("[Now]\nopen whatsapp") != std::string::npos && prompt.find("[Now: x]") != std::string::npos,
                 "Claude Code prompt carries the earlier turns and the context");
+    TEST_ASSERT(prompt.find("[Note] (Summary of this chat so far: they want a cheap flight)") != std::string::npos &&
+                prompt.find("[Note]") < prompt.find("Assistant: Hello!"), "...and the chat's notes where they were written");
+    {
+        // A writing chat on Claude Code: the follow-up still has the attached text and the latest version, whole
+        const std::wstring longText(6000, L'w');
+        std::vector<Engine::ChatMessage> w(3);
+        w[0].role = L"user"; w[0].content = L"Rewrite"; w[0].outside = true; w[0].context = L"[The selected text]\n" + longText;
+        w[1].role = L"assistant"; w[1].content = L"Hi."; w[1].modelText = Engine::TextTools::VersionForModel(L"Hi.");
+        w[2].role = L"user"; w[2].content = L"shorter";
+        const std::string wp = B::BuildPrompt(w);
+        TEST_ASSERT(wp.find(Util::ToUtf8(longText)) != std::string::npos && wp.find("Assistant: <version>\nHi.\n</version>") != std::string::npos,
+                    "Claude Code's follow-up carries the attached text whole and the version as the model wrote it");
+    }
+
+    // One AI: the helper AI setting
+    TEST_ASSERT(Engine::SplitHelper(L"").first.empty() && Engine::SplitHelper(L"gemini") == std::make_pair(std::wstring(L"gemini"), std::wstring()) &&
+                Engine::SplitHelper(L"ollama:gemma3:4b") == std::make_pair(std::wstring(L"ollama"), std::wstring(L"gemma3:4b")) &&
+                Engine::SplitHelper(L" Claude_Code : haiku ") == std::make_pair(std::wstring(L"claude_code"), std::wstring(L"haiku")),
+                "The helper AI setting names a provider and, after a colon, a model (Ollama's own colons kept)");
+    TEST_ASSERT(!Engine::SeparateHelper(L"", L"ollama", L"gemma3:4b") && Engine::SeparateHelper(L"gemini", L"ollama", L"gemma3:4b") &&
+                !Engine::SeparateHelper(L"gemini", L"gemini", L"gemini-2.5-flash") && Engine::SeparateHelper(L"gemini:gemini-2.5-pro", L"gemini", L"gemini-2.5-flash") &&
+                !Engine::SeparateHelper(L"ollama:Gemma3:4b", L"ollama", L"gemma3:4b"),
+                "A plan is only asked from a helper AI apart from the chat's (another provider or another model)");
+    const auto choices = Engine::OllamaClient::HelperChoices();
+    TEST_ASSERT(!choices.empty() && choices[0].first.empty() && choices[0].second == L"Same as chat", "Helper AI choices start with Same as chat");
     std::vector<std::pair<Engine::AiEvent::Kind, std::wstring>> events;
     auto emit = [&](Engine::AiEvent::Kind k, std::wstring t) { events.emplace_back(k, std::move(t)); };
     bool sawText = false;
@@ -2874,6 +3503,31 @@ void TestScreenTools() {
     TEST_ASSERT(a.x == 101 && a.y == 201 && b.x == 1099 && b.y == 799 && c.x == 601 && c.y == 501, "Picture points map to the screen (pixel centres, scaled)");
     POINT d = Engine::ScreenCapture::MapToScreen(src, 500, 300, 9999, -5);
     TEST_ASSERT(d.x <= 1099 && d.y >= 200, "Points past the edge stay inside the window");
+    {
+        // The screenshot's JPEG is made inside Wincast (WIC), not by starting a helper
+        Engine::ScreenCapture::Image img;
+        img.width = 160;
+        img.height = 100;
+        img.bgra.resize(static_cast<size_t>(img.width) * img.height * 4);
+        for (int y = 0; y < img.height; ++y)
+            for (int x = 0; x < img.width; ++x) {
+                uint8_t* px = &img.bgra[(static_cast<size_t>(y) * img.width + x) * 4];
+                px[0] = static_cast<uint8_t>(x * 255 / img.width);
+                px[1] = static_cast<uint8_t>(y * 255 / img.height);
+                px[2] = 128;
+                px[3] = 255;
+            }
+        std::vector<uint8_t> jpeg;
+        std::wstring error;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool encoded = Engine::ScreenCapture::EncodeJpeg(img, 80, jpeg, error);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        TEST_ASSERT(encoded && jpeg.size() > 200 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[jpeg.size() - 2] == 0xFF && jpeg.back() == 0xD9,
+                    "A picture becomes a whole JPEG");
+        std::cout << "  (JPEG of 160x100 in " << ms << " ms)" << std::endl;
+        Engine::ScreenCapture::Image empty;
+        TEST_ASSERT(!Engine::ScreenCapture::EncodeJpeg(empty, 80, jpeg, error) && !error.empty(), "An empty picture is refused with a reason");
+    }
 
     Engine::Ocr::Result ocr;
     ocr.lines = { { L"File Edit View", 0, 0, 200, 20 }, { L"Export Media now", 10, 100, 300, 24 }, { L"Export settings", 10, 200, 200, 24 } };
@@ -3013,7 +3667,7 @@ void TestConnectors() {
     M::SetToolsForTests({ tool(L"browser_navigate"), tool(L"browser_snapshot", "", true), tool(L"run_script"), tool(L"run_script_unsafe", "full system access"),
                           tool(L"browser_click"), tool(L"delete_lut") });
     auto defs = Util::JsonValue::parse(T::DefinitionsJson());
-    bool listed = defs && defs->size() == 56;   // Wincast's 50 + 6 connector tools
+    bool listed = defs && defs->size() == 59;   // Wincast's 53 + 6 connector tools
     for (size_t i = 0; defs && i < defs->size(); ++i) {
         if ((*defs)[i]["function"]["name"].as_string() == "testsrv__browser_navigate")
             listed = listed && (*defs)[i]["function"]["description"].as_string().rfind("[Testsrv]", 0) == 0 && (*defs)[i]["function"]["parameters"]["type"].as_string() == "object";
@@ -3036,9 +3690,9 @@ void TestConnectors() {
                 "Connector: ordinary clicks run after reading a page (browsing works without an OK per click)");
     TEST_ASSERT(T::Classify(ccall(L"testsrv__nothing"), ctx, T::Mode::Auto).verdict == V::Block, "Unknown connector tools are refused");
     auto mcpList = Engine::McpServer::Handle(*Util::JsonValue::parse(R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})"), nullptr);
-    TEST_ASSERT(mcpList && (*mcpList)["result"]["tools"].size() == 47, "Wincast's own MCP server never passes connector tools on");
+    TEST_ASSERT(mcpList && (*mcpList)["result"]["tools"].size() == 48, "Wincast's own MCP server never passes connector tools on");
     M::SetToolsForTests({});
-    TEST_ASSERT(Util::JsonValue::parse(T::DefinitionsJson())->size() == 50, "Without connectors the list is Wincast's 50 tools");
+    TEST_ASSERT(Util::JsonValue::parse(T::DefinitionsJson())->size() == 53, "Without connectors the list is Wincast's 53 tools");
 
     // A real connector: Wincast's own MCP server, started as a separate process
     const std::wstring exe = Util::GetExeDir() + L"\\Wincast.exe";
@@ -3053,7 +3707,7 @@ void TestConnectors() {
         auto refreshed = M::Refresh(L"selftest", 30000);
         // Wincast's MCP server offers the command line only when its settings file turns it on (off by default)
         const bool childCommandLine = cfg.aiCommandLine;
-        TEST_ASSERT(refreshed.ok && refreshed.tools == (childCommandLine ? 47 : 45), "A connector starts and lists its tools (" + Util::ToUtf8(refreshed.message) + ")");
+        TEST_ASSERT(refreshed.ok && refreshed.tools == (childCommandLine ? 48 : 46), "A connector starts and lists its tools (" + Util::ToUtf8(refreshed.message) + ")");
         TEST_ASSERT(M::Find(L"selftest__calculate").has_value() && M::RunningCount() == 1, "Its tools are available by qualified name; the server keeps running");
         auto calc = M::Call(L"selftest__calculate", R"({"expression":"6*7"})");
         TEST_ASSERT(calc.ok && calc.text.find(L"42") != std::wstring::npos, "Calling a connector tool returns its result");
@@ -3794,8 +4448,6 @@ void TestController() {
                     "Shortcuts are found in menu and tooltip text");
         TEST_ASSERT(LA::FindChord(L"Ctrl+") == L"" && LA::FindChord(L"Office 365") == L"" && LA::FindChord(L"Profile") == L"",
                     "...and nothing is made up from ordinary words");
-        const auto sc = LA::CollectShortcuts({ { L"&Bold", L"Ctrl+B" }, { L"Delete", L"Del" }, { L"Bold again", L"Ctrl+B" }, { L"Italic (Ctrl+I)", L"Italic (Ctrl+I)" } });
-        TEST_ASSERT(sc.size() == 2 && sc[0].name == L"Bold" && sc[1].name == L"Italic", "Shortcuts are cleaned, deduplicated and Delete is left out");
         std::wstring title, error;
         const auto props = LA::ParseReply(LR"(Here you go:
 ```json
@@ -3817,7 +4469,13 @@ void TestController() {
         TEST_ASSERT(LA::CheckBinding(L"paddle", L"up", L"", L"ctrl+shift+t", b, why) && b.button == P::Up && b.action == L"keys:ctrl+shift+t",
                     "Button names and bare combinations are understood");
         TEST_ASSERT(!LA::CheckBinding(L"wheel", L"a", L"", L"copy", b, why), "The wheel isn't set this way");
-        TEST_ASSERT(LA::SystemPrompt().find(L"JSON") != std::wstring::npos && LA::UserPrompt(L"word", sc).find(L"ctrl+b") != std::wstring::npos,
+        TEST_ASSERT(LA::CheckBinding(L"go", L"y", L"", L"app:WhatsApp", b, why) && b.action == L"app:WhatsApp" &&
+                    LA::CheckBinding(L"go", L"x", L"", L"open:https://example.com", b, why),
+                    "The AI can put an app or a link on a button");
+        TEST_ASSERT(!LA::CheckBinding(L"go", L"y", L"", L"snap:nowhere", b, why) && !LA::CheckBinding(L"go", L"y", L"", L"macro:nope", b, why),
+                    "Unknown positions and macros that don't exist are refused");
+        TEST_ASSERT(LA::SystemPrompt().find(L"JSON") != std::wstring::npos && LA::UserPrompt(L"word", L"- Format: Bold: ctrl+b\n", L"its menus").find(L"ctrl+b") != std::wstring::npos &&
+                    LA::UserPrompt(L"word", L"- Format: Bold: ctrl+b\n", L"its menus").find(L"its menus") != std::wstring::npos,
                     "The AI is told the rules and the app's shortcuts");
     }
 
@@ -3982,6 +4640,41 @@ void TestController() {
         TEST_ASSERT(c.size() == 3 && c[0] == VK_CONTROL && c[1] == VK_SHIFT && c[2] == 'T', "ctrl+shift+t parses modifiers first");
         TEST_ASSERT(Act::ParseChord(L"win").size() == 1 && Act::ParseChord(L"ctrl").empty() && Act::ParseChord(L"ctrl+nonsense").empty(),
                     "The Windows key alone parses; a lone modifier or unknown key doesn't");
+        TEST_ASSERT(Act::ParseChord(L"meh+k").size() == 4 && Act::ParseChord(L"meh+k")[3] == 'K', "Meh = Ctrl+Alt+Shift in controller chords too");
+
+        // One catalogue for every trigger: actions with a value of their own
+        TEST_ASSERT(Act::ParamPrefix(L"app:WhatsApp") == L"app:" && Act::ParamValue(L"app: WhatsApp ") == L"WhatsApp" && Act::ParamPrefix(L"copy").empty(),
+                    "Parameterised ids split into prefix and value");
+        TEST_ASSERT(Act::IsKnown(L"app:WhatsApp") && Act::IsKnown(L"open:https://example.com") && Act::IsKnown(L"ai:summarize my clipboard") &&
+                    Act::IsKnown(L"search:emoji heart") && Act::IsKnown(L"skill:amz") && Act::IsKnown(L"snap:top left") && Act::IsKnown(L"wincast_emoji"),
+                    "Apps, links, prompts, searches, skills, window moves and the new Wincast pages are known actions");
+        TEST_ASSERT(!Act::IsKnown(L"app:") && !Act::IsKnown(L"snap:nowhere") && !Act::IsKnown(L"keys:ctrl+banana") && !Act::IsKnown(L"bogus"),
+                    "Empty values, unknown positions, bad chords and unknown ids aren't");
+        TEST_ASSERT(Act::IsWincastAction(L"app:WhatsApp") && Act::IsWincastAction(L"wincast_folder_jump") && !Act::IsWincastAction(L"copy"),
+                    "The main window runs Wincast's features and the parameterised ids");
+        TEST_ASSERT(Act::Title(L"app:WhatsApp") == L"Open WhatsApp" && Act::Title(L"open:https://www.youtube.com/") == L"Open youtube.com" &&
+                    Act::Title(L"open:C:\\Users\\me\\Report.pdf") == L"Open Report.pdf" && Act::Group(L"app:WhatsApp") == L"Apps",
+                    "Parameterised ids get readable titles and groups");
+        TEST_ASSERT(!Act::IsDestructive(L"app:WhatsApp") && !Act::IsDestructive(L"open:C:\\"), "Opening things isn't destructive");
+        // keyboard shortcuts saved by older versions convert to the same ids
+        TEST_ASSERT(Act::FromLegacyBinding(L"open_app", L"WhatsApp") == L"app:WhatsApp" && Act::FromLegacyBinding(L"open_item", L" https://x.org ") == L"open:https://x.org" &&
+                    Act::FromLegacyBinding(L"snap_window", L"left") == L"snap:left" && Act::FromLegacyBinding(L"ask_ai", L"") == L"wincast_ai" &&
+                    Act::FromLegacyBinding(L"ask_ai", L"hi") == L"ai:hi" && Act::FromLegacyBinding(L"search", L"") == L"wincast_open" &&
+                    Act::FromLegacyBinding(L"open_app", L"").empty() && Act::FromLegacyBinding(L"weird", L"x").empty(),
+                    "Old keyboard shortcuts convert to catalogue ids");
+        {
+            Engine::Pad::Macros::Macro m;
+            m.id = L"m1";
+            m.name = L"Test";
+            Engine::Pad::Macros::Step st;
+            st.kind = Engine::Pad::Macros::Step::Kind::Action;
+            st.value = L"app:Notepad";
+            m.steps.push_back(st);
+            std::wstring why;
+            TEST_ASSERT(Engine::Pad::Macros::Validate(m, why), "A macro step can open an app");
+            m.steps[0].value = L"snap:nowhere";
+            TEST_ASSERT(!Engine::Pad::Macros::Validate(m, why), "A macro step with an unknown position is refused");
+        }
         TEST_ASSERT(Act::IsDestructive(L"keys:alt+f4") && Act::IsDestructive(L"keys:delete") && Act::IsDestructive(L"keys:ctrl+w") &&
                     !Act::IsDestructive(L"copy") && !Act::IsDestructive(L"keys:ctrl+b"), "Destructive chords are recognised");
         TEST_ASSERT(!Act::Perform(L"keys:alt+f4"), "A destructive custom chord is refused");
@@ -4225,6 +4918,125 @@ void TestController() {
     }
 }
 
+// ---- Launcher basics: units, time zones, emoji, the Hyper key ----
+void TestLauncherBasics() {
+    std::cout << "\n--- Launcher basics (units, time zones, emoji, Hyper key) ---" << std::endl;
+    namespace U = Engine::Units;
+    auto nearly = [](double a, double b) { return std::abs(a - b) < 1e-6 * std::max(1.0, std::abs(b)); };
+
+    // Units
+    auto km = U::Convert(L"10 km to mi");
+    TEST_ASSERT(km && nearly(km->result, 6.21371192) && km->display == L"6.2137 mi" && km->category == L"Length", "10 km to mi = 6.2137 mi");
+    auto temp = U::Convert(L"-40 c in f");
+    TEST_ASSERT(temp && nearly(temp->result, -40.0) && temp->to == L"°F", "-40 °C is -40 °F");
+    auto f = U::Convert(L"72f to c");
+    TEST_ASSERT(f && nearly(f->result, 22.2222222), "72f to c (unit written against the number)");
+    auto inches = U::Convert(L"5 in in cm");
+    TEST_ASSERT(inches && nearly(inches->result, 12.7), "\"in\" as a unit and as a joining word: 5 in in cm");
+    auto feet = U::Convert(L"6' in cm");
+    TEST_ASSERT(feet && nearly(feet->result, 182.88), "6' in cm (feet mark)");
+    auto gb = U::Convert(L"1.5 GB in MB");
+    TEST_ASSERT(gb && nearly(gb->result, 1500) && gb->note.find(L"1,536 MB") != std::wstring::npos, "GB in MB is decimal, with Windows' 1024s noted");
+    auto speed = U::Convert(L"60 mph to km/h");
+    TEST_ASSERT(speed && nearly(speed->result, 96.56064) && speed->display == L"96.5606 km/h", "60 mph to km/h (\"km/h\" wins over \"km\")");
+    auto mins = U::Convert(L"2 hours in minutes");
+    TEST_ASSERT(mins && nearly(mins->result, 120) && mins->display == L"120 min", "2 hours in minutes");
+    auto cups = U::Convert(L"3 cups to ml");
+    TEST_ASSERT(cups && nearly(cups->result, 709.7647095), "3 cups to ml (US cups)");
+    auto howMany = U::Convert(L"how many cm in 5 ft?");
+    TEST_ASSERT(howMany && nearly(howMany->result, 152.4), "how many cm in 5 ft");
+    auto bare = U::Convert(L"30 °C");
+    TEST_ASSERT(bare && bare->to == L"°F" && nearly(bare->result, 86), "A unit alone converts to the usual other one: 30 °C = 86 °F");
+    auto big = U::Convert(L"1,500 kg to lb");
+    TEST_ASSERT(big && nearly(big->result, 3306.9339327) && big->display == L"3,306.9339 lb", "Thousands separators in and out");
+    TEST_ASSERT(!U::Convert(L"10 km to kg") && !U::Convert(L"5 apples to pears") && !U::Convert(L"2 in") && !U::Convert(L"mike") &&
+                !U::Convert(L"10 tons to kg") && !U::Convert(L"3 m"), "No answer for different kinds, words, \"2 in\", a stray letter or unknown units");
+    TEST_ASSERT(U::FormatAmount(0.000123456) == L"0.000123456" && U::FormatAmount(1234567.5) == L"1,234,567.5" && U::FormatAmount(-1234) == L"-1,234",
+                "Amounts: small ones keep 6 significant digits, big ones get commas");
+    auto viaCalc = Engine::Calculator::Evaluate(L"10 km in mi");
+    TEST_ASSERT(viaCalc && viaCalc->displayValue == L"6.2137 mi" && viaCalc->description.find(L"Length") == 0, "The calculator answers unit conversions");
+    TEST_ASSERT(Engine::Calculator::Evaluate(L"2 + 3")->numericValue == 5, "Plain maths still works");
+
+    // Time zones
+    namespace W = Engine::WorldTime;
+    auto now = W::ParseQuery(L"time in tokyo");
+    TEST_ASSERT(now && now->now && now->to == L"tokyo", "time in tokyo");
+    auto suffix = W::ParseQuery(L"India time?");
+    TEST_ASSERT(suffix && suffix->now && suffix->to == L"india", "India time");
+    auto clock = W::ParseQuery(L"5pm london in new york");
+    TEST_ASSERT(clock && !clock->now && clock->minutes == 17 * 60 && clock->from == L"london" && clock->to == L"new york", "5pm london in new york");
+    auto here = W::ParseQuery(L"9:30 am in tokyo");
+    TEST_ASSERT(here && here->minutes == 9 * 60 + 30 && here->from.empty() && here->to == L"tokyo", "9:30 am in tokyo (from here)");
+    auto there = W::ParseQuery(L"17:00 pst");
+    TEST_ASSERT(there && there->minutes == 17 * 60 && there->from == L"pst" && there->to.empty(), "17:00 pst (to here)");
+    auto noon = W::ParseQuery(L"noon sydney to london");
+    TEST_ASSERT(noon && noon->minutes == 12 * 60, "noon sydney to london");
+    TEST_ASSERT(!W::ParseQuery(L"screen time") && !W::ParseQuery(L"5 london") && !W::ParseQuery(L"13pm tokyo") && !W::ParseQuery(L"time in narnia"),
+                "Not a time question: screen time, a bare number, 13pm, an unknown place");
+    int shift = 0;
+    TEST_ASSERT(W::ShiftClock(17 * 60, 0, 9 * 60, shift) == 2 * 60 && shift == 1, "17:00 UTC is 02:00 the next day at UTC+9");
+    TEST_ASSERT(W::ShiftClock(1 * 60, 5 * 60 + 30, 0, shift) == 19 * 60 + 30 && shift == -1, "01:00 at UTC+5:30 is 19:30 the day before in UTC");
+    TEST_ASSERT(W::FormatClock(17 * 60 + 5) == L"17:05 (5:05 PM)" && W::FormatClock(0) == L"00:00 (12:00 AM)", "Clock times in 24 and 12 hours");
+    auto answer = W::AnswerQuery(L"5pm london in tokyo");
+    TEST_ASSERT(answer && answer->title.find(L"London") != std::wstring::npos && answer->title.find(L"Tokyo") != std::wstring::npos && answer->copy.size() == 5,
+                "A time answer names both places and copies hh:mm");
+    {
+        auto rows = Engine::SearchEngine::Instance().Query(L"time in tokyo");
+        TEST_ASSERT(!rows.empty() && rows[0].id == L"time_result", "Search: time in tokyo is the top row");
+    }
+
+    // Emoji and symbols
+    namespace E = Engine::Emoji;
+    std::wstring words;
+    E::Kind kind = E::Kind::Both;
+    TEST_ASSERT(E::IsQuery(L"emoji heart", &words, &kind) && words == L"heart" && kind == E::Kind::Emoji, "emoji heart");
+    TEST_ASSERT(E::IsQuery(L":fire", &words, &kind) && words == L"fire" && kind == E::Kind::Both, ":fire");
+    TEST_ASSERT(E::IsQuery(L"Symbols arrow", &words, &kind) && words == L"arrow" && kind == E::Kind::Symbol, "symbols arrow");
+    TEST_ASSERT(!E::IsQuery(L"emojipedia", nullptr, nullptr) && !E::IsQuery(L":3", nullptr, nullptr) && !E::IsQuery(L"10:30", nullptr, nullptr),
+                "Not emoji: a longer word, \":3\", a time");
+    TEST_ASSERT(E::Available(), "Windows' Unicode names (icu.dll) load");
+    auto has = [](const std::vector<E::Match>& v, const wchar_t* text) {
+        for (const auto& m : v) if (m.text.find(text) == 0) return true;
+        return false;
+    };
+    auto fire = E::Search(L"fire", E::Kind::Emoji, 10);
+    TEST_ASSERT(!fire.empty() && fire[0].text == L"🔥", "emoji fire: 🔥 first");
+    TEST_ASSERT(has(E::Search(L"lol", E::Kind::Emoji, 10), L"😂"), "Everyday words: lol finds 😂");
+    TEST_ASSERT(has(E::Search(L"thumbs up", E::Kind::Emoji, 10), L"👍"), "Unicode names: thumbs up");
+    TEST_ASSERT(has(E::Search(L"india", E::Kind::Emoji, 10), L"🇮🇳"), "Flags by country");
+    auto arrows = E::Search(L"right arrow", E::Kind::Symbol, 20);
+    TEST_ASSERT(has(arrows, L"→") && std::all_of(arrows.begin(), arrows.end(), [](const E::Match& m) { return m.symbol; }), "symbol right arrow: → and only symbols");
+    TEST_ASSERT(has(E::Search(L"degree", E::Kind::Symbol, 10), L"°"), "symbol degree: °");
+    TEST_ASSERT(E::Search(L"", E::Kind::Emoji, 30).size() == 30, "emoji alone lists the popular ones");
+    TEST_ASSERT(E::Search(L"zzqqxx", E::Kind::Both, 10).empty(), "Nothing for nonsense");
+    {
+        auto rows = Engine::SearchEngine::Instance().Query(L"emoji party");
+        TEST_ASSERT(!rows.empty() && rows[0].type == ItemType::Emoji && rows[0].executionArg == L"🎉", "Search: emoji party lists 🎉 first");
+        auto none = Engine::SearchEngine::Instance().Query(L"emoji zzqqxx");
+        TEST_ASSERT(none.size() == 1 && none[0].id == L"emoji_none", "Search: one row says nothing matched");
+    }
+
+    // The Hyper key in shortcuts
+    {
+        using namespace Hotkey;
+        auto& cfg = ConfigManager::Instance().GetMutableConfig();
+        const std::wstring before = cfg.hyperKey;
+        const UINT all = kModCtrl | kModAlt | kModShift | kModWin;
+        TEST_ASSERT(CheckChord(all, 'K').severity == Severity::Ok, "Ctrl+Alt+Shift+Win+K (Hyper) is allowed");
+        TEST_ASSERT(CheckChord(all, 'W').severity == Severity::Warning, "Hyper+W warns: Windows opens Word with it");
+        TEST_ASSERT(CheckChord(kModWin | kModCtrl, 'K').severity == Severity::Blocked, "Other Win combos stay blocked");
+        cfg.hyperKey = L"all";
+        UINT mods = 0, vk = 0;
+        TEST_ASSERT(ParseChord(L"Hyper+K", mods, vk) && mods == all && vk == 'K', "Hyper+K = Ctrl+Alt+Shift+Win+K");
+        TEST_ASSERT(FormatChord(all, 'K') == L"Hyper+K", "Shown as Hyper+K while the Hyper key is on");
+        cfg.hyperKey = L"meh";
+        TEST_ASSERT(ParseChord(L"hyper+k", mods, vk) && mods == (kModCtrl | kModAlt | kModShift), "In Ctrl+Alt+Shift mode, Hyper has no Win");
+        cfg.hyperKey = L"off";
+        TEST_ASSERT(FormatChord(kModCtrl | kModAlt | kModShift, 'W') == L"Ctrl+Alt+Shift+W", "Off: modifiers written out as before");
+        cfg.hyperKey = before;
+    }
+}
+
 // ---- Settings wiring: whatever the Settings window looks like, every setting must save, show up and be findable ----
 void TestSettingsWiring() {
     std::cout << "\n--- Settings wiring ---" << std::endl;
@@ -4268,7 +5080,7 @@ void TestSettingsWiring() {
     {
         bool keysUnique = true, labelled = true, pages = true;
         std::set<std::string> keys;
-        const std::set<std::wstring> known = { L"appearance", L"general", L"search", L"clipboard", L"snippets", L"writing", L"windows", L"screen", L"ai" };
+        const std::set<std::wstring> known = { L"appearance", L"general", L"search", L"clipboard", L"snippets", L"writing", L"windows", L"screen", L"ai", L"hotkeys" };
         for (const auto& s : S::All()) {
             keysUnique = keysUnique && keys.insert(s.key).second;
             labelled = labelled && !s.label.empty() && !s.hint.empty();
@@ -4278,19 +5090,26 @@ void TestSettingsWiring() {
     }
 
     // 2. Every page: rows are well formed, and every setting of the schema is on one of them
-    std::vector<std::pair<int, int>> pagesToVisit;   // (tab, ai section)
-    for (int t = 0; t < Ids::kTabCount; ++t) pagesToVisit.push_back({ t, -1 });
-    for (int s = 0; s < AiSectionCount(); ++s) pagesToVisit.push_back({ Ids::kTabAi, s });
+    struct Visit { int tab, section; const wchar_t* provider; };   // provider: chosen for this visit (nullptr = as configured)
+    std::vector<Visit> pagesToVisit;
+    for (int t = 0; t < Ids::kTabCount; ++t) pagesToVisit.push_back({ t, -1, nullptr });
+    for (int s = 0; s < AiSectionCount(); ++s) pagesToVisit.push_back({ Ids::kTabAi, s, nullptr });
+    // Rows shown for one provider only (Gemini thinking): the AI pages again with that provider chosen
+    for (int s = 0; s < AiSectionCount(); ++s) pagesToVisit.push_back({ Ids::kTabAi, s, L"gemini" });
     std::set<int> shown;
     struct Target { int tab, section, id; std::wstring label, page; };
     std::vector<Target> targets;
     bool wellFormed = true;
     std::wstring badRow;
-    for (const auto& [tab, section] : pagesToVisit) {
+    for (const auto& [tab, section, provider] : pagesToVisit) {
+        auto& visitCfg = ConfigManager::Instance().GetMutableConfig();
+        const std::wstring configuredProvider = visitCfg.aiProvider;
+        if (provider) visitCfg.aiProvider = provider;
         SettingsController c;
         c.Open({});
         c.GoTo(tab, section);
         const SettingsViewModel vm = c.BuildModel(false, 4000.0f, 750.0f);
+        visitCfg.aiProvider = configuredProvider;
         std::set<int> idsOnPage;
         for (const auto& r : vm.rows) {
             if (r.id != 0) shown.insert(r.id);
@@ -4298,9 +5117,10 @@ void TestSettingsWiring() {
             if (r.label.empty() || !idsOnPage.insert(r.id).second) { wellFormed = false; if (badRow.empty()) badRow = vm.page + L": " + r.label; }
             // list items and "add" rows are found through their page; search is for settings and actions
             const bool listItem = (r.id >= Ids::kAliasBase && r.id < Ids::kWebEngineBase + 200) || (r.id >= Ids::kHotkeyBase && r.id < Ids::kHotkeyBase + 999) ||
-                                  r.id == Ids::kAliasAdd || r.id == Ids::kSnippetAdd || r.id == Ids::kWritingCmdAdd || r.id == Ids::kWebEngineAdd;
+                                  r.id == Ids::kAliasAdd || r.id == Ids::kSnippetAdd || r.id == Ids::kWritingCmdAdd || r.id == Ids::kWebEngineAdd ||
+                                  (r.id >= Ids::kGrantBase && r.id < Ids::kGrantBase + 200);   // AI > Permissions: one row per remembered OK
             const bool link = r.kind == RowKind::Link || r.kind == RowKind::Hero;
-            if (!listItem && !link) targets.push_back({ tab, section, r.id, r.label, vm.page });
+            if (!listItem && !link && !provider) targets.push_back({ tab, section, r.id, r.label, vm.page });   // search: as configured
         }
     }
     TEST_ASSERT(wellFormed, "Every selectable row has a label and its own id on its page" + (badRow.empty() ? std::string() : " (" + Util::ToUtf8(badRow) + ")"));
@@ -4374,6 +5194,196 @@ void TestSettingsWiring() {
     }
 }
 
+// ---- Christmas: the themes, the season, the snow physics ----
+void TestChristmas() {
+    std::cout << "\n--- Christmas theme and snow ---" << std::endl;
+    using namespace Wincast::UI;
+    namespace Sn = Wincast::UI::Snow;
+
+    // 1. The two looks: festive, the designed accents, legible quiet text
+    {
+        const ThemeColors ever = Themes::Build(Themes::kEvergreen, L"auto", nullptr, true);
+        const ThemeColors snow = Themes::Build(Themes::kSnowfall, L"auto", nullptr, false);
+        const ThemeColors graphite = Themes::Build(L"graphite-dark", L"auto", nullptr, true);
+        auto near255 = [](float v, int want) { return std::fabs(v * 255.0f - static_cast<float>(want)) < 1.0f; };
+        TEST_ASSERT(ever.festive && ever.dark && snow.festive && !snow.dark && !graphite.festive,
+                    "Evergreen (dark) and Snowfall (light) are the Christmas themes; Graphite isn't");
+        TEST_ASSERT(near255(ever.accent.r, 240) && near255(ever.accent.g, 96) && near255(ever.accent.b, 106) &&
+                    near255(snow.accent.r, 179) && near255(snow.accent.g, 38) && near255(snow.accent.b, 46),
+                    "Their own accents are the designed cranberry and deep red");
+        TEST_ASSERT(Themes::Contrast(ever.textFaint, ever.windowBg) >= 4.5 && Themes::Contrast(snow.textFaint, snow.windowBg) >= 4.5 &&
+                    Themes::Contrast(ever.accent, ever.windowBg) >= 4.5 && Themes::Contrast(snow.accent, snow.windowBg) >= 4.5,
+                    "Labels and the accent stay readable on both (4.5:1)");
+        std::wstring name, baseId;
+        bool dark = true;
+        ThemeColors custom = Themes::Build(L"graphite-dark", L"auto", nullptr, true);
+        TEST_ASSERT(Themes::ApplyThemeJson("{\"base\":\"evergreen\",\"colors\":{\"accent\":\"#FFD27A\"}}", custom, name, dark, baseId) &&
+                    baseId == L"evergreen", "A theme file can build on Evergreen");
+    }
+
+    // 2. The season: on once for everyone, off again on 7 January unless they keep it
+    {
+        AppConfig c;
+        std::wstring note;
+        TEST_ASSERT(Themes::ApplyChristmasSeason(c, 2026, 12, 10, &note) && c.christmasTheme && c.christmasOffered == 2026 && !note.empty(),
+                    "A new install in December gets the Christmas theme, with a short note");
+        TEST_ASSERT(Themes::ActiveId(c, false) == Themes::kEvergreen && Themes::ActiveId(c, true) == Themes::kSnowfall &&
+                    c.darkTheme == L"graphite-dark", "It shows Evergreen / Snowfall without touching the user's own picks");
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(c, 2026, 12, 11), "Only once a season");
+        c.christmasTheme = false;   // the user turned it off
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(c, 2026, 12, 24) && !c.christmasTheme, "Turned off in the season, it stays off");
+        TEST_ASSERT(Themes::ActiveId(c, false) == L"graphite-dark", "Off: the user's own theme shows");
+
+        AppConfig picked;   // an updater who chose their own theme
+        picked.darkTheme = L"fjord";
+        note.clear();
+        TEST_ASSERT(Themes::ApplyChristmasSeason(picked, 2026, 12, 1, &note) && picked.christmasTheme &&
+                        note.find(L"7 January") != std::wstring::npos,
+                    "Someone who picked a theme gets Christmas too, told their theme comes back on 7 January");
+        TEST_ASSERT(Themes::ActiveId(picked, false) == Themes::kEvergreen && picked.darkTheme == L"fjord",
+                    "Their pick stays in the config");
+        TEST_ASSERT(Themes::ApplyChristmasSeason(picked, 2027, 1, 7) && Themes::ActiveId(picked, false) == L"fjord",
+                    "On 7 January their own theme is back");
+
+        AppConfig on;
+        Themes::ApplyChristmasSeason(on, 2026, 12, 3);
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(on, 2027, 1, 6) && on.christmasTheme, "6 January is still Christmas");
+        note.clear();
+        TEST_ASSERT(Themes::ApplyChristmasSeason(on, 2027, 1, 7, &note) && !on.christmasTheme && on.christmasEnded == 2026 && !note.empty(),
+                    "7 January: back to the usual theme, said once");
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(on, 2027, 3, 1), "...and nothing more after that");
+        on.christmasTheme = true;   // turned on again by hand in spring
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(on, 2027, 4, 2) && on.christmasTheme, "Turned on by hand after the season, it isn't switched off");
+
+        AppConfig kept;
+        kept.afterChristmas = L"keep";
+        Themes::ApplyChristmasSeason(kept, 2026, 12, 3);
+        TEST_ASSERT(Themes::ApplyChristmasSeason(kept, 2027, 1, 8) && kept.christmasTheme, "\"Keep Christmas\" keeps it");
+
+        AppConfig away;
+        Themes::ApplyChristmasSeason(away, 2026, 12, 20);
+        TEST_ASSERT(Themes::ApplyChristmasSeason(away, 2028, 2, 1) && !away.christmasTheme, "Not run for a year: it still switches back");
+
+        AppConfig spring;
+        TEST_ASSERT(!Themes::ApplyChristmasSeason(spring, 2027, 3, 15) && !spring.christmasTheme, "A new install in March gets Graphite");
+        TEST_ASSERT(Themes::InChristmasSeason(2026, 12, 1) && Themes::InChristmasSeason(2027, 1, 6) && !Themes::InChristmasSeason(2027, 1, 7) &&
+                    !Themes::InChristmasSeason(2026, 11, 30), "The season is 1 December to 6 January");
+    }
+
+    // 3. The snow physics (deterministic: a fixed seed and a fixed 30 fps clock)
+    {
+        TEST_ASSERT(Sn::FlakeCount(Sn::Amount::Light) == 45 && Sn::FlakeCount(Sn::Amount::Medium) == 95 && Sn::FlakeCount(Sn::Amount::Heavy) == 160 &&
+                    Sn::AmountFromName(L"heavy") == Sn::Amount::Heavy && Sn::AmountFromName(L"?") == Sn::Amount::Medium,
+                    "Snow amounts: 45 / 95 / 160 flakes");
+        TEST_ASSERT(Sn::Field::Cap(40, 0) < Sn::Field::Cap(40, 3) && Sn::Field::Cap(40, 20) == Sn::Field::kMaxH && Sn::Field::Cap(40, 39) == Sn::Field::Cap(40, 0),
+                    "Snow can lie deepest in the middle, with rounded ends");
+
+        Sn::Field f(42);
+        auto layout = [&](float selTop, int state, bool card) {
+            f.BeginLayout(400.0f, 300.0f);
+            f.AddSurface(L"sel", 20.0f, 380.0f, selTop);
+            f.AddSurface(L"foot:0:↵ / yes", 300.0f, 330.0f, 280.0f, L"↵ / yes");
+            f.AddSurface(L"foot:1:Esc", 340.0f, 370.0f, 280.0f, L"Esc");
+            f.AddSurface(L"sw:7", 40.0f, 80.0f, 60.0f, {}, state);
+            if (card) f.AddSurface(L"card:Theme", 20.0f, 380.0f, 100.0f);
+            f.EndLayout();
+        };
+        auto total = [&](const wchar_t* key) {
+            const auto* s = f.Find(key);
+            float t = 0;
+            if (s) for (float c : s->cols) t += c;
+            return t;
+        };
+        auto withinCaps = [&] {
+            for (const auto& s : f.Surfaces()) {
+                const int n = static_cast<int>(s.cols.size());
+                for (int i = 0; i < n; ++i) if (s.cols[static_cast<size_t>(i)] < 0 || s.cols[static_cast<size_t>(i)] > Sn::Field::Cap(n, i) + 1e-4f) return false;
+            }
+            return true;
+        };
+        double now = 0;
+        auto run = [&](double seconds, int flakes, bool settle) {
+            for (int i = 0; i < static_cast<int>(seconds * 30.0); ++i) { now += 1.0 / 30.0; f.Step(now, flakes, settle); }
+        };
+
+        layout(150.0f, 0, true);
+        TEST_ASSERT(f.Surfaces().size() == 5 && total(L"sel") > 0 && withinCaps(), "New surfaces start with some snow, never deeper than they hold");
+
+        f.DropAll();
+        const bool loose = !f.Puffs().empty();
+        run(2.0, 95, false);
+        TEST_ASSERT(total(L"sel") < 1.0f && loose, "Snow turned off: everything settled jumps off as loose snow");
+        run(60.0, 160, false);
+        TEST_ASSERT(total(L"sel") < 0.5f, "With settling off, nothing builds up");
+        run(60.0, 160, true);
+        const float settled = total(L"sel");
+        TEST_ASSERT(settled > 20.0f && withinCaps(), "Falling snow settles on a row over a minute (and stays within its rounded cap)");
+        TEST_ASSERT(static_cast<int>(f.Flakes().size()) == 160 && f.Puffs().size() <= 260, "Flakes stay at the amount asked for; loose snow is capped");
+
+        // moving between options: the selected row goes down a row and carries most of its snow
+        layout(194.0f, 0, true);
+        const float carried = total(L"sel");
+        TEST_ASSERT(carried < settled && carried >= settled * 0.6f, "The selection moved a row: most of its snow rides along, some falls off");
+        run(1.0, 160, true);
+        const auto* sel = f.Find(L"sel");
+        TEST_ASSERT(sel && std::fabs(sel->drawTop - 194.0f) < 0.5f, "...and the snow glides to the new row");
+
+        // keys knock the snow off the keycaps that show them
+        const float esc = total(L"foot:1:Esc");
+        f.PressKey(L"↵");
+        TEST_ASSERT(total(L"foot:0:↵ / yes") < 0.5f && std::fabs(total(L"foot:1:Esc") - esc) < 1e-4f, "Enter shakes the snow off \"↵ / yes\", not off Esc");
+
+        // a switch flips: its snow jumps off
+        run(20.0, 160, true);
+        const float before = total(L"sw:7");
+        layout(194.0f, 1, true);
+        TEST_ASSERT(before > 0.5f && total(L"sw:7") < before * 0.2f, "A switch flipped: its snow jumps off");
+
+        // out of view and back: the snow waited
+        const float card = total(L"card:Theme");
+        layout(194.0f, 1, false);
+        TEST_ASSERT(f.Find(L"card:Theme") == nullptr, "A card out of view is not a surface");
+        layout(194.0f, 1, true);
+        TEST_ASSERT(std::fabs(total(L"card:Theme") - card) < 0.01f, "Back in view, it has the snow it had");
+
+        // typing: a gust from the caret pushes nearby flakes right
+        f.BeginLayout(400.0f, 300.0f);
+        f.SetCaret(200.0f, 150.0f);
+        f.AddSurface(L"sel", 20.0f, 380.0f, 194.0f);
+        f.EndLayout();
+        auto drift = [&] {
+            float sum = 0;
+            for (const auto& fl : f.Flakes()) if (std::hypot(fl.x - 200.0f, fl.y - 150.0f) < 100.0f) sum += fl.vx;
+            return sum;
+        };
+        const float vx0 = drift();
+        f.Typed(1, now);
+        TEST_ASSERT(drift() > vx0 + 50.0f, "Typing blows the flakes near the caret along the line");
+
+        // a fast swipe of the mouse along a row brushes its snow off
+        run(30.0, 160, true);
+        const float row = total(L"sel");
+        const auto* s = f.Find(L"sel");
+        size_t puffs = 0;
+        for (int i = 0; i <= 48; ++i) {   // across and back, 450 DIPs a second
+            const int k = i <= 24 ? i : 48 - i;
+            f.PointerMove(20.0f + 15.0f * static_cast<float>(k), s->drawTop - 3.0f, now);
+            now += 1.0 / 30.0;
+            f.Step(now, 160, true);
+            puffs = std::max(puffs, f.Puffs().size());
+        }
+        TEST_ASSERT(total(L"sel") < row * 0.6f && puffs > 10, "A quick swipe of the mouse, across and back, brushes most of a row's snow off");
+
+        // fewer flakes asked for: the extra ones leave as they land or fall out
+        run(20.0, 45, true);
+        TEST_ASSERT(static_cast<int>(f.Flakes().size()) == 45, "Less snow: the extra flakes go without a jump");
+        f.StopMotion();
+        TEST_ASSERT(f.Flakes().empty() && f.Puffs().empty() && f.Find(L"sel") != nullptr, "Hidden: flakes go, settled snow stays");
+        f.Clear();
+        TEST_ASSERT(f.Surfaces().empty(), "A theme without snow forgets it all");
+    }
+}
+
 // ---- The behaviour behind the new settings ----
 void TestAppShortcuts() {
     std::cout << "\n--- App shortcuts and per-app buttons ---" << std::endl;
@@ -4400,32 +5410,204 @@ void TestAppShortcuts() {
         u32(static_cast<uint32_t>(t.size() * 2));
         for (wchar_t c : t) { char b[5]; sprintf_s(b, "%04X", static_cast<unsigned>(c)); blob += b; }
     };
-    u32(1); u32(1); str(L"DaVinci Resolve"); u32(0xB976); u32(1); u32(3);
+    u32(1); u32(1); str(L"DaVinci Resolve"); u32(0xB976); u32(1); u32(4);
     str(L"editBlade"); u32(1); u32(1); u32(0x42);
     str(L"controlPlayToggle"); u32(2); u32(1); u32(0); u32(1); u32(0x20);
     str(L"markDeleteFlagCurrentSelected"); u32(0);
+    str(L"nodesAddSerial"); u32(2); u32(1); u32(0x08000053); u32(1); u32(0x53);
     const auto parsed = S::ParseResolvePreset("<SmKeyboardPresetList><PresetListBA>" + blob + "</PresetListBA></SmKeyboardPresetList>");
-    TEST_ASSERT(parsed.size() == 2 && parsed[0].group == L"Playback" && parsed[0].keys == L"space" && parsed[1].name == L"Blade" && parsed[1].keys == L"b",
+    TEST_ASSERT(parsed.size() == 3 && parsed[0].group == L"Playback" && parsed[0].keys == L"space" && parsed[0].command == L"controlPlayToggle" &&
+                parsed[1].name == L"Blade" && parsed[1].keys == L"b",
                 "Resolve's keyboard preset is read: bound commands only, playback first");
+    TEST_ASSERT(parsed[2].group == L"Color nodes" && parsed[2].context == L"Color page" && parsed[2].keys == L"alt+s" &&
+                parsed[2].moreKeys.size() == 1 && parsed[2].moreKeys[0] == L"s",
+                "Every key of a Resolve command is kept, and the page it works on");
     TEST_ASSERT(S::ParseResolvePreset("<PresetListBA>0000</PresetListBA>").empty() && S::ParseResolvePreset("junk").empty(), "A damaged preset reads as nothing");
 
-    bool allPress = true, noneDestructive = true, allHave = true;
+    bool allPress = true, noneDestructive = true, allHave = true, allCanonical = true, noClash = true;
     std::wstring bad;
     for (const auto& app : S::KnownApps()) {
         const auto list = S::BuiltIn(app.exes.front());
         if (list.empty()) { allHave = false; bad = app.title; }
-        for (const auto& sc : list) {
-            if (Engine::Actions::ParseChord(sc.keys).empty()) { allPress = false; bad = app.title + L": " + sc.keys; }
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& sc = list[i];
+            UINT mods = 0, vk = 0;
+            if (Engine::Actions::ParseChord(sc.keys).empty() || !Hotkey::ParseChord(sc.keys, mods, vk)) { allPress = false; bad = app.title + L": " + sc.keys; }
+            if (S::CanonicalChord(sc.keys) != sc.keys) { allCanonical = false; bad = app.title + L": " + sc.keys; }
             if (Engine::Actions::IsDestructive(L"keys:" + sc.keys)) { noneDestructive = false; bad = app.title + L": " + sc.name; }
+            for (size_t j = i + 1; j < list.size(); ++j) {
+                const auto& o = list[j];
+                const bool apart = !sc.context.empty() && !o.context.empty() && sc.context != o.context;
+                if (o.keys == sc.keys && !apart) { noClash = false; bad = app.title + L": " + sc.keys + L" = " + sc.name + L" / " + o.name; }
+            }
         }
     }
-    TEST_ASSERT(allHave && allPress, "Every built-in shortcut list has keys Wincast can press");
+    TEST_ASSERT(S::UnreadableBuiltIns().empty(), "Every built-in shortcut's keys can be read (none are dropped)");
+    TEST_ASSERT(allHave && allPress, "Every built-in shortcut list has keys Wincast can press (both key readers)");
+    TEST_ASSERT(allCanonical, "Built-in keys are written the one way (ctrl, alt, shift, win; = [ ] as themselves)");
+    TEST_ASSERT(noClash, "No two built-in shortcuts of an app share keys where both work");
     TEST_ASSERT(noneDestructive, "No built-in shortcut closes, quits or deletes");
     if (!bad.empty()) std::wcout << L"    (" << bad << L")" << std::endl;
     TEST_ASSERT(S::KnownApp(L"msedge").title == L"Microsoft Edge" && S::KnownApp(L"nothing").title.empty(), "Known apps by program name");
-    std::vector<S::Shortcut> merged = { { L"A", L"Save", L"ctrl+s" } };
-    S::Merge(merged, { { L"Menu", L"Save", L"ctrl+s" }, { L"Menu", L"Open", L"ctrl+o" } });
-    TEST_ASSERT(merged.size() == 2, "Menu shortcuts add only keys not already listed");
+    TEST_ASSERT(S::KnownApp(L"whatsapp.root").title == L"WhatsApp" && S::KnownApp(L"cursor").title == L"Cursor" &&
+                S::KnownApp(L"antigravity").title == L"Antigravity" && S::KnownApp(L"code - insiders").title == L"Visual Studio Code" &&
+                !S::BuiltIn(L"telegram").empty() && !S::BuiltIn(L"slack").empty(),
+                "The new apps are found by their program names (WhatsApp's Store build, Cursor, Antigravity, Insiders)");
+
+    // one way to write a chord, whatever the source wrote
+    TEST_ASSERT(S::CanonicalChord(L"Ctrl+PgDown") == L"ctrl+pagedown" && S::CanonicalChord(L"shift+alt+f") == L"alt+shift+f" &&
+                S::CanonicalChord(L"meta+k") == L"win+k" && S::CanonicalChord(L"Ctrl++") == L"ctrl+=" && S::CanonicalChord(L"F5") == L"f5" &&
+                S::CanonicalChord(L"Del") == L"delete" && S::CanonicalChord(L"ctrl+[") == L"ctrl+[" && S::CanonicalChord(L"ctrl+numpad_add") == L"ctrl+numplus",
+                "Chords from settings files and menus are written one way");
+    TEST_ASSERT(S::CanonicalChord(L"ctrl+k ctrl+s") == L"" && S::CanonicalChord(L"ctrl+") == L"" && S::CanonicalChord(L"") == L"" &&
+                S::CanonicalChord(L"ctrl+banana") == L"", "Two-step chords and unknown keys are not chords Wincast can press");
+    TEST_ASSERT(S::NameFromCommand(L"workbench.action.terminal.toggleTerminal") == L"Toggle terminal" && S::NameFromCommand(L"show_archive") == L"Show archive" &&
+                S::NameFromCommand(L"editor.action.commentLine") == L"Comment line" && S::NameFromCommand(L"ToggleThingAction") == L"Toggle thing",
+                "Command ids get readable names");
+
+    // VS Code's keybindings.json (comments, trailing commas, a BOM), applied over the defaults
+    const auto vsUser = S::ParseVsCodeKeybindings("\xEF\xBB\xBF" R"JS(// Place your key bindings in this file
+[
+  { "key": "ctrl+shift+/", "command": "editor.action.commentLine", "when": "editorTextFocus" }, // mine
+  /* a block
+     comment */
+  { "key": "ctrl+k ctrl+s", "command": "workbench.action.openGlobalKeybindings" },
+  { "key": "ctrl+b", "command": "-workbench.action.toggleSidebarVisibility" },
+  { "key": "ctrl+alt+t", "command": "workbench.action.terminal.toggleTerminal", "when": "terminalFocus" },
+  { "key": "ctrl+alt+u", "command": "my.url // not a comment" },
+])JS");
+    TEST_ASSERT(vsUser.size() == 4 && vsUser[0].keys == L"ctrl+shift+/" && vsUser[0].context == L"Editor" && vsUser[1].remove &&
+                vsUser[1].command == L"workbench.action.toggleSidebarVisibility" && vsUser[2].context == L"Terminal" &&
+                vsUser[3].command == L"my.url // not a comment",
+                "VS Code's keybindings are read: comments and trailing commas skipped, two-step chords left out, removals kept");
+    std::vector<S::Shortcut> vs = {
+        { L"Edit", L"Toggle line comment", L"ctrl+/", L"", L"editor.action.commentLine" },
+        { L"View", L"Toggle sidebar", L"ctrl+b", L"", L"workbench.action.toggleSidebarVisibility" },
+        { L"Edit", L"Something else", L"ctrl+alt+t", L"", L"some.other" },
+    };
+    S::ApplyUserBindings(vs, vsUser);
+    auto findCmd = [](const std::vector<S::Shortcut>& l, const std::wstring& c) -> const S::Shortcut* {
+        for (const auto& s : l) if (s.command == c) return &s;
+        return nullptr;
+    };
+    const auto* comment = findCmd(vs, L"editor.action.commentLine");
+    const auto* term = findCmd(vs, L"workbench.action.terminal.toggleTerminal");
+    TEST_ASSERT(comment && comment->keys == L"ctrl+shift+/" && comment->moreKeys.size() == 1 && comment->moreKeys[0] == L"ctrl+/",
+                "Your key for a command comes first; the default still works");
+    TEST_ASSERT(!findCmd(vs, L"workbench.action.toggleSidebarVisibility"), "A default you removed is gone");
+    TEST_ASSERT(term && term->name == L"Toggle terminal" && term->group == L"Your keys" && term->context == L"Terminal" &&
+                findCmd(vs, L"some.other") && findCmd(vs, L"some.other")->keys == L"ctrl+alt+t",
+                "A command only you bound is added; a terminal-only key leaves the editor's use of it alone");
+
+    // Telegram's shortcuts file: null switches keys off
+    const auto tgUser = S::ParseTelegramShortcuts(R"JS(// This is a list of your own shortcuts for Telegram Desktop
+[
+    { "command": "search", "keys": "ctrl+e" },
+    { "command": null, "keys": "ctrl+j" },
+    { "command": "show_archive", "keys": "ctrl+shift+9" },
+])JS");
+    std::vector<S::Shortcut> tg = { { L"Chats", L"Search", L"ctrl+f", L"", L"search" }, { L"Chats", L"Jump", L"ctrl+j", L"", L"jump" } };
+    S::ApplyUserBindings(tg, tgUser);
+    TEST_ASSERT(tgUser.size() == 3 && tgUser[1].command.empty() && tg.size() == 2 && findCmd(tg, L"search")->keys == L"ctrl+e" &&
+                !findCmd(tg, L"jump") && findCmd(tg, L"show_archive") && findCmd(tg, L"show_archive")->name == L"Show archive",
+                "Telegram's own shortcuts are read: changed, switched off and added");
+
+    // merging sources: the better one keeps its command, name and keys
+    std::vector<S::Shortcut> merged = { { L"A", L"Save", L"ctrl+s" }, { L"Edit", L"Undo", L"ctrl+z", L"", L"undo" } };
+    S::Merge(merged, { { L"Menu", L"save", L"ctrl+shift+s" }, { L"Menu", L"Undo it", L"ctrl+alt+z", L"", L"undo" },
+                       { L"Menu", L"Other", L"ctrl+s" }, { L"Menu", L"Open", L"ctrl+o" } });
+    TEST_ASSERT(merged.size() == 3 && merged[2].name == L"Open", "Merging skips a command already there (by name or id) and keys already used");
+    std::vector<S::Shortcut> pages = { { L"Edit", L"Keyframe", L"[", L"Inspector" } };
+    S::Merge(pages, { { L"Edit", L"Nudge", L"[", L"Timeline" } });
+    S::Merge(pages, { { L"Edit", L"Everywhere", L"[" } });
+    TEST_ASSERT(pages.size() == 2, "The same key on another page is kept; one that works everywhere would clash");
+
+    // AppKnowledge: menus, what the window shows, and the order of the sources
+    {
+        namespace K = Engine::AppKnowledge;
+        const auto menus = K::FromMenus({ { L"File", L"Save", L"Ctrl+S" }, { L"File", L"Close", L"Ctrl+W" }, { L"Go", L"Go to symbol", L"Ctrl+K, Ctrl+G" },
+                                          { L"View", L"Zoom in", L"Ctrl++" } });
+        TEST_ASSERT(menus.size() == 2 && menus[0].keys == L"ctrl+s" && menus[1].keys == L"ctrl+=",
+                    "Menu keys are read as one chord; closing keys and two-step chords are left out");
+        const auto window = K::FromHarvest({ { L"&Bold", L"Ctrl+B", true }, { L"Delete", L"Del", true }, { L"Bold again", L"Ctrl+B", true },
+                                             { L"Italic (Ctrl+I)", L"Italic (Ctrl+I)", false }, { L"Search", L"Press Ctrl+K to search", false },
+                                             { L"Keys", L"Keyboard shortcuts (Ctrl+K Ctrl+S)", false }, { L"Tab 2", L"Tab 2", false },
+                                             { L"Refresh", L"Reload this page (F5)", false } });
+        TEST_ASSERT(window.size() == 3 && window[0].name == L"Bold" && window[1].name == L"Italic" && window[1].keys == L"ctrl+i" &&
+                    window[2].name == L"Refresh" && window[2].keys == L"f5",
+                    "From the window: accelerators, and keys only at the end of a short label (no sentences, two-step chords or tab numbers)");
+        const std::vector<S::Shortcut> list = { { L"Edit", L"Save", L"ctrl+s" }, { L"Edit", L"Find", L"ctrl+f" } };
+        const std::vector<S::Shortcut> menu2 = { { L"File", L"Save", L"ctrl+shift+s" } };
+        const auto r1 = K::Combine(L"app", list, false, L"the list", menu2, { { L"In its window", L"Find", L"ctrl+f" } });
+        TEST_ASSERT(r1.shortcuts.size() == 2 && r1.shortcuts[0].keys == L"ctrl+shift+s" && r1.source == L"its menus and the list",
+                    "Without a settings file the menus beat the default list (keys changed in the app)");
+        const auto r2 = K::Combine(L"app", list, true, L"your file", menu2, {});
+        TEST_ASSERT(r2.shortcuts.size() == 2 && r2.shortcuts[0].keys == L"ctrl+s" && r2.source == L"your file",
+                    "With the user's settings file, it beats the menus");
+        K::Result r3;
+        r3.shortcuts = { { L"Edit", L"Save", L"ctrl+s" }, { L"Edit", L"Quit", L"alt+f4" }, { L"Edit", L"Bold", L"ctrl+b", L"Editor" } };
+        const std::wstring prompt = K::ForPrompt(r3, 10);
+        TEST_ASSERT(prompt.find(L"Save: ctrl+s") != std::wstring::npos && prompt.find(L"alt+f4") == std::wstring::npos &&
+                    prompt.find(L"Bold: ctrl+b (Editor)") != std::wstring::npos && K::ForPrompt(r3, 1).find(L"Bold") == std::wstring::npos,
+                    "The AI gets the shortcuts with where they work, nothing destructive, at most the number asked");
+        // window reads are remembered per program build
+        const std::wstring cache = Util::GetLocalDataDir() + L"\\test_app_shortcuts.json";
+        DeleteFileW(cache.c_str());
+        K::SetCacheFileForTests(cache);
+        const auto one = K::Remember(L"app", L"", L"b1", { { L"W", L"Bold", L"ctrl+b" } });
+        const auto two = K::Remember(L"app", L"", L"b1", { { L"W", L"Italic", L"ctrl+i" } });
+        TEST_ASSERT(one.size() == 1 && two.size() == 2 && two[0].name == L"Italic" && K::Remembered(L"app", L"b1").size() == 2,
+                    "Reads of the window add up for the same build");
+        TEST_ASSERT(K::Remembered(L"app", L"b2").empty() && K::Remember(L"app", L"", L"b2", { { L"W", L"Undo", L"ctrl+z" } }).size() == 1 &&
+                    K::Remembered(L"app", L"").empty() && K::Remembered(L"other", L"b1").empty(),
+                    "An updated program is read again; nothing is remembered for programs never read");
+        K::SetCacheFileForTests(L"");
+        DeleteFileW(cache.c_str());
+        TEST_ASSERT(!K::BuildStamp(Util::GetExePath()).empty() && K::BuildStamp(L"C:\\no\\such\\program.exe").empty(), "A program's build stamp");
+
+        // Speed plan, item 13: notes on what worked in an app, learned from runs
+        namespace T = Engine::Ai::Tools;
+        const std::map<int, std::wstring> listed = { { 1, L"Text box: Search or start a new chat" }, { 2, L"Button: New chat" },
+                                                     { 3, L"List item: Harshith Kumar" }, { 4, L"Text box: Type a message" },
+                                                     { 5, L"Link: Gourav's page" }, { 6, L"Button: (unnamed)" } };
+        auto call = [](const wchar_t* name, std::map<std::wstring, std::wstring> args) { T::Call c; c.name = name; c.args = std::move(args); return c; };
+        TEST_ASSERT(T::LearnedStep(call(L"type_text", { { L"into", L"1" }, { L"text", L"Harshith" }, { L"press_enter", L"true" } }), listed) ==
+                        L"type_text into \u201CText box: Search or start a new chat\u201D + Enter" &&
+                    T::LearnedStep(call(L"type_text", { { L"into", L"Type a message" }, { L"text", L"hi\n" } }), listed) ==
+                        L"type_text into \u201CText box: Type a message\u201D + Enter",
+                    "Typing is noted by its box (by number or name) and whether Enter followed, never the text");
+        TEST_ASSERT(T::LearnedStep(call(L"click_control", { { L"control", L"New chat" } }), listed) == L"click_control \u201CButton: New chat\u201D" &&
+                    T::LearnedStep(call(L"press_keys", { { L"keys", L"Ctrl+N" } }), listed) == L"press_keys ctrl+n", "Buttons and shortcuts are noted");
+        TEST_ASSERT(T::LearnedStep(call(L"click_control", { { L"control", L"3" } }), listed).empty() &&
+                    T::LearnedStep(call(L"click_control", { { L"control", L"Gourav's page" } }), listed).empty() &&
+                    T::LearnedStep(call(L"click_control", { { L"control", L"6" } }), listed).empty() &&
+                    T::LearnedStep(call(L"click_control", { { L"control", L"Not listed" } }), listed).empty() &&
+                    T::LearnedStep(call(L"type_text", { { L"text", L"hello" } }), listed).empty() &&
+                    T::LearnedStep(call(L"click_text", { { L"text", L"Harshith" } }), listed).empty(),
+                    "Not noted: list items and links (content), unnamed or unlisted controls, typing without a box, clicks on text");
+        const auto notes = T::NotesFromSteps({ { L"whatsapp", L"a" }, { L"whatsapp", L"a" }, { L"notepad", L"x" }, { L"whatsapp", L"b" }, { L"", L"c" } });
+        TEST_ASSERT(notes.size() == 2 && notes[0].first == L"whatsapp" && notes[0].second == L"a \u2192 b" && notes[1].first == L"notepad" &&
+                    notes[1].second == L"x", "One note per app, in the order used, a step retried counted once");
+        const std::wstring notesFile = Util::GetLocalDataDir() + L"\\test_app_notes.json";
+        DeleteFileW(notesFile.c_str());
+        K::SetNotesFileForTests(notesFile);
+        K::LearnNote(L"WhatsApp", L"click_control \u201CButton: New chat\u201D \u2192 type_text into \u201CText box: Type a message\u201D + Enter");
+        K::LearnNote(L"whatsapp", L"press_keys ctrl+n");
+        K::LearnNote(L"whatsapp", L"press_keys ctrl+f");
+        K::LearnNote(L"whatsapp", L"press_keys ctrl+n");
+        K::LearnNote(L"whatsapp", L"press_keys ctrl+e");
+        auto kept = K::Notes(L"WHATSAPP");
+        TEST_ASSERT(kept.size() == 3 && kept[0] == L"press_keys ctrl+e" && kept[1] == L"press_keys ctrl+n" && kept[2] == L"press_keys ctrl+f" &&
+                    K::Notes(L"notepad").empty(), "At most three notes per app, newest first, the same note once");
+        K::LearnNote(L"whatsapp", L"click_control \u201CButton: New chat\u201D \u2192 press_keys enter");
+        K::DropNotesNaming(L"whatsapp", L"New chat");
+        kept = K::Notes(L"whatsapp");
+        TEST_ASSERT(kept.size() == 2 && kept[0] == L"press_keys ctrl+e", "A note naming a control that wasn't there is dropped");
+        K::DropNotesNaming(L"whatsapp", L"ctrl");
+        TEST_ASSERT(K::Notes(L"whatsapp").size() == 2, "...only by a control's whole name");
+        K::SetNotesFileForTests(L"");
+        DeleteFileW(notesFile.c_str());
+    }
 
     // the map: no built-in app profile applies by itself; the map choice and screen-state profiles are separate
     P::Map basic;
@@ -4659,7 +5841,8 @@ void TestSettingBehaviours() {
         enter.name = L"press_keys";
         enter.args[L"keys"] = L"enter";
         cfg.aiAlwaysAllow = { L"press_keys" };
-        TEST_ASSERT(T::Classify(enter, ctx, T::Mode::Auto).verdict == T::Verdict::Ask, "...but pressing Enter (sending) still asks");
+        // Enter isn't covered by "never ask": Execute still checks it in the app (EnterAskReason), whatever this list says
+        TEST_ASSERT(T::EnterAskReason(L"Text box", L"Type a message", L"hi", L"Notepad", L"open notepad", L"") != L"", "...but Enter (sending) is still checked");
         cfg = saved;
         cfg.aiMemory = false;
         T::Call rem;
@@ -4707,8 +5890,11 @@ void TestHarness093() {
                 "Local profiles: Gemma 4 12B may drive apps, small models get low-risk tools, others the normal set");
     const auto lite = H::ProfileFor(L"gemini", L"gemini-flash-lite-latest", true, 8192);
     const auto flash = H::ProfileFor(L"gemini", L"gemini-3-flash", true, 8192);
-    TEST_ASSERT(lite.perMinute == 15 && lite.perDay == 500 && flash.perMinute == 5 && flash.perDay == 20 && lite.fullToolList &&
-                lite.limit == H::Limit::Requests, "Gemini profiles carry the free-tier limits and get every tool");
+    TEST_ASSERT(lite.perMinute == 15 && lite.perDay == 500 && flash.perMinute == 5 && flash.perDay == 20 && !lite.fullToolList &&
+                lite.limit == H::Limit::Requests, "Gemini profiles carry the free-tier limits and get tool packs like local models");
+    TEST_ASSERT(lite.historyTokens == 48000 && lite.toolRoundTokens == 16000 && H::ProfileFor(L"claude_code", L"", true, 8192).fullToolList &&
+                H::ProfileFor(L"custom", L"", false, 8192).toolRoundTokens == 0,
+                "Cloud task rounds keep about a third of the history; Claude Code still gets every tool");
     TEST_ASSERT(H::CloudBudgetFor(lite) == 40 && H::CloudBudgetFor(flash) == 8 && H::CloudBudgetFor(big) == 0,
                 "A task's cloud budget comes from the daily allowance (none for local models)");
 
@@ -4748,6 +5934,15 @@ void TestHarness093() {
                     "A pack set always gives the same bytes (prompt caching)");
         const std::wstring left = H::LeftOutLine(H::kCore, H::kAllPacks);
         TEST_ASSERT(!left.empty() && left.find(L"list_folder") != std::wstring::npos, "The prompt names tools that were left out");
+        const std::wstring cloudLeft = H::LeftOutLine(H::kCore | H::kApps, H::kAllPacks, true);
+        TEST_ASSERT(cloudLeft.find(L"more_tools") != std::wstring::npos && cloudLeft.find(L"files (list_folder") != std::wstring::npos &&
+                    cloudLeft.find(L"click_control") == std::wstring::npos && left.find(L"more_tools") == std::wstring::npos,
+                    "A cloud model is told to ask for a left-out group with more_tools; a local one may call a tool by name");
+        TEST_ASSERT(H::PackNamed(L"Files ") == H::kFiles && H::PackNamed(L"mouse") == H::kMouse && H::PackNamed(L"code") == 0 &&
+                    H::PackTools(H::kWeb) == L"read_page", "more_tools' group names and what each group holds");
+        TEST_ASSERT(H::PackOf(L"task_done") == H::kCore && H::PackOf(L"more_tools") == H::kCore &&
+                    core.find("\"task_done\"") != std::string::npos && core.find("\"more_tools\"") != std::string::npos,
+                    "The harness's own tools are always offered");
         TEST_ASSERT(Engine::Ai::Tools::SystemPrompt(H::kCore, H::kAllPacks).size() < Engine::Ai::Tools::SystemPrompt().size(),
                     "The core prompt is shorter than the full one");
     }
@@ -4862,6 +6057,13 @@ void TestHarness093() {
                                             "<a class=\"result__snippet\" href=\"#\">First snippet</a>");
         TEST_ASSERT(ddg.size() == 1 && ddg[0].url == L"https://example.com/a" && ddg[0].title == L"Example A", "DuckDuckGo's results are read");
         TEST_ASSERT(W::DecodeEntities(L"a &lt;b&gt; &#39;c&#39; &quot;d&quot;") == L"a <b> 'c' \"d\"", "HTML entities are decoded");
+        // Bing's feed once answered "weather in Hyderabad" with Phagwara's weather (the IP's city)
+        const auto terms = W::KeyTerms(L"What's the weather in Hyderabad today?");
+        TEST_ASSERT(terms == std::vector<std::wstring>{ L"hyderabad" }, "A search's key words: the place, not 'weather' or 'today'");
+        std::vector<W::Hit> wrong = { { L"Phagwara, Punjab weather", L"https://www.msn.com/weather/phagwara", L"Partly cloudy, 18°" } };
+        std::vector<W::Hit> right = { { L"Hyderabad weather forecast", L"https://weather.com/hyderabad", L"Sunny, 29°" } };
+        TEST_ASSERT(W::Coverage(wrong, terms) == 0 && W::Coverage(right, terms) == 1, "Results for another city don't cover the question; the right ones do");
+        TEST_ASSERT(W::KeyTerms(L"Tokyo population 2026") == std::vector<std::wstring>({ L"tokyo", L"population", L"2026" }), "Other words of a question count");
     }
     {
         Engine::Ai::Tools::Context ctx;
@@ -5120,6 +6322,222 @@ void TestStepCheck() {
         TEST_ASSERT(!S::AdmitsTrouble(L"Sent \"hi\" to Mia.") && S::AdmitsTrouble(L"I couldn't confirm the message was sent.") &&
                     S::AdmitsTrouble(L"It was not sent: you declined Enter."), "An answer that already owns up isn't sent back");
     }
+    // Apps that hide their text (WhatsApp): the text box's own picture says whether the text arrived and whether Enter sent it
+    {
+        S::Focus hidden;
+        hidden.known = true; hidden.type = L"Text box"; hidden.name = L"Type a message"; hidden.editable = true;
+        auto boxLook = [&](uint8_t boxGrey, uint8_t grey = 128) {
+            S::Observation o = look(hidden, grey);
+            o.box.assign(static_cast<size_t>(S::kThumbW) * S::kThumbH, 240);
+            for (size_t i = 0; i < o.box.size() / 10; ++i) o.box[i] = boxGrey;   // a tenth of the box: the text (or the empty box)
+            return o;
+        };
+        const S::Observation empty = boxLook(240), typed = boxLook(40), sent = boxLook(240, 120);
+        const S::Effect t = S::AfterTyping(empty, typed, L"hi");
+        TEST_ASSERT(t.outcome == Outcome::Verified && t.forModel.find(L"can't be read back") != std::wstring::npos,
+                    "Typing into a hidden text box is confirmed by the box changing (and says the words can't be read back)");
+        TEST_ASSERT(S::AfterTyping(empty, boxLook(240), L"hi").outcome != Outcome::Verified, "A box that didn't change confirms nothing");
+        const S::Effect e = S::AfterKeys(typed, sent, L"enter", empty.box);
+        TEST_ASSERT(e.outcome == Outcome::Verified && e.forModel.find(L"most likely sent") != std::wstring::npos,
+                    "Enter that leaves the box as it was before the typing most likely sent the message");
+        const S::Effect stuck = S::AfterKeys(typed, boxLook(40), L"enter", empty.box);
+        TEST_ASSERT(stuck.outcome == Outcome::NoChange && stuck.note == L"not sent", "Enter that leaves the typed text in the box: not sent");
+        TEST_ASSERT(S::AfterKeys(typed, sent, L"enter").outcome == Outcome::Verified, "Without the empty look, the usual check still runs");
+        TEST_ASSERT(S::LooksChanged(empty, typed) && !S::LooksChanged(empty, boxLook(240)), "A changed box counts as a change; the same look doesn't");
+        TEST_ASSERT(S::HasTyped(textBox(L"Hello  World"), L"hello world") && !S::HasTyped(hidden, L"hi"), "Typed text is found loosely, never in a hidden box");
+    }
+    // Answers the steps don't back: "sent" without Enter, "playing" with only a search page
+    {
+        auto st = [](const wchar_t* tool, Outcome o, const wchar_t* display, const char* args = "{}") {
+            S::Step s;
+            s.tool = tool; s.outcome = o; s.acts = true; s.display = display; s.args = args;
+            return s;
+        };
+        std::vector<S::Step> typedOnly = { st(L"open_app", Outcome::Done, L"Opened WhatsApp"), st(L"type_text", Outcome::Unconfirmed, L"Typed “hi”") };
+        const std::wstring gap = S::UnbackedClaim(L"Sent \"hi\" to Gourav.", typedOnly);
+        TEST_ASSERT(gap.find(L"Not sent") == 0 && gap.find(L"typed") != std::wstring::npos, "\"Sent\" with typing but no Enter is caught");
+        const std::wstring honest = S::HonestAnswer(typedOnly, S::Unresolved(typedOnly), gap, false);
+        TEST_ASSERT(honest.find(L"wasn't sent") != std::wstring::npos && honest.find(L"Sent") == std::wstring::npos,
+                    "The honest answer says it wasn't sent, and claims nothing");
+        TEST_ASSERT(S::HonestAnswer(typedOnly, S::Unresolved(typedOnly), gap, true).find(L"Stopped. ") == 0, "Stopped by the user: it says so first");
+        std::vector<S::Step> sentOk = { st(L"type_text", Outcome::Verified, L"Typed “hi” and pressed Enter - the box is empty again") };
+        TEST_ASSERT(S::UnbackedClaim(L"Sent \"hi\" to Gourav.", sentOk).empty(), "Typing with Enter backs \"sent\"");
+        std::vector<S::Step> notPressed = { st(L"type_text", Outcome::NoChange, L"Typed “hi” (Enter not pressed)") };
+        TEST_ASSERT(!S::UnbackedClaim(L"Message sent!", notPressed).empty(), "Typing whose Enter was held back doesn't back \"sent\"");
+        std::vector<S::Step> search = { st(L"open_url", Outcome::Done, L"Opened youtube.com/results", "{\"url\":\"https://www.youtube.com/results?search_query=popular\"}") };
+        TEST_ASSERT(S::UnbackedClaim(L"It's playing now.", search).find(L"Not playing") == 0, "\"Playing\" after only a results page is caught");
+        std::vector<S::Step> clicked = search;
+        clicked.push_back(st(L"click_control", Outcome::Verified, L"Clicked “Video: Lo-fi beats”"));
+        TEST_ASSERT(S::UnbackedClaim(L"It's playing now.", clicked).empty(), "Clicking a video backs \"playing\"");
+        TEST_ASSERT(S::UnbackedClaim(L"I couldn't confirm it was sent.", typedOnly).empty(), "An answer that owns up is left alone");
+    }
+    // type_text's arguments and when Enter needs the user's OK
+    {
+        namespace T = Engine::Ai::Tools;
+        auto typing = [](const std::wstring& text, const std::wstring& pressEnter = L"") {
+            T::Call c;
+            c.name = L"type_text";
+            c.args[L"text"] = text;
+            if (!pressEnter.empty()) c.args[L"press_enter"] = pressEnter;
+            return T::TypingFor(c);
+        };
+        TEST_ASSERT(typing(L"Gourav\\n").text == L"Gourav" && typing(L"Gourav\\n").enter, "A literal \\n at the end is Enter, never typed as text (the WhatsApp search case)");
+        TEST_ASSERT(typing(L"hi there\n").text == L"hi there" && typing(L"hi there\n").enter, "A real line break at the end is Enter");
+        TEST_ASSERT(typing(L"line one\\nline two").text == L"line one\nline two" && !typing(L"line one\\nline two").enter, "A literal \\n inside is a new line");
+        TEST_ASSERT(typing(L"printf(\"a\\n\");").text == L"printf(\"a\\n\");", "In code, \\n stays as written");
+        TEST_ASSERT(typing(L"hello", L"true").enter && !typing(L"hello", L"false").enter && typing(L"hello").text == L"hello", "press_enter decides Enter");
+        TEST_ASSERT(T::IsSearchBox(L"Text box", L"Search or start a new chat") && T::IsSearchBox(L"Dropdown", L"") &&
+                    T::IsSearchBox(L"Text box", L"Address and search bar") && !T::IsSearchBox(L"Text box", L"Type a message"), "Search boxes are recognised");
+        // After the answer's last step in an app, its controls go along as text; task_done stands only after steps that just act
+        {
+        auto mk = [](const wchar_t* name) { T::Call c; c.name = name; return c; };
+        const std::vector<T::Call> chatSteps = { mk(L"open_app"), mk(L"type_text"), mk(L"type_text") };
+        TEST_ASSERT(!T::ShowsScreenAfter(chatSteps, 0) && !T::ShowsScreenAfter(chatSteps, 1) && T::ShowsScreenAfter(chatSteps, 2),
+                    "Only the last in-app step of an answer carries the screen");
+        TEST_ASSERT(T::ShowsScreenAfter(chatSteps, 1, true), "...or the step the answer stops at");
+        const std::vector<T::Call> lookedSteps = { mk(L"click_control"), mk(L"look_at_screen") };
+        const std::vector<T::Call> doneSteps = { mk(L"type_text"), mk(L"task_done") };
+        const std::vector<T::Call> otherSteps = { mk(L"click_control"), mk(L"set_timer") };
+        TEST_ASSERT(!T::ShowsScreenAfter(lookedSteps, 0) && !T::ShowsScreenAfter(doneSteps, 0) && T::ShowsScreenAfter(otherSteps, 0) && !T::ShowsScreenAfter(otherSteps, 1),
+                    "Not when a look follows or the model says it's done; a later step outside the app doesn't count");
+        TEST_ASSERT(T::OnlyActs(L"type_text") && T::OnlyActs(L"open_app") && !T::OnlyActs(L"read_file") && !T::OnlyActs(L"sort_files") &&
+                    !T::OnlyActs(L"run_command") && !T::OnlyActs(L"notion__search"),
+                    "A closing sentence can rest on opening, clicking and typing, never on steps whose results say something");
+        TEST_ASSERT(T::HarnessOnly(L"task_done") && T::HarnessOnly(L"more_tools") && !T::HarnessOnly(L"open_app") && T::IsReadOnly(L"more_tools"),
+                    "task_done and more_tools belong to the chat's own loop");
+        // Speed plan, item 11: the app a request clearly names (started while the model thinks)
+        {
+            const std::map<std::wstring, std::wstring> installed = { { L"whatsapp", L"WhatsApp" }, { L"spotify", L"Spotify" },
+                                                                     { L"chrome", L"Google Chrome" }, { L"notepad", L"Notepad" },
+                                                                     { L"visual studio code", L"Visual Studio Code" }, { L"photos", L"Photos" } };
+            auto appNamed = [&](const std::wstring& phrase) { auto it = installed.find(phrase); return it == installed.end() ? std::wstring() : it->second; };
+            auto named = [&](const wchar_t* request) { return T::AppNamedIn(request, appNamed); };
+            TEST_ASSERT(named(L"open Spotify and play lofi") == L"Spotify" && named(L"send Harshith hi on WhatsApp") == L"WhatsApp" &&
+                        named(L"Open WhatsApp, then message Gourav") == L"WhatsApp" && named(L"switch to notepad") == L"Notepad",
+                        "An app named after open / on / to is the app to start");
+            TEST_ASSERT(named(L"open visual studio code and run the tests") == L"Visual Studio Code" && named(L"open chrome") == L"Google Chrome" &&
+                        named(L"please open up my spotify") == L"Spotify", "Several-word names, and the maker's name left off");
+            TEST_ASSERT(named(L"can you open whatsapp?") == L"WhatsApp" && named(L"could you play lofi on spotify") == L"Spotify",
+                        "A polite request is still a request");
+            TEST_ASSERT(named(L"how do I open WhatsApp").empty() && named(L"can I uninstall whatsapp?").empty() && named(L"what's on spotify").empty() &&
+                        named(L"is notepad open?").empty(), "Questions about an app start nothing");
+            TEST_ASSERT(named(L"open whatsapp and spotify").empty() && named(L"copy the text from notepad into whatsapp").empty(),
+                        "Two apps: the model decides");
+            TEST_ASSERT(named(L"set a timer in 5 minutes").empty() && named(L"start a timer").empty() && named(L"open the pod bay doors").empty() &&
+                        named(L"send mom the spotify link").empty(), "Words that aren't an installed app after a trigger start nothing");
+
+            // Speed plan, item 15: requests Wincast does exactly by itself, with no model round
+            auto quick = [&](const wchar_t* request) { return T::Quick(request, appNamed); };
+            auto isStep = [&](const wchar_t* request, const wchar_t* tool, const wchar_t* key, const wchar_t* value) {
+                const auto q = quick(request);
+                return q && q->step.name == tool && q->step.Arg(key) == value && !q->done.empty() && q->stepJson.find("\"function\"") != std::string::npos;
+            };
+            TEST_ASSERT(isStep(L"set a timer for 5 minutes", L"set_timer", L"minutes", L"5") && isStep(L"timer 90 seconds", L"set_timer", L"minutes", L"1.5") &&
+                        isStep(L"10-minute timer", L"set_timer", L"minutes", L"10") && isStep(L"Please set a timer for 1 hour.", L"set_timer", L"minutes", L"60") &&
+                        quick(L"set a timer for 5 minutes")->done == L"Timer started: 5 min.", "Timers by their length");
+            TEST_ASSERT(!quick(L"set a timer for 5 minutes for the pasta") && !quick(L"start a timer") && !quick(L"set a timer for 6pm"),
+                        "A timer with a label or a time of day is the model's");
+            TEST_ASSERT(isStep(L"mute", L"media_control", L"action", L"mute") && isStep(L"Pause", L"media_control", L"action", L"play_pause") &&
+                        isStep(L"next song", L"media_control", L"action", L"next") && isStep(L"volume 30", L"media_control", L"level", L"30") &&
+                        isStep(L"set the volume to 75%", L"media_control", L"level", L"75") && isStep(L"turn the volume up", L"media_control", L"action", L"volume_up"),
+                        "Playback and the volume");
+            TEST_ASSERT(!quick(L"volume 300") && !quick(L"mute?") && !quick(L"next"), "Out of range, a question, or a bare word that could be a reply");
+            TEST_ASSERT(isStep(L"open spotify", L"open_app", L"name", L"Spotify") && isStep(L"Open Chrome", L"open_app", L"name", L"Google Chrome") &&
+                        quick(L"open spotify")->done == L"Opened Spotify.", "An app named alone opens");
+            TEST_ASSERT(!quick(L"open spotify and play lofi") && !quick(L"open the pod bay doors") && !quick(L"send Harshith hi on WhatsApp") &&
+                        !quick(L"hello") && !quick(L"5") && !quick(L"how are you?"), "Anything more goes to the model");
+            const auto sum = quick(L"what's 12*7?");
+            const auto km = quick(L"10 km to mi");
+            TEST_ASSERT(sum && sum->step.name.empty() && sum->answer.find(L"= 84") != std::wstring::npos && km && km->answer.find(L"mi") != std::wstring::npos,
+                        "Sums and units are answered");
+        }
+        const std::string mcpTools = Engine::McpServer::ToolList().serialize(false);
+        TEST_ASSERT(mcpTools.find("\"task_done\"") == std::string::npos && mcpTools.find("\"more_tools\"") == std::string::npos &&
+                    mcpTools.find("\"open_app\"") != std::string::npos, "Other AI apps are never offered the chat's own tools");
+        T::Context sctx;
+        sctx.trust = 0;
+        T::Call more = mk(L"more_tools");
+        more.args[L"group"] = L"files";
+        T::Result added = T::Execute(more, sctx);
+        TEST_ASSERT(added.ok && added.forModel.find(L"list_folder") != std::wstring::npos, "more_tools names the tools it adds");
+        more.args[L"group"] = L"mouse";
+        TEST_ASSERT(!T::Execute(more, sctx).ok, "...but never a group the model's trust doesn't allow");
+        more.args[L"group"] = L"teleport";
+        TEST_ASSERT(!T::Execute(more, sctx).ok, "...nor one that doesn't exist");
+        T::Call fin = mk(L"task_done");
+        fin.args[L"message"] = L"Sent hi to Harshith.";
+        TEST_ASSERT(T::Describe(fin, sctx).find(L"Sent hi to Harshith.") != std::wstring::npos, "task_done is described by its sentence");
+        }
+        {
+            // Clicking by name: which control a name means, and never a guess between several
+            namespace A = Engine::Automation;
+            const std::vector<std::wstring> lines = { L"Text box: Search or start a new chat", L"Button: Search", L"Button: Send", L"List item: Send",
+                                                      L"Text box: Type a message", L"Button: New chat", L"Button: New chat", L"Text box: (unnamed)",
+                                                      L"Tab: Chats" };
+            TEST_ASSERT(A::MatchControlName(lines, L"Search or start a new chat").index == 0, "The exact name picks its control");
+            TEST_ASSERT(A::MatchControlName(lines, L"search").index == 1, "An exact name beats one it only starts");
+            TEST_ASSERT(A::MatchControlName(lines, L"  \u201CType a message\u201D ").index == 4, "Quotes and spaces around a name don't matter");
+            const auto send = A::MatchControlName(lines, L"Send");
+            TEST_ASSERT(send.index == -1 && send.candidates.size() == 2, "Two different controls with the same name: none is picked, both are listed");
+            TEST_ASSERT(A::MatchControlName(lines, L"Button: Send").index == 2 && A::MatchControlName(lines, L"list item: send").index == 3,
+                        "A whole line names the kind too");
+            TEST_ASSERT(A::MatchControlName(lines, L"new chat").index == 5, "The same line twice counts once (the first, as its number does)");
+            TEST_ASSERT(A::MatchControlName(lines, L"type a mess").index == 4, "The start of a name is enough when only one starts that way");
+            const auto starts = A::MatchControlName(lines, L"se");
+            TEST_ASSERT(starts.index == -1 && starts.candidates.size() == 4, "Several names starting the same way: none is picked");
+            TEST_ASSERT(A::MatchControlName(lines, L"start a new").index == 0, "Words inside one name find it");
+            TEST_ASSERT(A::MatchControlName(lines, L"the Chats tab").index == 8, "A name inside the words given finds its control (4+ letters)");
+            TEST_ASSERT(A::MatchControlName(lines, L"unnamed").index == -1 && A::MatchControlName(lines, L"").index == -1 &&
+                            A::MatchControlName(lines, L"Telegram").candidates.empty(),
+                        "Unnamed controls, an empty name and a name nothing has: no match");
+            TEST_ASSERT(A::MatchControlName({ L"Button: Send", L"", L"Text box: Send a message" }, L"send").index == 0,
+                        "Blanked lines (not of the kind wanted) are skipped");
+        }
+        {
+            // The app's own shortcuts for the AI: the ones the request is about first, never a destructive one
+            using S = Engine::AppShortcuts::Shortcut;
+            std::vector<S> all = { { L"File", L"New window", L"ctrl+n" }, { L"File", L"Close window", L"ctrl+w" }, { L"Edit", L"Delete line", L"ctrl+shift+k" },
+                                   { L"File", L"Export", L"ctrl+e" }, { L"Edit", L"Split clip", L"ctrl+b" }, { L"Message", L"Send message", L"ctrl+enter" },
+                                   { L"App", L"Quit", L"ctrl+q" }, { L"View", L"Zoom in", L"ctrl+plus" } };
+            const auto picked = T::ShortcutsForRequest(all, L"open Resolve and export the timeline after you split it", 10);
+            TEST_ASSERT(picked.size() == 4, "Shortcuts that close, quit, delete or send are never offered");
+            TEST_ASSERT(picked.size() == 4 && picked[0].name == L"Export" && picked[1].name == L"Split clip" && picked[2].name == L"New window",
+                        "The ones the request names come first ('export', 'split'), then the rest in their order");
+            TEST_ASSERT(T::ShortcutsForRequest(all, L"", 2).size() == 2, "At most the number asked for");
+            TEST_ASSERT(T::SeriousShortcut(all, L"ctrl+enter").find(L"Send message") != std::wstring::npos, "A key that sends in this app asks first");
+            TEST_ASSERT(T::SeriousShortcut(all, L"Ctrl+Shift+K").find(L"delete") != std::wstring::npos, "Keys are compared in one form whatever their case or order");
+            TEST_ASSERT(T::SeriousShortcut(all, L"ctrl+e").empty() && T::SeriousShortcut(all, L"enter").empty() && T::SeriousShortcut({}, L"ctrl+enter").empty(),
+                        "Harmless keys, plain Enter (its own rules) and apps without a list don't ask");
+        }
+        TEST_ASSERT(T::EnterAskReason(L"Text box", L"Search or start a new chat", L"Gourav", L"WhatsApp", L"send gourav hi", L"").empty(),
+                    "Enter in a search box doesn't ask");
+        TEST_ASSERT(T::EnterAskReason(L"Text box", L"Type a message", L"hi", L"WhatsApp Gourav", L"send Gourav hi on WhatsApp", L"").empty(),
+                    "A message the user dictated, to the person they named, doesn't ask");
+        TEST_ASSERT(!T::EnterAskReason(L"Text box", L"Type a message", L"hi", L"WhatsApp Mom", L"send Gourav hi on WhatsApp", L"").empty(),
+                    "The same message going to someone else asks");
+        TEST_ASSERT(!T::EnterAskReason(L"Text box", L"Type a message", L"transfer the money now", L"WhatsApp Gourav", L"send Gourav hi", L"").empty(),
+                    "Words the user didn't give ask");
+        TEST_ASSERT(T::EnterAskReason(L"Text box", L"Type a message", L"The page is missing (error 404).", L"WhatsApp gourav",
+                                      L"send this summary to Gourav", L"Summary: The page is missing (error 404).").empty(),
+                    "\"Send him this summary\": the text shown to the user counts as dictated");
+        TEST_ASSERT(!T::EnterAskReason(L"Text box", L"", L"hi", L"WhatsApp", L"say hi", L"").empty(), "No recipient to match: asks");
+    }
+    // The step log: one JSON line per step, arguments cut, never half a letter
+    {
+        const std::string line = Engine::RoundLog::StepJsonLine(L"type_text", "{\"text\":\"" + std::string(500, 'a') + "\"}", true, 1, L"Typed “aaa”", 840,
+                                                                "2026-12-07T10:00:00Z");
+        auto j = Util::JsonValue::parse(line);
+        TEST_ASSERT(j && (*j)["tool"].as_string() == "type_text" && (*j)["ms"].as_int() == 840 && (*j)["args"].as_string().size() < 420,
+                    "A step log line has the tool, the time taken and the arguments cut to 400 characters");
+    }
+    TEST_ASSERT(Engine::CloudAi::IsGeminiChatModel("gemini-3.8-flash") && Engine::CloudAi::IsGeminiChatModel("gemini-2.5-flash-lite") &&
+                !Engine::CloudAi::IsGeminiChatModel("gemini-2.5-flash-preview-tts") && !Engine::CloudAi::IsGeminiChatModel("imagen-4.0-generate-001") &&
+                !Engine::CloudAi::IsGeminiChatModel("gemini-embedding-001") && !Engine::CloudAi::IsGeminiChatModel("veo-3.0-generate-preview") &&
+                !Engine::CloudAi::IsGeminiChatModel("gemini-2.5-flash-native-audio-preview") && !Engine::CloudAi::IsGeminiChatModel("gemini-2.5-flash-image"),
+                "The Gemini model list keeps chat models only");
+    // "Save it to my notes" brings the file tools
+    TEST_ASSERT((Engine::Harness::PacksFor(L"save this to my notes", 0, 2, false, false, {}) & Engine::Harness::kFiles) != 0,
+                "Saving to notes offers the file tools");
     // After an app failed to open, steps never fall back to the window the user was in (29 Nov: a test's text went into
     // the Claude app's prompt and was sent)
     {
@@ -5138,11 +6556,168 @@ void TestStepCheck() {
     }
 }
 
-int main() {
+void TestPermissions();   // tests/test_permissions.cpp: remembered approvals, "text myself", the leak rule, screen groups
+
+// 0.9.4 app-driving accuracy: which control a name means, finding a control again after the app changed, where a mouse
+// click lands, and which words click_text means. The live side is wincast_app_bench.
+void TestAppDriving() {
+    std::cout << "--- App driving: names, finding again, aiming ---" << std::endl;
+    namespace A = Engine::Automation;
+
+    // Names as matching compares them
+    TEST_ASSERT(A::NormalName(L"  Email: ") == L"email" && A::NormalName(L"Phone *") == L"phone" && A::NormalName(L"“Send”") == L"send" &&
+                    A::NormalName(L"Sett…") == L"sett" && A::NormalName(L"Mom \t  Work") == L"mom work" && A::NormalName(L"Mommy's") == L"mommy's",
+                "Names compare without case, extra spaces, quotes, a label's \":\" or \"*\" and a cut-off \"…\"");
+    TEST_ASSERT(A::KeyOf(L"", { L"Mom", L"See you at 6" }) == L"Mom" && A::KeyOf(L"Carol typing… 10:42", { L"Carol", L"typing…" }) == L"Carol" &&
+                    A::KeyOf(L"Dana, typing…, 10:28", {}) == L"Dana" && A::KeyOf(L"Send", {}) == L"Send" &&
+                    A::KeyOf(L"Caroline x", { L"Carol" }) == L"Caroline x",
+                "A row is known by its first text, the start of a name that runs its texts together, or the first part of a comma label");
+    {
+        const A::NameEntry e = A::EntryFromLine(L"List item: Mom · See you at 6 · 10:42");
+        TEST_ASSERT(e.kind == L"List item" && e.texts.size() == 3 && e.texts[0] == L"Mom" && e.texts[2] == L"10:42" && e.key == L"Mom",
+                    "A listed row's line gives back its kind, texts and key");
+        TEST_ASSERT(A::EntryFromLine(L"Text box: (unnamed)").texts.empty() && A::EntryFromLine(L"").texts.empty(), "Unnamed and blank lines have no texts");
+    }
+
+    // Which chat a name means: never a guess between near-duplicates
+    {
+        const std::vector<std::wstring> chats = {
+            L"List item: Mom · See you at 6 · 10:42", L"List item: Mom work · Quarterly report · 10:31",
+            L"List item: Mommy's Bakery · Your order is ready", L"List item: Team Alpha · Standup moved",
+            L"List item: Team Alpha (old) · Archived thread", L"List item: Alex · hi", L"List item: Alex · yo",
+            L"List item: Tom · Ask Mom about Sunday",
+        };
+        const auto mom = A::MatchControlName(chats, L"Mom");
+        TEST_ASSERT(mom.index == 0 && mom.rank == 9, "\"Mom\" is the chat called Mom, not \"Mom work\", \"Mommy's Bakery\" or Tom's message about Mom");
+        TEST_ASSERT(A::MatchControlName(chats, L"mom WORK").index == 1, "\"Mom work\" is its own chat (case doesn't matter)");
+        const auto mo = A::MatchControlName(chats, L"Mo");
+        TEST_ASSERT(mo.index == -1 && mo.candidates == std::vector<int>({ 0, 1, 2 }), "\"Mo\" starts three names: none is picked, all three are listed");
+        TEST_ASSERT(A::MatchControlName(chats, L"Team Alpha").index == 3, "A whole name beats a longer name that starts with it");
+        const auto alex = A::MatchControlName(chats, L"Alex");
+        TEST_ASSERT(alex.index == -1 && alex.candidates == std::vector<int>({ 5, 6 }), "Two chats with the same name: neither is picked");
+        TEST_ASSERT(A::MatchControlName(chats, L"List item: Alex · yo").index == 6, "The whole line copied from the list picks one of them");
+        TEST_ASSERT(A::MatchControlName(chats, L"Bakery").index == 2, "A word inside one name finds it");
+        const auto ask = A::MatchControlName(chats, L"Ask Mom about Sunday");
+        TEST_ASSERT(ask.index == 7 && ask.rank == 7, "A row's other text (its last message) finds the row");
+        TEST_ASSERT(A::MatchControlName(chats, L"Quarterly").index == 1, "The start of a row's other text finds it when nothing else fits better");
+        TEST_ASSERT(A::MatchControlName(chats, L"Zoe").index == -1 && A::MatchControlName(chats, L"Zoe").candidates.empty(), "A name nothing has: no match");
+    }
+    {
+        // A form's labels
+        const std::vector<std::wstring> form = { L"Text box: First name:", L"Text box: Last name:", L"Text box: Email:", L"Text box: Email (work):",
+                                                 L"Text box: Phone *", L"Button: Save", L"Button: Save as draft" };
+        TEST_ASSERT(A::MatchControlName(form, L"Email").index == 2 && A::MatchControlName(form, L"Email (work)").index == 3,
+                    "\"Email\" is the box labelled \"Email:\", not \"Email (work):\"");
+        TEST_ASSERT(A::MatchControlName(form, L"Phone").index == 4, "\"Phone\" is the box labelled \"Phone *\"");
+        const auto nameBox = A::MatchControlName(form, L"Name");
+        TEST_ASSERT(nameBox.index == -1 && nameBox.candidates.size() == 2, "\"Name\" fits first and last name alike: neither is picked");
+        TEST_ASSERT(A::MatchControlName(form, L"Save").index == 5 && A::MatchControlName(form, L"Save as").index == 6, "\"Save\" and \"Save as\" each find their button");
+        TEST_ASSERT(A::MatchControlName({ L"List item: Item 6" }, L"Item 61").index == -1, "A name inside the words given counts only as whole words (\"Item 6\" isn't \"Item 61\")");
+        TEST_ASSERT(A::MatchControlName(form, L"the Save button").index == 5, "A name inside the words given still finds its control");
+    }
+
+    // Finding the control the model saw again, after the app changed
+    {
+        auto seenList = [](const std::vector<std::wstring>& lines) {
+            std::vector<A::SeenControl> out;
+            for (const auto& l : lines) out.push_back({ A::EntryFromLine(l), l, L"" });
+            return out;
+        };
+        const auto seen = seenList({ L"List item: Carol · typing… · 10:42", L"List item: Bob · Lunch? · 10:40", L"List item: Alex · hi · 10:35",
+                                     L"List item: Alex · yo · 10:30", L"List item: Eve · sent a photo · 09:12", L"List item: Sam · see you · 09:00",
+                                     L"List item: Sam · thanks · 08:55" });
+        const auto live = seenList({ L"List item: Frank · new here · 10:50", L"List item: Carol · see you soon · 10:49",
+                                     L"List item: Bob · Lunch? · 10:40", L"List item: Alex · hi · 10:35", L"List item: Alex · new message · 10:46",
+                                     L"List item: Sam · great · 10:52", L"List item: Sam · on my way · 10:51" });
+        const auto bob = A::MatchIdentity(seen, 1, live);
+        TEST_ASSERT(bob.index == 2 && bob.how == L"the same line", "A row that only moved is found by its line");
+        TEST_ASSERT(A::MatchIdentity(seen, 0, live).index == 1, "A chat whose last message changed is found by its name");
+        TEST_ASSERT(A::MatchIdentity(seen, 3, live).index == 4, "Of two chats called Alex, the one that changed is found: the other is still as it was");
+        const auto eve = A::MatchIdentity(seen, 4, live);
+        TEST_ASSERT(eve.index == -1 && eve.candidates.empty(), "A chat that's gone isn't replaced by another");
+        const auto sam = A::MatchIdentity(seen, 5, live);
+        TEST_ASSERT(sam.index == -1 && sam.candidates == std::vector<int>({ 5, 6 }), "Both chats called Sam changed: no guess, both are listed");
+        const auto both = A::MatchIdentity(seen, 3, seenList({ L"List item: Alex · new message" }));
+        TEST_ASSERT(both.index == -1 && both.candidates.size() == 1, "One Alex left and both changed: it can't be told which it is");
+        TEST_ASSERT(A::MatchIdentity(seen, 3, seenList({ L"List item: Alex · hi · 10:35" })).index == -1, "The Alex left is the other one, as it was: not taken");
+        const auto lone = seenList({ L"List item: Alex · yo" });
+        TEST_ASSERT(A::MatchIdentity(lone, 0, seenList({ L"List item: Alex · hi" })).index == -1 &&
+                        A::MatchIdentity(lone, 0, seenList({ L"List item: Alex · yo · 10:31" })).index == 0,
+                    "With only its own line known, a lone row must still share one of its texts");
+        const auto shared = A::MatchIdentity(seen, 5, seenList({ L"List item: Sam · see you · 09:05", L"List item: Sam · thanks · 09:01" }));
+        TEST_ASSERT(shared.index == 0 && shared.how == L"its name and texts", "Several with its name: the one still sharing its texts");
+        std::vector<A::SeenControl> byIdSeen = seenList({ L"List item: Sam · a", L"List item: Sam · b" });
+        std::vector<A::SeenControl> byIdLive = seenList({ L"List item: Sam · x", L"List item: Sam · y" });
+        byIdSeen[0].automationId = L"c1"; byIdSeen[1].automationId = L"c2";
+        byIdLive[0].automationId = L"c2"; byIdLive[1].automationId = L"c1";
+        const auto byId = A::MatchIdentity(byIdSeen, 0, byIdLive);
+        TEST_ASSERT(byId.index == 1 && byId.how == L"its id", "Nothing else tells them apart: the app's own id does");
+        TEST_ASSERT(A::MatchIdentity(seenList({ L"Button: Mom" }), 0, seenList({ L"List item: Mom" })).index == -1, "Another kind of control is never the one seen");
+        TEST_ASSERT(A::MatchIdentity(seenList({ L"Button: Play" }), 0, seenList({ L"Button: Pause" })).index == -1, "A button that changed its name isn't taken for the one seen");
+    }
+
+    // Where a mouse click lands, at any scale
+    {
+        TEST_ASSERT(A::ScaleForDpi(6, 96) == 6 && A::ScaleForDpi(6, 144) == 9 && A::ScaleForDpi(6, 120) == 8 && A::ScaleForDpi(2, 192) == 4 && A::ScaleForDpi(6, 0) == 6,
+                    "Pixels at 96 DPI scale with the monitor (100%, 125%, 150%, 200%)");
+        // A row 40 px tall whose list ends 16 px into it, with a footer button under the list
+        const RECT row = { 10, 200, 410, 240 }, list = { 10, 40, 410, 216 }, window = { 0, 0, 500, 600 };
+        const RECT shows = A::VisiblePart(row, { window, list, RECT{} });
+        TEST_ASSERT(shows.left == 10 && shows.top == 200 && shows.right == 410 && shows.bottom == 216, "A half-hidden row shows only the part inside its list");
+        const auto points = A::AimPoints(shows, 96);
+        TEST_ASSERT(!points.empty() && points[0].x == 210 && points[0].y == 208, "The click aims at the middle of what shows (y 208), not of the whole row (y 220, the footer)");
+        bool inside = !points.empty();
+        for (const POINT& p : points) inside = inside && p.x >= shows.left + 2 && p.x < shows.right - 2 && p.y >= shows.top + 2 && p.y < shows.bottom - 2;
+        TEST_ASSERT(inside && points.size() == 5, "Every point to try is inside what shows, away from its edges");
+        TEST_ASSERT(A::AimPoints({ 0, 100, 200, 104 }, 96).empty() && A::AimPoints({ 0, 100, 200, 108 }, 144).empty() && !A::AimPoints({ 0, 100, 200, 108 }, 96).empty(),
+                    "A sliver too thin to click safely isn't clicked (the limit grows with the scale)");
+        const RECT scrolledPast = A::VisiblePart(row, { RECT{ 10, 40, 410, 180 } });
+        TEST_ASSERT(IsRectEmpty(&scrolledPast) && A::AimPoints(scrolledPast, 96).empty(), "A row scrolled out of its list has nothing to click");
+    }
+
+    // click_text with no occurrence: the best fit, never the first of several
+    {
+        Engine::Ocr::Result ocr;
+        auto add = [&](const std::wstring& text, int y, std::vector<std::wstring> words) {
+            ocr.lines.push_back({ text, 20, y, 30 * static_cast<int>(text.size()), 24 });
+            std::vector<Engine::Ocr::Box> boxes;
+            int x = 20;
+            for (const auto& w : words) {
+                boxes.push_back({ w, x, y, 30 * static_cast<int>(w.size()), 24 });
+                x += 30 * static_cast<int>(w.size() + 1);
+            }
+            ocr.words.push_back(boxes);
+        };
+        add(L"Mom work", 0, { L"Mom", L"work" });
+        add(L"Mom", 60, { L"Mom" });
+        add(L"Team A", 120, { L"Team", L"A" });
+        add(L"Team B", 180, { L"Team", L"B" });
+        add(L"Play", 240, { L"Play" });
+        add(L"Playlist", 300, { L"Playlist" });
+        Engine::Ocr::Box box;
+        std::vector<Engine::Ocr::Box> alike;
+        TEST_ASSERT(Engine::Ocr::FindText(ocr, L"Mom", 0, box) && box.y == 60, "\"Mom\" is the line that says just that, not \"Mom work\" above it");
+        TEST_ASSERT(Engine::Ocr::FindText(ocr, L"mom work", 0, box) && box.y == 0, "\"Mom work\" is its own line");
+        TEST_ASSERT(!Engine::Ocr::FindText(ocr, L"Team", 0, box, &alike) && alike.size() == 2 && alike[0].text == L"Team A" && alike[1].y == 180,
+                    "\"Team\" starts two lines alike: nothing is clicked, both are named");
+        TEST_ASSERT(Engine::Ocr::FindText(ocr, L"Play", 0, box) && box.y == 240, "\"Play\" is the word Play, not part of \"Playlist\"");
+        TEST_ASSERT(Engine::Ocr::FindText(ocr, L"list", 0, box) && box.y == 300, "Part of a word is found when nothing fits better");
+        TEST_ASSERT(Engine::Ocr::FindText(ocr, L"Mom", 1, box) && box.y == 0, "An occurrence the model gives still counts whole words from the top");
+    }
+}
+
+int main(int argc, char** argv) {
+    // The window the background step tests act in, as a process of its own
+    if (argc > 1 && std::string(argv[1]) == "--background-window") {
+        BackgroundWindow::Run();
+        return 0;
+    }
     std::cout << "Starting Wincast Unit & Regression Tests...\n" << std::endl;
 
     // Saved chats go to a test folder: the real ones must neither show up in search tests nor be touched
     Engine::ChatStore::SetFolderForTests((std::filesystem::temp_directory_path() / L"wincast_chat_test_none").wstring());
+    // ...and so do the remembered approvals (Settings > AI > Permissions)
+    Engine::Permissions::SetFileForTests((std::filesystem::temp_directory_path() / L"wincast_grants_test_none.json").wstring());
 
     TestCalculator();
     TestCurrencyConverter();
@@ -5169,8 +6744,12 @@ int main() {
     TestTextAccessLive();
     TestQueryLearning();
     TestHotkeyRules();
+    TestLauncherBasics();
     TestAutomationActions();
     TestControlNumbers();
+    TestBackgroundSteps();
+    TestScreenBorrow();
+    TestHeadlessBrowser();
     TestAutomationLive();
     TestNoThreadLeak();
     TestBenchmarks();
@@ -5193,11 +6772,14 @@ int main() {
     TestProjects();
     TestController();
     TestSettingsWiring();
+    TestChristmas();
     TestSettingBehaviours();
     TestTour();
     TestAppShortcuts();
     TestHarness093();
     TestStepCheck();
+    TestPermissions();
+    TestAppDriving();
 
     std::cout << "\n==========================================" << std::endl;
     std::cout << "TOTAL PASSED: " << g_passCount << std::endl;

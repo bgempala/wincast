@@ -27,6 +27,11 @@ std::vector<Hit> ParseDuckDuckGo(const std::string& html);
 std::wstring DecodeEntities(const std::wstring& s);
 // "Results for …" as the model reads them: numbered titles, addresses and snippets
 std::wstring FormatHits(const std::vector<Hit>& hits, size_t max);
+// The words of a search that its results should mention ("weather in Hyderabad today" -> "hyderabad"): lowercased,
+// without small and generic words. And how many of them the first results mention. Bing's RSS feed sometimes answers
+// for the IP's city instead of the one asked about, so Search keeps the results that mention more of them.
+std::vector<std::wstring> KeyTerms(const std::wstring& query);
+size_t Coverage(const std::vector<Hit>& hits, const std::vector<std::wstring>& terms, size_t top = 5);
 
 // ---- Network ---------------------------------------------------------------------------------------------------------
 std::vector<Hit> Search(const std::wstring& query, Util::CancelToken* token, std::wstring& error);

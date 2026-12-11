@@ -37,10 +37,16 @@ struct HttpStreamResult {
     bool cancelled = false;        // CancelToken fired
     std::string errorBody;         // Body of a non-2xx response (capped)
     int retryAfterSeconds = -1;    // A non-2xx response's Retry-After header in seconds (-1: none)
+    int reused = -1;               // 1: sent on a connection an earlier request opened; 0: a new connection; -1: not known
+    bool http2 = false;            // the server answered over HTTP/2
     bool ok() const { return transportOk && statusCode >= 200 && statusCode < 300; }
 };
 
 std::optional<HttpResponse> HttpGet(std::wstring_view url, int timeoutMs = 5000, CancelToken* token = nullptr);
+
+// Opens a connection to the server of `url` ahead of time (a bare GET of its root, no headers), so the next real request
+// skips the handshakes. Blocks for up to a few seconds: call it off the UI thread.
+void WarmConnection(std::wstring_view url);
 
 // Streams the response body to onChunk as it arrives. Non-2xx bodies are captured in errorBody.
 HttpStreamResult HttpPostStream(

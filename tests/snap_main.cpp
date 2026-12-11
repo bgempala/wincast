@@ -10,6 +10,8 @@
 #include "ui/SettingsIds.h"
 #include "ui/Themes.h"
 #include "engine/ResultGroups.h"
+#include "engine/Permissions.h"
+#include "engine/SearchEngine.h"
 #include "engine/TextTools.h"
 #include "engine/ChatStore.h"
 #include "Config.h"
@@ -182,17 +184,17 @@ int wmain(int argc, wchar_t** argv) {
     // "/ai": the ask row, then the saved chats
     std::vector<SearchResultItem> chats = {
         Item(L"ai_prompt", ItemType::OllamaPrompt, L"Ask Wincast AI…", L"Local AI via Ollama • answers questions and can open apps, search the web, snap windows…", L"AI", L"✨"),
+        Item(L"chat:6", ItemType::AiChat, L"Change tone · Friendly · Hi all, the deploy is moved to Friday", L"Writing tools · Today 15:40 · 6 messages", L"Writing", L""),
         Item(L"chat:1", ItemType::AiChat, L"open notepad and snap it to the left", L"Today 14:32 · 4 messages", L"Chat", L""),
+        Item(L"chat:5", ItemType::AiChat, L"Explain · fatal: unable to access github.com: SSL certificate problem", L"Screen text · Today 10:02 · 4 messages", L"Screen", L""),
         Item(L"chat:2", ItemType::AiChat, L"What's using all my memory?", L"Yesterday 21:10 · 6 messages", L"Chat", L""),
+        Item(L"chat:7", ItemType::AiChat, L"Fix spelling and grammar · hey man sorry i couldnt make it", L"Writing tools · Yesterday 19:12 · 4 messages", L"Writing", L""),
         Item(L"chat:3", ItemType::AiChat, L"Write a polite reply saying I'll send the invoice on Monday", L"Wed 11:05 · 2 messages", L"Chat", L""),
         Item(L"chat:4", ItemType::AiChat, L"टाइमर 10 मिनट का सेट करो", L"3 Nov · 2 messages", L"Chat", L""),
-        Item(L"chat:5", ItemType::AiChat, L"Explain · fatal: unable to access github.com: SSL certificate problem", L"Today 10:02 · 4 messages", L"Screen", L""),
-        Item(L"chat:6", ItemType::AiChat, L"Change tone · Friendly · Hi all, the deploy is moved to Friday", L"Today 15:40 · 6 messages", L"Writing", L""),
-        Item(L"chat:7", ItemType::AiChat, L"Fix spelling and grammar · hey man sorry i couldnt make it", L"Yesterday 19:12 · 4 messages", L"Writing", L""),
     };
     for (auto& c : chats) {
         if (c.type != ItemType::AiChat) continue;
-        c.section = c.accessory == L"Writing" ? L"Writing tools" : c.accessory == L"Screen" ? L"Screen text" : L"Chats & projects";
+        c.section = L"Chats & projects";   // one list, newest first; the kind is in the subtitle
     }
     Engine::GroupResults(chats);
     Util::TextInput aiQuery;
@@ -316,6 +318,27 @@ int wmain(int argc, wchar_t** argv) {
         Snap(r, theme, 750, listH, scale, outDir + L"\\3_actions" + suffix, [&](float w, float h) {
             r.DrawSearchView(searchVm(true), w, h, h);
         });
+        // Launcher basics, straight from the search engine: emoji, a unit conversion, a time zone
+        for (const auto& [name, text] : { std::pair{ L"2_search_emoji", L"emoji party" }, std::pair{ L"2_search_symbol", L"symbol arrow" },
+                                          std::pair{ L"2_search_units", L"10 km to mi" }, std::pair{ L"2_search_time", L"5pm london in tokyo" } }) {
+            std::vector<SearchResultItem> rows = Engine::SearchEngine::Instance().Query(text);
+            if (rows.size() > 8) rows.resize(8);
+            Engine::GroupResults(rows);
+            Util::TextInput q;
+            q.SetText(text);
+            const float h2 = Layout::kBarHeight + 2 * Layout::kListPad + Layout::kFooterHeight + Layout::ListHeight(rows, 0, static_cast<int>(rows.size()));
+            Snap(r, theme, 750, h2, scale, outDir + L"\\" + name + suffix, [&](float w, float h) {
+                SearchViewModel vm;
+                vm.query = &q;
+                vm.list = &rows;
+                vm.selected = 0;
+                vm.hover = -1;
+                vm.selectedHint = rows.empty() ? L"" : (rows[0].type == ItemType::Emoji ? L"Paste" : L"Copy");
+                vm.status = std::to_wstring(rows.size()) + L" results";
+                vm.pills = { { L"↵", vm.selectedHint }, { L"Ctrl+K", L"Actions" } };
+                r.DrawSearchView(vm, w, h, h);
+            });
+        }
         Snap(r, theme, 750, 620, scale, outDir + L"\\4_chat" + suffix, [&](float w, float h) {
             AiViewModel vm;
             vm.messages = &chat;
@@ -375,7 +398,7 @@ int wmain(int argc, wchar_t** argv) {
             vm.model = L"llama3:latest";
             vm.title = L"Writing tools";
             vm.icon = L"✍️";
-            vm.placeholder = L"Ask or change it: “shorter”, “in French”, “why this word?”… “undo” steps back";
+            vm.placeholder = L"Change it (“shorter”, “in French”), ask about it, or say what to do: “save it to my notes”";
             float scroll = 0;
             r.DrawAiView(vm, w, h, scroll, true);
             r.DrawFooter(L"Version 2", { { L"↵", L"Replace" }, { L"Ctrl+R", L"Retry" }, { L"Ctrl+D", L"Changes" }, { L"Ctrl+H", L"History" }, { L"Esc", L"Back" } }, h - Layout::kFooterHeight, w);
@@ -458,8 +481,32 @@ int wmain(int argc, wchar_t** argv) {
         // AI: a section opened from the overview
         settings.GoTo(SettingsIds::kTabAi, 0);
         snapSettings(settings, L"7_settings_ai_provider");
-        settings.GoTo(SettingsIds::kTabAi, 4);
+        settings.GoTo(SettingsIds::kTabAi, 1);   // what it may do: down to the background rows
+        settings.OnWheel(-9.0f, 640);
+        snapSettings(settings, L"7_settings_ai_may_do");
+        settings.GoTo(SettingsIds::kTabAi, 2);
+        snapSettings(settings, L"7_settings_ai_speed");
+        settings.GoTo(SettingsIds::kTabAi, 5);
         snapSettings(settings, L"7_settings_ai_personal");
+        {   // AI > Permissions with two remembered OKs (a file of its own, never the real one)
+            namespace P = Engine::Permissions;
+            const std::wstring grantsFile = (std::filesystem::temp_directory_path() / L"wincast_snap_grants.json").wstring();
+            P::SetFileForTests(grantsFile);
+            P::ForgetAll();
+            P::Ask chrome;
+            chrome.key = { L"open_app", L"google chrome", L"" };
+            chrome.title = L"Open Google Chrome";
+            P::Allow(chrome, P::Now() - 86400 * 3);
+            P::Ask asha;
+            asha.key = { L"message", L"whatsapp", L"asha" };
+            asha.title = L"Messages to Asha in WhatsApp";
+            asha.payload = L"on my way";
+            P::Allow(asha, P::Now() - 3600);
+            settings.GoTo(SettingsIds::kTabAi, 8);
+            snapSettings(settings, L"7_settings_ai_permissions");
+            P::ForgetAll();
+            P::SetFileForTests(L"");
+        }
         // Settings search: typing on any page
         {
             SettingsController search;
@@ -502,6 +549,9 @@ int wmain(int argc, wchar_t** argv) {
             snapPicker(L"picker");
             for (wchar_t c : std::wstring(L"window")) picker.OnChar(c);
             snapPicker(L"picker_filtered");
+            // a slot that sends a prompt: the typed row shows it
+            picker.OpenPicker(L"A · tap", L"ai:summarize my clipboard", true, nullptr);
+            snapPicker(L"picker_typed");
         }
 
         // The first-run welcome, step by step (a portable build never asks Task Scheduler)
@@ -561,7 +611,7 @@ int wmain(int argc, wchar_t** argv) {
                              R"("DaVinci Resolve":{"command":"C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\ResolveMCP.exe","trust":"trusted"}})";
         SettingsController connectors;
         connectors.Open({});
-        connectors.GoTo(SettingsIds::kTabAi, 2);
+        connectors.GoTo(SettingsIds::kTabAi, 3);
         for (int i = 0; i < 40; ++i) {
             SettingsViewModel probe = connectors.BuildModel(false, 640);
             if (probe.selected >= 0 && probe.selected < static_cast<int>(probe.rows.size()) && probe.rows[probe.selected].label == L"Refresh connector tools") break;
@@ -579,7 +629,7 @@ int wmain(int argc, wchar_t** argv) {
         cfg.aiProjects = { { std::filesystem::current_path().wstring(), true }, { L"D:\\code\\old-site", false } };
         SettingsController projects;
         projects.Open({});
-        projects.GoTo(SettingsIds::kTabAi, 3);
+        projects.GoTo(SettingsIds::kTabAi, 4);
         for (int i = 0; i < 60; ++i) {
             SettingsViewModel probe = projects.BuildModel(false, 640);
             if (probe.selected >= 0 && probe.selected < static_cast<int>(probe.rows.size()) && probe.rows[probe.selected].label == L"When the AI works in a project") break;
@@ -626,6 +676,47 @@ int wmain(int argc, wchar_t** argv) {
             SnapOverlay(r, theme, PadVisuals::WheelSize(4), PadVisuals::WheelSize(4), scale, outDir + L"\\8_wheel_4" + suffix, [&](ID2D1RenderTarget* rt) {
                 PadVisuals::DrawWheel(rt, dw, theme, four, 1, 1.0f, L"Release Ctrl+Alt+Space");
             });
+            // The task card (background mode): working, with a stand-in picture of a chat app, and waiting for the screen
+            {
+                PadVisuals::TaskCardView working;
+                working.app = L"WhatsApp";
+                working.status = L"Filled “Type a message”";
+                working.hasPicture = true;
+                working.steps = { L"✓ Opened WhatsApp", L"✓ Clicked “Gourav”", L"✓ Filled “Type a message”" };
+                const UINT pw = 480, ph = 270;
+                std::vector<uint8_t> px(static_cast<size_t>(pw) * ph * 4);
+                for (UINT y = 0; y < ph; ++y) {
+                    for (UINT x = 0; x < pw; ++x) {
+                        uint8_t v = 236;                                         // the chat
+                        if (y < 28) v = 52;                                      // title bar
+                        else if (x < 150) v = (y % 46 < 40) ? 248 : 228;         // the chat list
+                        else if (y > 238) v = 250;                               // the message box
+                        else if ((y - 40) % 60 < 26 && x > 300 && x < 460) v = 200;   // bubbles
+                        uint8_t* p = &px[(static_cast<size_t>(y) * pw + x) * 4];
+                        p[0] = p[1] = p[2] = v;
+                        p[3] = 255;
+                    }
+                }
+                const D2D1_SIZE_F ws = PadVisuals::TaskCardSize(working);
+                SnapOverlay(r, theme, ws.width, ws.height, scale, outDir + L"\\8_task_card" + suffix, [&](ID2D1RenderTarget* rt) {
+                    ID2D1Bitmap* bmp = nullptr;
+                    rt->CreateBitmap(D2D1::SizeU(pw, ph), px.data(), pw * 4,
+                                     D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)), &bmp);
+                    working.picture = bmp;
+                    working.hover = 1;
+                    PadVisuals::DrawTaskCard(rt, dw, theme, working, 1.0f);
+                    if (bmp) bmp->Release();
+                    working.picture = nullptr;
+                });
+                PadVisuals::TaskCardView waiting;
+                waiting.waiting = true;
+                waiting.app = L"WhatsApp";
+                waiting.wait = 0.45f;
+                const D2D1_SIZE_F wt = PadVisuals::TaskCardSize(waiting);
+                SnapOverlay(r, theme, wt.width, wt.height, scale, outDir + L"\\8_task_waiting" + suffix, [&](ID2D1RenderTarget* rt) {
+                    PadVisuals::DrawTaskCard(rt, dw, theme, waiting, 1.0f);
+                });
+            }
             std::vector<std::wstring> twelve = labels;
             for (const wchar_t* extra : { L"Task view", L"Volume up", L"Volume down", L"Play / pause" }) twelve.push_back(extra);
             SnapOverlay(r, theme, PadVisuals::WheelSize(12), PadVisuals::WheelSize(12), scale, outDir + L"\\8_wheel_12" + suffix, [&](ID2D1RenderTarget* rt) {
@@ -689,6 +780,70 @@ int wmain(int argc, wchar_t** argv) {
                 r.DrawSettings(svm, w, h);
                 r.DrawFooter(look.StatusText(), look.Pills(), h - Layout::kFooterHeight, w);
             });
+    }
+
+    // Christmas: Evergreen and Snowfall with snow that has been falling for a while (the same seed every run)
+    for (const wchar_t* id : { Themes::kEvergreen, Themes::kSnowfall }) {
+        const bool dark = std::wstring(id) == Themes::kEvergreen;
+        const ThemeColors theme = Themes::Build(id, L"auto", nullptr, dark);
+        const std::wstring base = outDir + L"\\11_christmas_" + id;
+        // list the surfaces while drawing, let it snow, then draw the snow over the window
+        auto withSnow = [&](float w, float h, bool live, auto drawWindow) {
+            Snow::Field field(1225);
+            field.BeginLayout(w, h);
+            r.SetSnowField(&field);
+            drawWindow(w, h);
+            r.SetSnowField(nullptr);
+            field.EndLayout();
+            if (live) for (int i = 1; i <= 30 * 25; ++i) field.Step(i / 30.0, Snow::FlakeCount(Snow::Amount::Medium), true);
+            r.DrawSnow(field, live, true, live);
+        };
+        SearchViewModel vm;
+        vm.query = &query;
+        vm.list = &results;
+        vm.selected = 1;
+        vm.selectedHint = L"Ask";
+        vm.status = std::to_wstring(results.size()) + L" results";
+        vm.pills = { { L"↵", L"Open" }, { L"Tab", L"Ask AI" }, { L"Ctrl+K", L"Actions" } };
+        const float listH = Layout::kBarHeight + 2 * Layout::kListPad + Layout::kFooterHeight + Layout::ListHeight(results, 0, static_cast<int>(results.size()));
+        Snap(r, theme, 750, listH, scale, base + L"_search.png", [&](float w, float h) {
+            withSnow(w, h, true, [&](float ww, float hh) { r.DrawSearchView(vm, ww, hh, hh); });
+        });
+        Snap(r, theme, 750, listH, scale, base + L"_search_still.png", [&](float w, float h) {
+            withSnow(w, h, false, [&](float ww, float hh) { r.DrawSearchView(vm, ww, hh, hh); });
+        });
+        Snap(r, theme, 750, Layout::kBarHeight, scale, base + L"_bar.png", [&](float w, float h) {
+            withSnow(w, h, true, [&](float ww, float hh) { SearchViewModel bar; bar.query = &empty; bar.showCursor = true;
+                                                            bar.placeholder = L"Merry Christmas! Change it in Settings › Appearance";
+                                                            r.DrawSearchView(bar, ww, hh, hh); });
+        });
+        // as a user has it in December: the Christmas theme on, its options open
+        auto& xcfg = ConfigManager::Instance().GetMutableConfig();
+        const bool oldXmas = xcfg.christmasTheme;
+        xcfg.christmasTheme = true;
+        SettingsController look;
+        look.Open({});
+        look.GoTo(SettingsIds::kTabAppearance);
+        for (int pass = 0; pass < 2; ++pass)
+            Snap(r, theme, 750, 640, scale, base + L"_settings.png", [&](float w, float h) {
+                withSnow(w, h, true, [&](float ww, float hh) {
+                    SettingsViewModel svm = look.BuildModel(true, hh, ww);
+                    r.DrawSettings(svm, ww, hh);
+                    r.DrawFooter(look.StatusText(), look.Pills(), hh - Layout::kFooterHeight, ww);
+                });
+            });
+        Snap(r, theme, 750, 540, scale, base + L"_chat.png", [&](float w, float h) {
+            withSnow(w, h, true, [&](float ww, float hh) {
+                AiViewModel avm;
+                avm.messages = &chat;
+                avm.input = &aiInput;
+                avm.model = L"gemma4:12b";
+                float scroll = 0;
+                r.DrawAiView(avm, ww, hh, scroll, true);
+                r.DrawFooter(L"AI can be wrong", { { L"Ctrl+N", L"New chat" }, { L"Esc", L"Back" } }, hh - Layout::kFooterHeight, ww);
+            });
+        });
+        xcfg.christmasTheme = oldXmas;
     }
 
     g_wic->Release();

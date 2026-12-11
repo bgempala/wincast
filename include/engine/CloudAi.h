@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/OllamaClient.h"
+#include "engine/RoundLog.h"
 #include "utils/HttpUtil.h"
 #include "utils/JsonUtil.h"
 #include <functional>
@@ -59,8 +60,9 @@ using Emit = std::function<void(AiEvent::Kind, std::wstring)>;
 
 // Streams one answer. Text arrives as Token events, tool calls as one ToolCalls event (a JSON array in Wincast's
 // format: [{"id","type":"function","function":{"name","arguments":{...}}}]) before Done.
+// `round`, when given, gets what the round log measures (bytes and pictures sent, token counts, timings).
 void RunChat(const Settings& s, const std::vector<ChatMessage>& history, const ChatOptions& options,
-             Util::CancelToken& token, const Emit& emit);
+             Util::CancelToken& token, const Emit& emit, RoundLog::Round* round = nullptr);
 
 // Model ids the provider offers (GET /models). Empty with `error` set on failure.
 std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Util::CancelToken* token = nullptr);
@@ -91,10 +93,18 @@ int AffordableTokens(const std::string& body);
 int RetryDelaySeconds(const std::string& body);
 // A quota that only resets tomorrow (retrying today won't help)
 bool IsDailyQuota(const std::string& body);
+// Gemini models that take thinkingLevel "minimal" (the Flash-Lite ones, where it is their own default; the bigger Flash
+// models refuse it with a 400), less any that refused it this session. Unit tested.
+bool TakesMinimalThinking(const std::wstring& model);
+// A request is a round of a task in progress when its newest message is a step's result or a hidden note (the
+// screenshot, the answer check), not something the user typed. Pure, unit tested.
+bool IsToolRound(const std::vector<ChatMessage>& history);
 // Gemini: another Flash-Lite to carry on with when `current` used up its daily free requests (each model has its own); "" if none
 std::wstring DailyStandIn(const std::wstring& current, const std::vector<std::wstring>& models);
 // OpenRouter's free models that take tools, from its /models list (ids ending in ":free" whose supported_parameters has "tools")
 std::vector<std::wstring> ParseFreeToolModels(const std::string& modelsJson);
+// A Gemini model id that can hold a chat (not a speech, picture, video, embedding or live-audio model). Pure, unit tested.
+bool IsGeminiChatModel(const std::string& id);
 // The models a free request goes to, in order: [the model, then free fallbacks], never a paid one. "openrouter/free" (a random
 // free model per request, some of which ignore tools) becomes the strongest listed free tool model, kept for the whole task.
 // Empty for a paid model: the request is sent as it is.
@@ -116,6 +126,12 @@ public:
     bool Done() const { return m_done; }
     const std::wstring& Error() const { return m_error; }
     long long OutputTokens() const { return m_outputTokens; }
+    // What the provider reports about the request (-1 = not reported): tokens read, of those taken from its cache,
+    // and tokens spent thinking
+    long long PromptTokens() const { return m_promptTokens; }
+    long long CachedTokens() const { return m_cachedTokens; }
+    long long ThinkingTokens() const { return m_thinkingTokens; }
+    size_t CallCount() const { return m_calls.size(); }   // tool calls begun so far
     std::string StopReason() const { return m_stopReason; }
 
 private:
@@ -127,6 +143,7 @@ private:
     bool m_done = false;
     std::wstring m_error;
     long long m_outputTokens = 0;
+    long long m_promptTokens = -1, m_cachedTokens = -1, m_thinkingTokens = -1;
     std::string m_stopReason;
     struct Pending { std::string id, name, args; Util::JsonValue extra; };
     std::vector<Pending> m_calls;             // OpenAI: by "index"; Anthropic: by content block

@@ -11,6 +11,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace Wincast::Engine::CloudAi {
 
@@ -23,6 +24,8 @@ std::map<std::wstring, std::wstring> g_pickedModel;   // provider id -> model pi
 std::vector<std::wstring> g_freeToolModels;           // OpenRouter's free models that take tools
 ULONGLONG g_freeToolModelsAt = 0;                     // GetTickCount64() of that list; 0 = never fetched
 std::map<std::wstring, std::pair<std::wstring, int>> g_dailyStandIn;   // Gemini: model -> {model used instead, Pacific day}
+std::set<std::wstring> g_minimalRefused;              // Gemini models that answered thinkingLevel "minimal" with a 400
+std::set<std::wstring> g_mediaRefused;                // ... and generationConfig.mediaResolution
 
 // Google's daily quotas reset at midnight Pacific time: the day number they count in (UTC-8, close enough around DST)
 int PacificDay() {
@@ -294,6 +297,17 @@ int RetryDelaySeconds(const std::string& body) {
         }
     }
     return -1;
+}
+
+bool TakesMinimalThinking(const std::wstring& model) {
+    const std::wstring m = Util::ToLowerW(model);
+    if (m.find(L"flash-lite") == std::wstring::npos) return false;
+    std::lock_guard lock(g_modelMutex);
+    return !g_minimalRefused.count(m);
+}
+
+bool IsToolRound(const std::vector<ChatMessage>& history) {
+    return !history.empty() && (history.back().role == L"tool" || (history.back().role == L"user" && history.back().hidden));
 }
 
 bool IsDailyQuota(const std::string& body) {
@@ -763,7 +777,12 @@ void StreamParser::Handle(const Json& d) {
         return;
     }
     if (m_protocol == Protocol::OpenAi) {
-        if (d["usage"].is_object() && d["usage"]["completion_tokens"].is_number()) m_outputTokens = d["usage"]["completion_tokens"].as_int64();
+        if (const Json& u = d["usage"]; u.is_object()) {
+            if (u["completion_tokens"].is_number()) m_outputTokens = u["completion_tokens"].as_int64();
+            if (u["prompt_tokens"].is_number()) m_promptTokens = u["prompt_tokens"].as_int64();
+            if (u["prompt_tokens_details"]["cached_tokens"].is_number()) m_cachedTokens = u["prompt_tokens_details"]["cached_tokens"].as_int64();
+            if (u["completion_tokens_details"]["reasoning_tokens"].is_number()) m_thinkingTokens = u["completion_tokens_details"]["reasoning_tokens"].as_int64();
+        }
         if (!d["choices"].is_array() || d["choices"].size() == 0) return;
         const Json& choice = d["choices"][0];
         const Json& delta = choice["delta"].is_object() ? choice["delta"] : choice["message"];
@@ -807,7 +826,12 @@ void StreamParser::Handle(const Json& d) {
             m_error = L"Gemini refused the request (" + Util::ToWide(d["promptFeedback"]["blockReason"].as_string()) + L").";
             return;
         }
-        if (d["usageMetadata"]["candidatesTokenCount"].is_number()) m_outputTokens = d["usageMetadata"]["candidatesTokenCount"].as_int64();
+        if (const Json& u = d["usageMetadata"]; u.is_object()) {
+            if (u["candidatesTokenCount"].is_number()) m_outputTokens = u["candidatesTokenCount"].as_int64();
+            if (u["promptTokenCount"].is_number()) m_promptTokens = u["promptTokenCount"].as_int64();
+            if (u["cachedContentTokenCount"].is_number()) m_cachedTokens = u["cachedContentTokenCount"].as_int64();
+            if (u["thoughtsTokenCount"].is_number()) m_thinkingTokens = u["thoughtsTokenCount"].as_int64();
+        }
         if (!d["candidates"].is_array() || d["candidates"].size() == 0) return;
         const Json& cand = d["candidates"][0];
         const Json& parts = cand["content"]["parts"];
@@ -875,7 +899,12 @@ void StreamParser::Handle(const Json& d) {
         if (d["delta"]["stop_reason"].is_string()) m_stopReason = d["delta"]["stop_reason"].as_string();
         if (d["usage"]["output_tokens"].is_number()) m_outputTokens = d["usage"]["output_tokens"].as_int64();
     } else if (type == "message_start") {
-        if (d["message"]["usage"]["output_tokens"].is_number()) m_outputTokens = d["message"]["usage"]["output_tokens"].as_int64();
+        const Json& u = d["message"]["usage"];
+        if (u["output_tokens"].is_number()) m_outputTokens = u["output_tokens"].as_int64();
+        if (u["input_tokens"].is_number())   // Anthropic counts cached tokens apart from input_tokens
+            m_promptTokens = u["input_tokens"].as_int64() + (u["cache_read_input_tokens"].is_number() ? u["cache_read_input_tokens"].as_int64() : 0) +
+                             (u["cache_creation_input_tokens"].is_number() ? u["cache_creation_input_tokens"].as_int64() : 0);
+        if (u["cache_read_input_tokens"].is_number()) m_cachedTokens = u["cache_read_input_tokens"].as_int64();
     } else if (type == "message_stop") {
         m_done = true;
     }
@@ -901,6 +930,15 @@ std::string StreamParser::ToolCallsJson() const {
 
 // ---- Running -------------------------------------------------------------------------------------------------------------
 
+bool IsGeminiChatModel(const std::string& idIn) {
+    std::string id = idIn;
+    for (auto& c : id) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (const char* w : { "tts", "image", "embedding", "imagen", "veo", "aqa", "native-audio", "live", "lyria", "robotics", "computer-use",
+                           "audio", "learnlm" })
+        if (id.find(w) != std::string::npos) return false;
+    return id.rfind("gemini", 0) == 0 || id.rfind("gemma", 0) == 0;
+}
+
 std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Util::CancelToken* token) {
     std::vector<std::wstring> out;
     if (s.provider.needsKey && s.apiKey.empty()) { error = L"Add your " + s.provider.name + L" API key first."; return out; }
@@ -917,6 +955,7 @@ std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Uti
         if (id.empty()) id = (*data)[i]["name"].as_string();
         if (id.rfind("models/", 0) == 0) id = id.substr(7);
         if (s.provider.id == L"openrouter" && id.size() > 6 && id.compare(id.size() - 6, 6, ":batch") == 0) continue;   // batch API only, can't chat
+        if (s.provider.id == L"gemini" && !IsGeminiChatModel(id)) continue;   // speech, pictures, video, embeddings: can't hold a chat
         if (!id.empty()) out.push_back(Util::ToWide(id));
     }
     std::sort(out.begin(), out.end());
@@ -926,7 +965,7 @@ std::vector<std::wstring> ListModels(const Settings& s, std::wstring& error, Uti
 }
 
 void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, const ChatOptions& opts,
-             Util::CancelToken& token, const Emit& emit) {
+             Util::CancelToken& token, const Emit& emit, RoundLog::Round* round) {
     Settings s = sIn;
     if (s.provider.needsKey && s.apiKey.empty()) {
         const wchar_t* env = SecretStore::EnvironmentVariable(s.provider.id);
@@ -964,8 +1003,11 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     if (opts.finalRound) systemPrompt += L"\n- This is the task's last step: don't call any tools now. Answer with what you found and what is left to do.";
     // Cloud models see much more than a local 8K window, but every token costs money: the profile says how much history
     // goes along (about 48K for most; a custom local server gets what its context holds)
-    const size_t historyBudget = profile.historyTokens > 0 ? static_cast<size_t>(profile.historyTokens)
-                                                           : static_cast<size_t>(std::max(1024, profile.contextTokens - 600 - static_cast<int>(OllamaClient::EstimateTokens(systemPrompt) + opts.toolsJson.size() / 3)));
+    size_t historyBudget = profile.historyTokens > 0 ? static_cast<size_t>(profile.historyTokens)
+                                                     : static_cast<size_t>(std::max(1024, profile.contextTokens - 600 - static_cast<int>(OllamaClient::EstimateTokens(systemPrompt) + opts.toolsJson.size() / 3)));
+    // A round of a task in progress needs the task, not the whole chat (TrimHistory keeps the task's request and newest
+    // round whatever the budget): about a third of the history makes those rounds faster (speed plan, item 3)
+    if (profile.toolRoundTokens > 0 && IsToolRound(historyIn)) historyBudget = std::min(historyBudget, static_cast<size_t>(profile.toolRoundTokens));
     int dropped = 0;
     const std::vector<ChatMessage> history = OllamaClient::TrimHistory(historyIn, historyBudget, true, &dropped);
     if (dropped > 0) systemPrompt += L"\n- Older messages of this chat were left out; if the user refers to them, say so.";
@@ -980,6 +1022,40 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         if (body.contains("max_tokens")) {
             if (s.provider.id == L"openai") body["max_completion_tokens"] = body["max_tokens"];
             body.as_object().erase("max_tokens");
+        }
+    }
+    // Gemini's thinking (Settings › AI › Gemini thinking): its own API takes a level on Gemini 3 and later; the
+    // OpenAI-compatible one takes reasoning_effort. Thinking is most of the wait on Gemini 3.x Flash (33-60 s a round
+    // on medium in real tasks), and "low" is the lowest level 3.8 Flash accepts.
+    bool thinkingSet = false, minimalSent = false, mediaSent = false;
+    std::wstring level = s.provider.id == L"gemini" ? Util::ToLowerW(ConfigManager::Instance().GetConfig().geminiThinking) : std::wstring();
+    if (s.provider.id == L"gemini") {
+        if (level == L"low" || level == L"medium" || level == L"high") {
+            const std::wstring m = Util::ToLowerW(model);
+            if (s.provider.protocol == Protocol::Gemini && (m.rfind(L"gemini-3", 0) == 0 || m.rfind(L"gemini-4", 0) == 0)) {
+                // Routine rounds of a task (the last steps worked) think the least the model allows: the first round, and the
+                // one after a step that didn't work, keep the setting (speed plan, item 4)
+                minimalSent = opts.followUp && TakesMinimalThinking(m);
+                Json::ObjectType tc;
+                tc["thinkingLevel"] = Util::ToUtf8(minimalSent ? std::wstring(L"minimal") : level);
+                if (!body.contains("generationConfig")) body["generationConfig"] = Json(Json::ObjectType{});
+                body["generationConfig"]["thinkingConfig"] = Json(tc);
+                thinkingSet = true;
+            } else if (s.provider.protocol == Protocol::OpenAi) {
+                body["reasoning_effort"] = Util::ToUtf8(level);
+                thinkingSet = true;
+            }
+        }
+        // A screenshot at medium detail: about 560 tokens instead of 1,120 on Gemini 3 and later. The numbered boxes and the
+        // control list as text carry what the model needs to act (speed plan, item 14). Only the newest picture goes along,
+        // so the request-wide setting is that picture's.
+        const bool pictures = std::any_of(history.begin(), history.end(), [](const ChatMessage& m) { return !m.images.empty(); });
+        bool mediaRefused = false;
+        { std::lock_guard lock(g_modelMutex); mediaRefused = g_mediaRefused.count(Util::ToLowerW(model)) > 0; }
+        if (s.provider.protocol == Protocol::Gemini && pictures && !mediaRefused) {
+            if (!body.contains("generationConfig")) body["generationConfig"] = Json(Json::ObjectType{});
+            body["generationConfig"]["mediaResolution"] = "MEDIA_RESOLUTION_MEDIUM";
+            mediaSent = true;
         }
     }
     // OpenRouter reserves credit for the longest reply a request allows, and without max_tokens that is the model's
@@ -1022,12 +1098,19 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     StreamParser parser(s.provider.protocol);
     std::string buffer;
     bool gotText = false, failed = false;
-    ULONGLONG firstToken = 0;
+    ULONGLONG firstToken = 0, sentAt = 0, firstOutput = 0, firstCall = 0;
     auto flush = [&]() {
-        if (parser.TakeThinking()) emit(AiEvent::Kind::Thinking, Util::ToWide(parser.TakeThinkingText()));
+        const ULONGLONG now = GetTickCount64();
+        if (parser.TakeThinking()) {
+            if (!firstOutput) firstOutput = now;
+            emit(AiEvent::Kind::Thinking, Util::ToWide(parser.TakeThinkingText()));
+        }
+        if (parser.CallCount() > 0 && !firstCall) firstCall = now;
+        if (firstCall && !firstOutput) firstOutput = now;
         std::string t = parser.TakeText();
         if (!t.empty()) {
-            if (!firstToken) firstToken = GetTickCount64();
+            if (!firstToken) firstToken = now;
+            if (!firstOutput) firstOutput = now;
             gotText = true;
             emit(AiEvent::Kind::Token, Util::ToWide(t));
         }
@@ -1040,7 +1123,11 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
             });
         if (token.IsCancelled()) return Util::HttpStreamResult{};
         NoteRequest(s.provider.id);
-        return Util::HttpPostStreamWithHeaders(urlFor(), body.serialize(false), Headers(s), [&](std::string_view chunk) -> bool {
+        std::string payload = body.serialize(false);
+        if (round) round->bytesSent = payload.size();
+        sentAt = GetTickCount64();
+        firstOutput = firstCall = 0;
+        return Util::HttpPostStreamWithHeaders(urlFor(), std::move(payload), Headers(s), [&](std::string_view chunk) -> bool {
             buffer.append(chunk);
             size_t nl;
             while ((nl = buffer.find('\n')) != std::string::npos) {
@@ -1059,6 +1146,28 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
         parser = StreamParser(s.provider.protocol);
         result = post();
     };
+    // A model that refuses the lighter settings ("minimal" thinking, medium pictures): the same request with the user's
+    // thinking level and full pictures. The setting the error names is remembered for the rest of the session.
+    if ((minimalSent || mediaSent) && !token.IsCancelled() && result.transportOk && result.statusCode == 400 && !gotText) {
+        const std::string e = Util::ToLower(result.errorBody);
+        const bool blamesThinking = e.find("think") != std::string::npos, blamesMedia = e.find("media") != std::string::npos;
+        {
+            std::lock_guard lock(g_modelMutex);
+            if (minimalSent && blamesThinking) g_minimalRefused.insert(Util::ToLowerW(model));
+            if (mediaSent && blamesMedia) g_mediaRefused.insert(Util::ToLowerW(model));
+        }
+        if (minimalSent) body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = Util::ToUtf8(level);
+        if (mediaSent) body["generationConfig"].as_object().erase("mediaResolution");
+        minimalSent = mediaSent = false;
+        again();
+    }
+    // A model that doesn't take the thinking setting (an older or unusual one): the same request without it
+    if (thinkingSet && !token.IsCancelled() && result.transportOk && result.statusCode == 400 && !gotText) {
+        if (body.contains("reasoning_effort")) body.as_object().erase("reasoning_effort");
+        if (body.contains("generationConfig") && body["generationConfig"].contains("thinkingConfig"))
+            body["generationConfig"].as_object().erase("thinkingConfig");
+        again();
+    }
     // "You requested up to 8192 tokens, but can only afford 1500": ask again for a reply that fits what the key may spend
     if (!token.IsCancelled() && result.transportOk && result.statusCode == 402 && !gotText && body.contains("max_tokens")) {
         const int afford = AffordableTokens(result.errorBody);
@@ -1103,6 +1212,22 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
     if (token.IsCancelled()) return;
     if (!buffer.empty() && !failed) parser.FeedLine(buffer);
     flush();
+    if (round) {   // what the round log measures
+        round->reused = result.reused;
+        round->messagesSent = static_cast<int>(history.size());
+        round->pictures = 0;
+        round->pictureBytes = 0;
+        for (const auto& m : history) {
+            round->pictures += static_cast<int>(m.images.size());
+            for (const auto& img : m.images) round->pictureBytes += img.size();
+        }
+        round->promptTokens = parser.PromptTokens();
+        round->cachedTokens = parser.CachedTokens();
+        round->thinkingTokens = parser.ThinkingTokens();
+        if (parser.OutputTokens() > 0) round->outputTokens = parser.OutputTokens();
+        if (sentAt && firstOutput) round->firstOutputSeconds = static_cast<double>(firstOutput - sentAt) / 1000.0;
+        if (sentAt && firstCall) round->toolCallSeconds = static_cast<double>(firstCall - sentAt) / 1000.0;
+    }
 
     if (!result.transportOk) { emit(AiEvent::Kind::Error, L"Couldn't reach " + s.provider.name + L". Check the internet connection."); return; }
     if (!result.ok()) { emit(AiEvent::Kind::Error, ErrorMessage(s, result.statusCode, result.errorBody)); return; }
@@ -1129,7 +1254,8 @@ void RunChat(const Settings& sIn, const std::vector<ChatMessage>& historyIn, con
                                        : s.provider.name + L" sent an empty answer. Try again or pick another model.");
         return;
     }
-    emit(AiEvent::Kind::Done, L"");
+    // "length": the answer was cut off at the length limit (a writing version then isn't offered to paste)
+    emit(AiEvent::Kind::Done, parser.StopReason() == "length" || parser.StopReason() == "max_tokens" ? L"length" : L"");
 }
 
 // ---- One-off requests: the web helper and the planner ----

@@ -2,6 +2,7 @@
 #include "hotkey/HotkeyRules.h"
 #include "Config.h"
 #include "Types.h"
+#include "engine/ScreenBorrow.h"
 #include "utils/Log.h"
 #include <cstring>
 #include <string>
@@ -34,6 +35,94 @@ bool KeyboardHook::s_winDown = false;
 bool KeyboardHook::s_otherKeyPressed = false;
 ULONGLONG KeyboardHook::s_winDownTimestamp = 0;
 WheelHold KeyboardHook::s_wheel;
+bool KeyboardHook::s_hyperDown = false;
+bool KeyboardHook::s_hyperPressed = false;
+bool KeyboardHook::s_hyperWin = false;
+ULONGLONG KeyboardHook::s_hyperDownAt = 0;
+
+namespace {
+
+bool IsModifierKey(DWORD vk) {
+    switch (vk) {
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_MENU: case VK_LMENU: case VK_RMENU: case VK_LWIN: case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+INPUT KeyInput(WORD vk, bool up, WORD scan = 0, bool extended = false) {
+    INPUT in = {};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.wScan = scan;
+    in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended || vk == VK_LWIN ? KEYEVENTF_EXTENDEDKEY : 0);
+    in.ki.dwExtraInfo = kOwnInputTag;   // the hook lets its own keys through untouched
+    return in;
+}
+
+// Ctrl, Alt, Shift (and Win) in order going down, the other way round going up
+int HyperModifiers(bool up, bool win, INPUT* out) {
+    const WORD keys[4] = { VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN };
+    const int count = win ? 4 : 3;
+    for (int i = 0; i < count; ++i) out[i] = KeyInput(keys[up ? count - 1 - i : i], up);
+    return count;
+}
+
+} // namespace
+
+// Caps Lock held is the Hyper key. Its modifiers are pressed only once another key comes, in one batch with that key
+// (re-sent behind them), so Caps Lock tapped alone never reaches Windows as Ctrl+Alt+Shift+Win (which opens Office or
+// Start): it does what Settings says instead.
+bool KeyboardHook::HandleHyper(const KBDLLHOOKSTRUCT* kbd, WPARAM wParam) {
+    const auto& config = ConfigManager::Instance().GetConfig();
+    const bool on = config.hyperKey == L"all" || config.hyperKey == L"meh";
+    const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+    const DWORD vk = kbd->vkCode;
+
+    if (vk == VK_CAPITAL) {
+        if (down) {
+            if (s_hyperDown) return true;   // auto-repeat
+            if (!on || (config.gameMode && FullScreenAppActive())) return false;   // Caps Lock as usual
+            s_hyperDown = true;
+            s_hyperPressed = false;
+            s_hyperWin = config.hyperKey == L"all";
+            s_hyperDownAt = GetTickCount64();
+            return true;
+        }
+        if (!s_hyperDown) return false;
+        const bool tap = !s_hyperPressed && GetTickCount64() - s_hyperDownAt < 500;
+        ReleaseHyper();
+        if (tap && config.hyperTap != L"none") {
+            const WORD key = config.hyperTap == L"escape" ? static_cast<WORD>(VK_ESCAPE) : static_cast<WORD>(VK_CAPITAL);
+            INPUT press[2] = { KeyInput(key, false), KeyInput(key, true) };
+            SendInput(2, press, sizeof(INPUT));
+        }
+        return true;
+    }
+
+    // Another key while Caps Lock is held: the modifiers first, then this key again behind them
+    if (s_hyperDown && down && !s_hyperPressed && !IsModifierKey(vk)) {
+        INPUT batch[5];
+        int n = HyperModifiers(false, s_hyperWin, batch);
+        batch[n++] = KeyInput(static_cast<WORD>(vk), false, static_cast<WORD>(kbd->scanCode), (kbd->flags & LLKHF_EXTENDED) != 0);
+        SendInput(static_cast<UINT>(n), batch, sizeof(INPUT));
+        s_hyperPressed = true;
+        return true;
+    }
+    return false;
+}
+
+void KeyboardHook::ReleaseHyper() {
+    if (s_hyperDown && s_hyperPressed) {
+        INPUT batch[4];
+        const int n = HyperModifiers(true, s_hyperWin, batch);
+        SendInput(static_cast<UINT>(n), batch, sizeof(INPUT));
+    }
+    s_hyperDown = false;
+    s_hyperPressed = false;
+}
 
 KeyboardHook& KeyboardHook::Instance() {
     static KeyboardHook s_instance;
@@ -126,7 +215,7 @@ bool KeyboardHook::Install(HWND targetWnd) {
 }
 
 bool KeyboardHook::Reinstall(const char* reason) {
-    if (!m_hHook || s_winDown) return false;   // never in the middle of a Win-key press
+    if (!m_hHook || s_winDown || s_hyperDown) return false;   // never in the middle of a Win-key or Hyper press
     // Windows silently drops a low-level hook that once answered too slowly, and Wincast can't ask whether it still
     // has one. Hooking again is cheap and harmless, so it's done after the moments that tend to cause it (unlock,
     // resume, display changes) and every so often.
@@ -143,6 +232,7 @@ bool KeyboardHook::Reinstall(const char* reason) {
 }
 
 void KeyboardHook::Uninstall() {
+    ReleaseHyper();   // never leave Ctrl/Alt/Shift/Win pressed behind
     if (m_hHook) {
         UnhookWindowsHookEx(m_hHook);
         m_hHook = nullptr;
@@ -159,9 +249,16 @@ LRESULT CALLBACK KeyboardHook::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         }
 
+        // The user's own key while an AI step has borrowed the screen: it would land in that app, not in their window, so
+        // it's kept from it (key-ups pass, so nothing stays held), and the screen is theirs again from the next step
+        if (!(kbd->flags & LLKHF_INJECTED) && Engine::ScreenBorrow::OnUserKey(wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) return 1;
+
         DWORD vk = kbd->vkCode;
         bool isWin = (vk == VK_LWIN || vk == VK_RWIN);
         const auto& config = ConfigManager::Instance().GetConfig();
+
+        // The Hyper key (Settings > Shortcuts): Caps Lock held = several modifiers
+        if ((vk == VK_CAPITAL || s_hyperDown) && HandleHyper(kbd, wParam)) return 1;
 
         // The keyboard & mouse wheel: hold its shortcut anywhere but in Wincast itself (and not over a full-screen game)
         {

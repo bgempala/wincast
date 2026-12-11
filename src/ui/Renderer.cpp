@@ -5,6 +5,7 @@
 #include "engine/IconCache.h"
 #include "engine/AiActions.h"
 #include "engine/CloudAi.h"
+#include "engine/TextTools.h"
 #include "utils/StringUtil.h"
 #include "Version.h"
 #include <dxgiformat.h>
@@ -238,6 +239,7 @@ wchar_t Renderer::GlyphForEmoji(const std::wstring& emojiIn) {
 }
 
 wchar_t Renderer::GlyphFor(const SearchResultItem& item) const {
+    if (item.type == ItemType::Emoji) return 0;   // the emoji itself, in colour (not a matching icon)
     wchar_t g = GlyphForEmoji(item.iconGlyph);
     if (!g) {
         switch (item.type) {
@@ -410,6 +412,8 @@ void Renderer::DiscardDeviceResources() {
     for (auto& [id, bmp] : m_iconBitmaps) SafeRelease(&bmp);
     m_iconBitmaps.clear();
     SafeRelease(&m_pBrush);
+    DropCache();
+    for (auto& glow : m_bulbGlow) SafeRelease(&glow);
     if (!m_externalTarget) {
         SafeRelease(&m_pRenderTarget);
         m_pHwndTarget = nullptr;
@@ -430,6 +434,8 @@ void Renderer::AttachTarget(ID2D1RenderTarget* target) {
     for (auto& [id, bmp] : m_iconBitmaps) SafeRelease(&bmp);
     m_iconBitmaps.clear();
     SafeRelease(&m_pBrush);
+    DropCache();
+    for (auto& glow : m_bulbGlow) SafeRelease(&glow);
     SafeRelease(&m_pRenderTarget);
     m_pHwndTarget = nullptr;
     m_externalTarget = true;
@@ -445,6 +451,9 @@ void Renderer::Cleanup() {
     for (auto& [id, bmp] : m_iconBitmaps) SafeRelease(&bmp);
     m_iconBitmaps.clear();
     SafeRelease(&m_pBrush);
+    DropCache();
+    for (auto& glow : m_bulbGlow) SafeRelease(&glow);
+    SafeRelease(&m_wire);
     SafeRelease(&m_pRenderTarget);
     m_pHwndTarget = nullptr;
     m_externalTarget = false;
@@ -468,6 +477,7 @@ void Renderer::Resize(UINT widthPx, UINT heightPx) {
 
 void Renderer::SetDpi(float dpi) {
     m_dpi = dpi;
+    DropCache();   // made at the old DPI
     if (m_pRenderTarget) m_pRenderTarget->SetDpi(dpi, dpi);
 }
 
@@ -548,6 +558,7 @@ float Renderer::DrawKeycaps(const std::wstring& chord, float rightX, float cy) {
         const float w = enter ? 22.0f : std::max(20.0f, TextWidth(*it, m_fmtBadge) + 12.0f);
         D2D1_RECT_F r = D2D1::RectF(x - w, cy - 10.0f, x, cy + 10.0f);
         FillRound(r, 4.0f, m_theme.keycapBg);
+        if (!m_snowScope.empty()) SnowSurface(m_snowScope + L":" + std::to_wstring(m_snowCap++) + L":" + *it, r, *it);
         if (enter) Glyph(kGlyphReturn, m_fmtGlyphKey, r, m_theme.keycapText);
         else Text(*it, m_fmtBadge, r, m_theme.keycapText);
         x -= w + 3.0f;
@@ -561,6 +572,7 @@ void Renderer::DrawTextField(const Util::TextInput& input, IDWriteTextFormat* fm
     const float h = rect.bottom - rect.top;
     const std::wstring& text = input.Text();
 
+    if (m_snow && m_snow->InLayout()) m_snow->SetCaret(rect.left + 1.0f, rect.top + h / 2.0f);   // typing blows from here
     if (text.empty()) {
         Text(placeholder, fmt, rect, m_theme.placeholder);
         if (showCursor) {
@@ -584,6 +596,7 @@ void Renderer::DrawTextField(const Util::TextInput& input, IDWriteTextFormat* fm
     // Scroll horizontally so the caret stays visible
     float scroll = std::max(0.0f, caretX - (availW - 8.0f));
     const float originX = rect.left - scroll;
+    if (m_snow && m_snow->InLayout()) m_snow->SetCaret(originX + caretX, rect.top + h / 2.0f);
 
     m_pRenderTarget->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -658,6 +671,7 @@ void Renderer::DrawSearchBar(const Util::TextInput& query, bool showCursor, floa
         const float chipW = TextWidth(chip, m_fmtFooter) + 20.0f;
         D2D1_RECT_F chipRect = D2D1::RectF(width - 18.0f - chipW, Layout::kBarHeight / 2 - 12.0f, width - 18.0f, Layout::kBarHeight / 2 + 12.0f);
         FillRound(chipRect, 12.0f, WithAlpha(m_theme.accent, m_theme.dark ? 0.16f : 0.12f));
+        SnowSurface(L"chip", D2D1::RectF(chipRect.left + 4.0f, chipRect.top, chipRect.right - 4.0f, chipRect.bottom));
         m_fmtFooter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         Text(chip, m_fmtFooter, chipRect, m_theme.accent);
         m_fmtFooter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -669,6 +683,7 @@ void Renderer::DrawSearchBar(const Util::TextInput& query, bool showCursor, floa
 
     if (showDivider) {
         m_pRenderTarget->DrawLine(D2D1::Point2F(0, Layout::kBarHeight - 0.5f), D2D1::Point2F(width, Layout::kBarHeight - 0.5f), Brush(m_theme.hairline), 1.0f);
+        SnowSurface(L"divider", D2D1::RectF(0.0f, Layout::kBarHeight - 0.5f, width, Layout::kBarHeight));
     }
 }
 
@@ -677,8 +692,12 @@ void Renderer::DrawSectionLabel(const std::wstring& text, float x, float top, fl
 }
 
 void Renderer::DrawResultRow(const SearchResultItem& item, const D2D1_RECT_F& rect, bool isSelected, bool isHovered, const std::wstring& hint) {
-    if (isSelected) FillRound(rect, 6.0f, m_theme.rowSelected);
-    else if (isHovered) FillRound(rect, 6.0f, m_theme.rowHover);
+    if (isSelected) {
+        FillRound(rect, 6.0f, m_theme.rowSelected);
+        SnowSurface(L"sel", rect);   // the same key wherever the selection goes: its snow rides along
+    } else if (isHovered) {
+        FillRound(rect, 6.0f, m_theme.rowHover);
+    }
 
     const float cy = (rect.top + rect.bottom) / 2.0f;
     const float iconSize = 24.0f;
@@ -692,15 +711,19 @@ void Renderer::DrawResultRow(const SearchResultItem& item, const D2D1_RECT_F& re
         Glyph(g, m_fmtGlyph, iconRect, ai ? m_theme.accent : m_theme.icon);
     } else {
         std::wstring glyph = item.iconGlyph.empty() ? L"⚡" : item.iconGlyph;
+        // A symbol (↔, ✓) is drawn in the text colour: some also exist as colour emoji, which would look like icons
+        const bool symbol = item.type == ItemType::Emoji && item.accessory == L"Symbol";
         m_pRenderTarget->DrawText(glyph.c_str(), static_cast<UINT32>(glyph.length()), m_fmtIcon, iconRect,
-                                  Brush(m_theme.text), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                                  Brush(m_theme.text), symbol ? D2D1_DRAW_TEXT_OPTIONS_NONE : D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
 
     const float textX = iconX + iconSize + 12.0f;
     float rightLimit = rect.right - 12.0f;
 
     if (isSelected && !hint.empty()) {
+        SnowScope(L"sel");
         float capsLeft = DrawKeycaps(L"↵", rightLimit, cy);
+        SnowScope(nullptr);
         float w = TextWidth(hint, m_fmtFooter);
         Text(hint, m_fmtFooter, D2D1::RectF(capsLeft - 8.0f - w, rect.top, capsLeft - 7.0f, rect.bottom), m_theme.hintText);
         rightLimit = capsLeft - 8.0f - w - 16.0f;
@@ -732,22 +755,47 @@ void Renderer::DrawFooter(const std::wstring& status, const std::vector<FooterPi
     const float h = Layout::kFooterHeight;
     const float cy = y + h / 2.0f;
     m_pRenderTarget->DrawLine(D2D1::Point2F(0, y + 0.5f), D2D1::Point2F(width, y + 0.5f), Brush(m_theme.hairline), 1.0f);
+    SnowSurface(L"footer", D2D1::RectF(0.0f, y + 0.5f, width, y + h));
+
+    // A status that doesn't fit is never cut to "AI ca…": the leftmost (least important) hints give way first,
+    // keeping at least two. Width of the hints = keycaps + label + separators, measured the way they are drawn.
+    auto KeycapsWidth = [&](const std::wstring& chord) {   // as DrawKeycaps lays them out
+        float w = 0.0f;
+        for (const auto& part : SplitChord(chord))
+            w += (part == L"↵" ? 22.0f : std::max(20.0f, TextWidth(part, m_fmtBadge) + 12.0f)) + 3.0f;
+        return std::max(0.0f, w - 3.0f);
+    };
+    auto pillsWidth = [&](size_t first) {
+        float w = 0.0f;
+        for (size_t i = first; i < pills.size(); ++i) {
+            w += KeycapsWidth(pills[i].key) + 7.0f + TextWidth(pills[i].label, m_fmtFooter);
+            if (i + 1 < pills.size()) w += 24.0f;
+        }
+        return w;
+    };
+    size_t first = 0;
+    if (!status.empty()) {
+        const float need = TextWidth(status, m_fmtFooter) + 16.0f + 12.0f + 14.0f;
+        while (pills.size() - first > 2 && need + pillsWidth(first) > width) ++first;
+    }
 
     // Hints, laid out right to left: "Open ↵ | Actions Ctrl K"
+    SnowScope(L"foot");
     float right = width - 14.0f;
-    for (size_t n = 0; n < pills.size(); ++n) {
+    for (size_t n = 0; n < pills.size() - first; ++n) {
         const FooterPill& p = pills[pills.size() - 1 - n];
         float capsLeft = DrawKeycaps(p.key, right, cy);
         float w = TextWidth(p.label, m_fmtFooter);
         Text(p.label, m_fmtFooter, D2D1::RectF(capsLeft - 7.0f - w, y, capsLeft - 6.0f, y + h), m_theme.hintText);
         right = capsLeft - 7.0f - w;
-        if (n + 1 < pills.size()) {
+        if (n + 1 < pills.size() - first) {
             const float sx = right - 12.0f;
             m_pRenderTarget->DrawLine(D2D1::Point2F(sx, cy - 7.0f), D2D1::Point2F(sx, cy + 7.0f), Brush(m_theme.hairline), 1.0f);
             right = sx - 12.0f;
         }
     }
 
+    SnowScope(nullptr);
     Text(status, m_fmtFooter, D2D1::RectF(16.0f, y, std::max(40.0f, right - 12.0f), y + h), m_theme.textDim);
 }
 
@@ -757,6 +805,7 @@ void Renderer::DrawActionPanel(const std::vector<ActionItem>& actions, int selec
     Shadow(panel, 8.0f);
     FillRound(panel, 8.0f, m_theme.panelBg);
     StrokeRound(panel, 8.0f, m_theme.panelBorder);
+    SnowSurface(L"panel", D2D1::RectF(panel.left + 4.0f, panel.top, panel.right - 4.0f, panel.bottom));
 
     // The item the actions are for
     if (item) {
@@ -866,6 +915,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         }
         m_pRenderTarget->DrawLine(D2D1::Point2F(0, Layout::kAiHeaderHeight - 0.5f), D2D1::Point2F(width, Layout::kAiHeaderHeight - 0.5f),
                                   Brush(m_theme.hairline), 1.0f);
+        SnowSurface(L"aihead", D2D1::RectF(0.0f, Layout::kAiHeaderHeight - 0.5f, width, Layout::kAiHeaderHeight));
     }
 
     const float inputTop = height - Layout::kFooterHeight - Layout::kAiInputHeight - 12.0f;
@@ -961,7 +1011,7 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
         }
 
         // Assistant: plain text, no label; a quiet line with the model and speed underneath
-        std::wstring visible = Engine::Ai::StripThinking(msg.content);
+        std::wstring visible = Engine::TextTools::HideVersionTags(Engine::Ai::StripThinking(msg.content));
         const bool waiting = isLast && vm.generating && (visible.empty() || msg.isAction);
 
         // Its reasoning: a folded "Thinking" row; while it is still thinking, the latest of it shows faintly underneath
@@ -1299,9 +1349,12 @@ void Renderer::DrawAiView(const AiViewModel& vm, float width, float height, floa
     D2D1_RECT_F inputRect = D2D1::RectF(16.0f, inputTop, width - 16.0f, inputTop + Layout::kAiInputHeight);
     FillRound(inputRect, 10.0f, m_theme.controlBg);
     StrokeRound(inputRect, 10.0f, vm.generating ? m_theme.controlBorder : WithAlpha(m_theme.accent, 0.55f));
+    SnowSurface(L"aiinput", D2D1::RectF(inputRect.left + 6.0f, inputRect.top, inputRect.right - 6.0f, inputRect.bottom));
     float fieldRight = width - 30.0f;
     if (!vm.generating) {
+        SnowScope(L"ai");
         fieldRight = DrawKeycaps(L"↵", width - 26.0f, inputTop + Layout::kAiInputHeight / 2.0f) - 10.0f;
+        SnowScope(nullptr);
     }
     DrawTextField(*vm.input, m_fmtInput, D2D1::RectF(30.0f, inputTop + 2.0f, fieldRight, inputTop + Layout::kAiInputHeight - 2.0f),
                   vm.generating ? std::wstring(L"Working… you can already type your next message")
@@ -1468,6 +1521,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
     }
     m_pRenderTarget->DrawLine(D2D1::Point2F(0, SettingsLayout::kHeaderH - 0.5f), D2D1::Point2F(width, SettingsLayout::kHeaderH - 0.5f),
                               Brush(m_theme.hairline), 1.0f);
+    SnowSurface(L"head", D2D1::RectF(0.0f, SettingsLayout::kHeaderH - 0.5f, width, SettingsLayout::kHeaderH));
 
     if (vm.tour.active) { DrawTour(vm.tour, width, height); return; }
 
@@ -1482,6 +1536,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
             D2D1_RECT_F box = D2D1::RectF(10.0f, top, SettingsLayout::kSidebarW - 10.0f, top + SettingsLayout::kSearchH);
             FillRound(box, 7.0f, m_theme.controlBg);
             StrokeRound(box, 7.0f, vm.searching ? WithAlpha(m_theme.accent, 0.7f) : m_theme.controlBorder);
+            SnowSurface(L"find", box);
             Glyph(kGlyphSearch, m_fmtGlyphTiny, D2D1::RectF(box.left + 6.0f, box.top, box.left + 24.0f, box.bottom), m_theme.textDim);
             const D2D1_RECT_F textRect = D2D1::RectF(box.left + 28.0f, box.top, box.right - 8.0f, box.bottom);
             if (vm.searching && !vm.searchText.empty()) {
@@ -1502,7 +1557,10 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
             }
             D2D1_RECT_F rect = D2D1::RectF(8.0f, top, SettingsLayout::kSidebarW - 8.0f, top + SettingsLayout::kTabH - 2.0f);
             const bool active = static_cast<int>(i) == vm.tab;
-            if (active) FillRound(rect, 6.0f, m_theme.rowSelected);
+            if (active) {
+                FillRound(rect, 6.0f, m_theme.rowSelected);
+                if (rect.top >= SettingsLayout::kHeaderH && rect.top < bodyBottom - 6.0f) SnowSurface(L"tab", rect);
+            }
             const wchar_t g = glyphOk(GlyphForTab(vm.tabs[i]));
             Glyph(g, m_fmtGlyphSmall, D2D1::RectF(rect.left + 8.0f, rect.top, rect.left + 28.0f, rect.bottom), active ? m_theme.accent : m_theme.textDim);
             Text(vm.tabs[i], m_fmtTitle, D2D1::RectF(rect.left + 36.0f, rect.top, rect.right - 6.0f, rect.bottom), active ? m_theme.text : m_theme.textDim);
@@ -1533,6 +1591,11 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         }
     }
 
+    // Snow on the settings' controls: only where the top is in view (the list scrolls under the page title)
+    auto snowOn = [&](const std::wstring& key, const D2D1_RECT_F& r, int state) {
+        if (r.top >= viewTop && r.top <= viewBottom - 6.0f) SnowSurface(key, r, {}, state);
+    };
+
     // Right-aligned controls; each returns the x where it starts
     auto valueBox = [&](const SettingsRow& row, float rightX, float cy, bool selected) -> float {
         const bool chord = LooksLikeChord(row.value);
@@ -1541,6 +1604,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         D2D1_RECT_F box = D2D1::RectF(rightX - w, cy - 15.0f, rightX, cy + 15.0f);
         FillRound(box, 6.0f, m_theme.controlBg);
         StrokeRound(box, 6.0f, selected ? WithAlpha(m_theme.accent, 0.6f) : m_theme.controlBorder);
+        if (row.enabled) snowOn(L"box:" + std::to_wstring(row.id), box, static_cast<int>(std::hash<std::wstring>{}(row.value) % 100000));
         const D2D1_COLOR_F chevron = row.enabled ? m_theme.textFaint : WithAlpha(m_theme.textFaint, 0.5f);
         Glyph(kGlyphChevronLeft, m_fmtGlyphTiny, D2D1::RectF(box.left + 6.0f, box.top, box.left + 22.0f, box.bottom), chevron);
         Glyph(kGlyphChevronRight, m_fmtGlyphTiny, D2D1::RectF(box.right - 22.0f, box.top, box.right - 6.0f, box.bottom), chevron);
@@ -1568,6 +1632,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         D2D1_RECT_F track = D2D1::RectF(rightX - 4.0f - n * SettingsLayout::kSegmentW, cy - 15.0f, rightX, cy + 15.0f);
         FillRound(track, 6.0f, m_theme.segmentTrack);
         StrokeRound(track, 6.0f, m_theme.cardBorder);
+        if (row.enabled) snowOn(L"seg:" + std::to_wstring(row.id), track, row.optionIndex);
         m_fmtSub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         for (int k = 0; k < n; ++k) {
             D2D1_RECT_F seg = D2D1::RectF(track.left + 2.0f + k * SettingsLayout::kSegmentW, track.top + 2.0f,
@@ -1595,6 +1660,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
     auto toggle = [&](const SettingsRow& row, float rightX, float cy) -> float {
         D2D1_RECT_F track = D2D1::RectF(rightX - 40.0f, cy - 10.0f, rightX, cy + 10.0f);
         const float alpha = row.enabled ? 1.0f : 0.4f;
+        if (row.enabled) snowOn(L"sw:" + std::to_wstring(row.id), D2D1::RectF(track.left + 3.0f, track.top, track.right - 3.0f, track.bottom), row.on ? 1 : 0);
         if (row.on) {
             FillRound(track, 10.0f, WithAlpha(m_theme.accent, alpha));
             m_pRenderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(track.right - 10.0f, cy), 6.0f, 6.0f), Brush(WithAlpha(m_theme.onAccent, alpha)));
@@ -1640,6 +1706,7 @@ void Renderer::DrawSettings(const SettingsViewModel& vm, float width, float heig
         D2D1_RECT_F card = D2D1::RectF(left, top, right, bottom);
         FillRound(card, 8.0f, m_theme.cardBg);
         StrokeRound(card, 8.0f, m_theme.cardBorder);
+        snowOn(L"card:" + vm.rows[i].label, D2D1::RectF(card.left + 6.0f, card.top, card.right - 6.0f, card.bottom), 0);
     }
 
     for (size_t i = 0; i < vm.rows.size(); ++i) {
