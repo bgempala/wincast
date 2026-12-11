@@ -8,8 +8,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_options(/W4 /permissive- /Zc:__cplusplus /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN)
 
+    # The Visual C++ runtime is built into each exe; only the Universal CRT (part of Windows 10/11, kept current by
+    # Windows Update) stays a DLL. The Store package ships no runtime of its own, so Wincast used whatever msvcp140.dll
+    # Windows had: on the Store's test laptop an old 14.24 copy, and our newer build crashed inside it at launch
+    # (certification of submission 5, Dec 2026). A PC without that DLL couldn't start Wincast at all.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_link_options($<IF:$<CONFIG:Debug>,/NODEFAULTLIB:libucrtd.lib,/NODEFAULTLIB:libucrt.lib>
+                     $<IF:$<CONFIG:Debug>,/DEFAULTLIB:ucrtd.lib,/DEFAULTLIB:ucrt.lib>)
+
     # Release: whole-program optimisation and removal of unused / duplicate code.
-    # (A static C++ runtime was tried: bigger file, no memory or speed gain.)
     add_compile_options($<$<CONFIG:Release>:/GL> $<$<CONFIG:Release>:/Gy>)
     add_link_options($<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
