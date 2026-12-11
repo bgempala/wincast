@@ -21,7 +21,7 @@ $ErrorActionPreference = "Stop"
 if ($Store) {
     $IdentityName = "Proxly.WincastLauncher"
     $Publisher = "CN=8B6FE748-0549-4F4A-A4C4-BE63E52B3194"
-    $PublisherDisplayName = "Proxly"
+    $PublisherDisplayName = "Bharath Gempala"   # must match the Partner Center account's publisher display name
 }
 $root = Split-Path $PSScriptRoot -Parent
 $release = Join-Path $root "build\Release"
