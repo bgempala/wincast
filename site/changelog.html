@@ -31,8 +31,9 @@
     <h1>Changelog</h1>
     <p class="lead">What changed in each version of Wincast.</p>
 
-    <section class="release" aria-labelledby="v0-9-4">
-      <h2 id="v0-9-4" class="first">0.9.4 <span class="badge">11 Dec 2026</span></h2>
+    <section class="release" aria-labelledby="v0-9-5">
+      <h2 id="v0-9-5" class="first">0.9.5 <span class="badge">11 Dec 2026</span></h2>
+      <p>0.9.4 was withdrawn before it reached the Store: choosing an action for a shortcut crashed Wincast. 0.9.5 is everything below, with that fixed.</p>
       <p>A Christmas theme with real falling snow, an AI that lands its clicks in any app and asks you less, and one AI everywhere.</p>
 
       <h3>Christmas theme</h3>
@@ -81,6 +82,7 @@
 
       <h3>Fixes</h3>
       <ul>
+        <li>Choosing an action for a shortcut, a wheel slice or a controller button no longer crashes Wincast (a bug in the 0.9.4 build).</li>
         <li>New installs: Wincast no longer flashes and vanishes the first time it's opened from Start or the Store.</li>
         <li>Local AI (Ollama): its memory is now at least 8K tokens, so tasks no longer fail on a new install, and a chat that grows too long says so plainly, with what to do.</li>
         <li>The welcome says "Ollama is installed on this PC" when it is, instead of "isn't installed" while it simply wasn't running yet.</li>

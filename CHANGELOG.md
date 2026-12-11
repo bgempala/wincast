@@ -2,7 +2,9 @@
 
 All notable changes to Wincast. Versions follow the Microsoft Store releases.
 
-## 0.9.4 — 11 Dec 2026
+## 0.9.5 — 11 Dec 2026
+
+0.9.4 was withdrawn before it reached the Store: choosing an action for a shortcut crashed Wincast. 0.9.5 is everything below, with that fixed.
 
 A Christmas theme with real falling snow, an AI that lands its clicks in any app and asks you less, and one AI everywhere.
 
@@ -41,6 +43,7 @@ A Christmas theme with real falling snow, an AI that lands its clicks in any app
 - **Hyper key** (Settings › Shortcuts): Caps Lock as Ctrl+Alt+Shift+Win for your own shortcuts.
 
 ### Fixes
+- Choosing an action for a shortcut, a wheel slice or a controller button no longer crashes Wincast (a bug in the 0.9.4 build).
 - New installs: Wincast no longer flashes and vanishes the first time it's opened from Start or the Store.
 - Local AI (Ollama): its memory is now at least 8K tokens, so tasks no longer fail on a new install, and a chat that grows too long says so plainly, with what to do.
 - The welcome says "Ollama is installed on this PC" when it is, instead of "isn't installed" while it simply wasn't running yet.

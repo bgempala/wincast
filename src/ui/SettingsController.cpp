@@ -2487,7 +2487,10 @@ std::vector<SettingsRow> SettingsController::BuildPicker() {
 
 bool SettingsController::ActivatePicker(const SettingsRow& row) {
     namespace A = Engine::Actions;
-    const std::wstring current = A::ParamPrefix(m_pickCurrent) == TypedPickPrefix(row.id) ? A::ParamValue(m_pickCurrent) : std::wstring();
+    // TypedPickPrefix is null for every ordinary action row: comparing a string to a null pointer
+    // crashed Wincast (0.9.4) the moment anyone picked an action for a shortcut or wheel slice
+    const wchar_t* typed = TypedPickPrefix(row.id);
+    const std::wstring current = typed && A::ParamPrefix(m_pickCurrent) == typed ? A::ParamValue(m_pickCurrent) : std::wstring();
     if (row.id == kPickOpen || row.id == kPickAsk || row.id == kPickSearch) {
         BeginTextEdit(row.id, current);   // CommitTextEdit picks "open:" / "ai:" / "search:" with what was typed
         m_rows = BuildRows();

@@ -5176,6 +5176,42 @@ void TestSettingsWiring() {
         e.OnKeyDown(VK_RETURN, false, false);
         TEST_ASSERT(e.Tab() == Ids::kTabAi, "Synonyms work: \"temperature\" finds the AI's creativity");
     }
+    {
+        // 0.9.4 crashed (null string compare in ActivatePicker) whenever an ordinary action was chosen in the
+        // picker: a shortcut, a wheel slice, a controller button. Choose one from each kind of starting point.
+        for (const std::wstring current : { std::wstring(), std::wstring(L"wincast_ai"), std::wstring(L"app:WhatsApp") }) {
+            SettingsController c;
+            c.Open({});
+            bool applied = false;   // the first action row is "Nothing" (an empty id), so check the call, not the text
+            c.OpenPicker(L"Shortcut · when I press it", current, false, [&applied](const std::wstring&) { applied = true; });
+            int pickedRow = 0;
+            for (int step = 0; step < 60 && pickedRow == 0; ++step) {
+                const SettingsViewModel vm = c.BuildModel(false, 4000.0f, 750.0f);
+                if (vm.selected >= 0 && vm.selected < static_cast<int>(vm.rows.size()) && vm.rows[vm.selected].id >= Ids::kPickBase &&
+                    vm.rows[vm.selected].id < Ids::kHotkeyBase)
+                    pickedRow = vm.rows[vm.selected].id;
+                else
+                    c.OnKeyDown(VK_DOWN, false, false);
+            }
+            if (pickedRow) c.OnKeyDown(VK_RETURN, false, false);
+            TEST_ASSERT(pickedRow != 0 && applied,
+                        "Choosing an ordinary action in the picker saves it without crashing (current \"" + Util::ToUtf8(current) + "\")");
+        }
+        // the same through the real shortcut editor: Add a shortcut > When I press it > first action
+        SettingsController c;
+        c.Open({});
+        c.GoTo(Ids::kTabHotkeys, -1, Ids::kAddHotkey);
+        c.OnKeyDown(VK_RETURN, false, false);
+        bool picked = false;
+        for (int step = 0; step < 80 && !picked; ++step) {
+            const SettingsViewModel vm = c.BuildModel(false, 4000.0f, 750.0f);
+            if (vm.selected < 0 || vm.selected >= static_cast<int>(vm.rows.size())) break;
+            const int id = vm.rows[vm.selected].id;
+            if (id == Ids::kEdType || (id >= Ids::kPickBase && id < Ids::kHotkeyBase)) { picked = id != Ids::kEdType; c.OnKeyDown(VK_RETURN, false, false); }
+            else c.OnKeyDown(VK_DOWN, false, false);
+        }
+        TEST_ASSERT(picked && c.InEditor(), "Add a shortcut > When I press it > an action: back in the editor, no crash");
+    }
 
     // 4. Every built-in theme builds and keeps text readable
     {

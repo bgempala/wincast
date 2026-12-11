@@ -112,7 +112,7 @@ under-declare to get a lower rating (policy 11.11).
 
 **What's new in this version:** First release.
 
-**What's new in 0.9.4** (paste into the submission's release notes; the field takes 1500 characters at most):
+**What's new in 0.9.5** (0.9.4 never reached the Store, so this lists both; paste into the submission's release notes; the field takes 1500 characters at most):
 
 > CHRISTMAS THEME
 > - Snow falls and settles on buttons, rows and keys, blows when you type and moves as you go between options. Fairy lights along the top.
@@ -136,6 +136,7 @@ under-declare to get a lower rating (policy 11.11).
 > - Units, time zones, and emoji and symbols.
 >
 > FIXES
+> - Choosing an action for a shortcut no longer crashes.
 > - New installs no longer flash and vanish on first start.
 > - Local AI tasks work on a new install; plain messages instead of technical errors.
 
